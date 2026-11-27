@@ -97,7 +97,12 @@ constexpr Signature kSignatures[] = {
     {"_ANESharedEvents", '+', "sharedEventsWithSignalEvents:waitEvents:", "@@:@@"},
 };
 
-constexpr unsigned kQos = QOS_CLASS_DEFAULT;
+// The QoS of every request to the service, which orders the ANE's queue:
+// user-initiated, the class of work a user waits for, goes ahead of the
+// default, utility and background clients' queued work (media analysis,
+// indexing), which a default request shares the ANE's fifth priority with
+// or waits behind. It does not cut short an inference already running.
+constexpr unsigned kQos = QOS_CLASS_USER_INITIATED;
 // How often a caller waiting for the service asks whether to stop.
 constexpr auto kWaitSlice = std::chrono::milliseconds(50);
 
@@ -376,6 +381,12 @@ std::filesystem::path rememberedFile(std::string_view key) {
 
 std::filesystem::path cacheDirectory() {
   const char *value = std::getenv("SPLASH_231_CALIBRATION_ROOT");
+  if (!value && !std::getenv("SPLASH_231_RECEIPT_SHA256") && !std::getenv("SPLASH_231_DECODE")) {
+    char path[PATH_MAX];
+    const size_t size = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof path);
+    if (!size || size > sizeof path) throw std::runtime_error("macOS names no per-user cache directory");
+    return std::filesystem::path(path) / "splash-ane";
+  }
   const std::filesystem::path root = value ? value : "";
   const char *temporary = std::getenv("TMPDIR");
   const std::filesystem::path tmp = temporary ? temporary : "";

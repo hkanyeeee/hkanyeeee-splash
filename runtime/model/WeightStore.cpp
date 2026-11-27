@@ -226,6 +226,18 @@ std::string weightManifestFingerprint(
     return weightDigest(canonical.str());
 }
 
+std::string manifestDigest(std::string_view value) {
+  if (value.size() != 64)
+    throw std::invalid_argument("manifest SHA-256 must contain exactly 64 hex characters");
+  std::string digest(value);
+  for (char &digit : digest) {
+    if (digit >= 'A' && digit <= 'F') digit += 'a' - 'A';
+    if (!(digit >= '0' && digit <= '9') && !(digit >= 'a' && digit <= 'f'))
+      throw std::invalid_argument("manifest SHA-256 is not hexadecimal");
+  }
+  return digest;
+}
+
 std::string weightDigest(std::span<const uint8_t> bytes) {
     CC_SHA256_CTX context;
     CC_SHA256_Init(&context);

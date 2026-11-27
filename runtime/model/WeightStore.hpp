@@ -35,6 +35,9 @@ struct WeightFileRecord final {
   std::string contentIdentity{};
 };
 
+// Validate and normalize a manifest SHA-256 to lowercase hex.
+[[nodiscard]] std::string manifestDigest(std::string_view value);
+
 // The lowercase hex SHA-256 of bytes or text.
 [[nodiscard]] std::string weightDigest(std::span<const uint8_t> bytes);
 [[nodiscard]] std::string weightDigest(std::string_view text);
