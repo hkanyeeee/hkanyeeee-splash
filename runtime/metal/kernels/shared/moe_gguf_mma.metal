@@ -15,8 +15,9 @@ kernel void moe_expert_gguf_mma(device bfloat *input [[buffer(0)]], device const
                             device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
                             device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
                             device bfloat *output [[buffer(6)]],
-                            device const uint *slots [[buffer(7)]], constant MoeGgufExpertParams &p [[buffer(8)]],
-                            constant ulong *chunks [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
+                            device const uint *slots [[buffer(7)]], device const float *scales [[buffer(8)]],
+                            constant MoeGgufExpertParams &p [[buffer(9)]],
+                            constant ulong *chunks [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
                             uint simd_lane [[thread_index_in_simdgroup]],
                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
@@ -24,6 +25,7 @@ kernel void moe_expert_gguf_mma(device bfloat *input [[buffer(0)]], device const
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
+  const float scale = moe_expert_scale(scales, tile.expert, p.experts, 2);
   const MoeGgufSegment s = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;
@@ -45,7 +47,7 @@ kernel void moe_expert_gguf_mma(device bfloat *input [[buffer(0)]], device const
     });
     for (uint row = 0; row < tile.rows; ++row) {
       const ulong o = out + ulong(row) * p.output_size + origin + simd_lane;
-      output[o] = bfloat(sums[row]);
+      output[o] = bfloat(sums[row] * scale);
     }
     return;
   }
@@ -61,7 +63,7 @@ kernel void moe_expert_gguf_mma(device bfloat *input [[buffer(0)]], device const
     });
     elements(acc, sgmatrix::lane_map(simd_lane), [&](uint row, uint column, float v) {
       const ulong o = out + ulong(row) * p.output_size + origin + column;
-      if (row < tile.rows) output[o] = bfloat(v);
+      if (row < tile.rows) output[o] = bfloat(v * scale);
     });
   };
   if constexpr (Rows == 8) run(integral_constant<uint, 1>{});
@@ -88,8 +90,9 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                     device uchar *usw0 [[buffer(6)]], device uchar *usw1 [[buffer(7)]],
                                     device uchar *usmeta [[buffer(8)]], device bfloat *output [[buffer(9)]],
                                     device const uint *slots [[buffer(10)]],
-                                    constant MoeGgufGateUpParams &p [[buffer(11)]],
-                                    constant ulong *chunks [[buffer(12)]],
+                                    device const float *scales [[buffer(11)]],
+                                    constant MoeGgufGateUpParams &p [[buffer(12)]],
+                                    constant ulong *chunks [[buffer(13)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint simd_lane [[thread_index_in_simdgroup]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -112,7 +115,9 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   threadgroup bfloat *gate = reinterpret_cast<threadgroup bfloat *>(stage);
   const bool column = moe_column_tile(tiles, t);
   const bool gate_column = column && gs.format == FmtQ20::Id, up_column = column && us.format == FmtQ20::Id;
-  const auto product = [](float v, bfloat g) { return bfloat(float(bfloat(v)) * splash_silu(float(g))); };
+  const float gateScale = moe_expert_scale(scales, tile.expert, p.experts, 0);
+  const float upScale = moe_expert_scale(scales, tile.expert, p.experts, 1);
+  const auto product = [&](float v, bfloat g) { return bfloat(float(bfloat(v * upScale)) * splash_silu(float(g))); };
   const bool kquant = KquantColumns && column && gs.format == FmtQ4K::Id && us.format == FmtQ4K::Id;
   if ((gate_column && up_column) || kquant) {
     // As many simdgroups as the two passes' column tiles run: the even threadgroup's two take the odd one's columns
@@ -128,7 +133,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
       column_dot_pair<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, K, gs.w0, gs.w1, gs.meta, us.w0, us.w1, us.meta,
                                                   pair_column, tl, g, u);
     for (uint row = 0; row < tile.rows; ++row)
-      output[out + ulong(row) * N + pair_column] = product(u[row], bfloat(g[row]));
+      output[out + ulong(row) * N + pair_column] = product(u[row], bfloat(g[row] * gateScale));
     return;
   }
   // Every thread fills the pair tables before one barrier, the up's in the second table where the formats differ.
@@ -166,9 +171,9 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     }
     if (!up) {
       if (on_column)
-        for (uint row = 0; row < tile.rows; ++row) gate[row * kColumns + simd_lane] = bfloat(sums[row]);
+        for (uint row = 0; row < tile.rows; ++row) gate[row * kColumns + simd_lane] = bfloat(sums[row] * gateScale);
       else
-        elements(acc, l, [&](uint row, uint column, float v) { gate[row * kColumns + column] = bfloat(v); });
+        elements(acc, l, [&](uint row, uint column, float v) { gate[row * kColumns + column] = bfloat(v * gateScale); });
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!up) return;
@@ -184,7 +189,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
 }
 using MoeExpertGgufMmaGateUpKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *,
                                        device uchar *, device uchar *, device uchar *, device uchar *, device uchar *,
-                                       device uchar *, device bfloat *, device const uint *,
+                                       device uchar *, device bfloat *, device const uint *, device const float *,
                                        constant MoeGgufGateUpParams &, constant ulong *, uint2, uint, uint);
 template [[host_name("moe_expert_gguf_mma_m8_gate_up")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<8, 1, 1>;
@@ -203,7 +208,7 @@ template [[host_name("moe_expert_gguf_mma_m32_gate_up_s2")]] kernel MoeExpertGgu
 template [[host_name("moe_expert_gguf_mma_m32_gate_up_mixed_s2")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<32, 2, 2>;
 using MoeExpertGgufMmaKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *, device uchar *,
-                                 device uchar *, device uchar *, device bfloat *, device const uint *,
+                                 device uchar *, device uchar *, device bfloat *, device const uint *, device const float *,
                                  constant MoeGgufExpertParams &, constant ulong *, uint2, uint, uint);
 template [[host_name("moe_expert_gguf_mma_m8_down")]] kernel MoeExpertGgufMmaKernel moe_expert_gguf_mma<8, 1>;
 template [[host_name("moe_expert_gguf_mma_m32_down")]] kernel MoeExpertGgufMmaKernel moe_expert_gguf_mma<32, 1>;

@@ -24,7 +24,7 @@ set -- "$prepared" --model local/Qwen3.6-35B-A3B-UD-Q4_K_M --binary "$root/build
     --served-model-name qwen3.6-35b-a3b --announce-served-name \
     --host 127.0.0.1 --port 32235 --max-memory 26G --max-context 262144 \
     --kv-format bf16 --state-format bf16 --cached-states exact --activations bf16 --verify-rows all \
-    --queue-size 2 --idle-release off --max-cache-disk 32G --persistent-cache \
+    --max-concurrent-requests 2 --queue-size 2 --idle-release off --max-cache-disk 32G --persistent-cache \
     --cache-dir "$validation/prefix-cache"
 if [ "$mode" = --check ]; then
     exec "$python" -B -P -c '

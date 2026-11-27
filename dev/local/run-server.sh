@@ -22,7 +22,7 @@ exec "$checkout/splash" serve \
   --max-memory "${SPLASH_LOCAL_MEMORY:-25G}" \
   --max-context "${SPLASH_LOCAL_CONTEXT:-auto}" \
   --kv-format bf16 --state-format bf16 --cached-states exact --activations bf16 --verify-rows all \
-  --queue-size 2 \
+  --max-concurrent-requests 2 --queue-size 2 \
   --max-cache-disk 32G --persistent-cache \
   --cache-dir "$HOME/Library/Caches/Splash/prefix-cache" \
   --idle-release "${SPLASH_LOCAL_IDLE:-off}" \
