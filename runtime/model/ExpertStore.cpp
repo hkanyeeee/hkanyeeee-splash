@@ -1304,7 +1304,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     // growTowardCap takes them.
     const ExpertSlotPlanes slotPlanes{size.layout[0].planes, size.layout[1].planes, size.layout[2].planes};
     size.chunkLayout = size.streams ? streamedExpertChunkLayout(slotPlanes, size.slots, floorSlots, shape.experts,
-                                                                largest, options.elasticChunkBytes, options.floorShare)
+                                                                largest, options.elasticChunkBytes, options.floorShare,
+                                                                options.elasticWhole)
                                     : wholeExpertChunkLayout(slotPlanes, size.slots, largest);
     const ExpertChunkLayout &chunks = size.chunkLayout;
     std::vector<metal::MetalBuffer> planes;
