@@ -1,6 +1,7 @@
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
 #include "TestModel.hpp"
+#include "model/ExpertStore.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -763,6 +764,27 @@ void checkPrefillAttentionHistory() {
   require(splitsAfter(65'536) > splitsAfter(0), "a chunk's attention plan does not follow its history");
 }
 
+void checkExpertStagingWidth() {
+  const auto shape = model::Qwen3_6MoeLayout{}.moeBlockShape();
+  model::StreamedBlocks blocks;
+  blocks.blocks.resize(2);
+  for (auto &block : blocks.blocks)
+    for (size_t i = 0; i < block.projections.size(); ++i) {
+      auto &p = block.projections[i];
+      p.format = GGUF_FMT_Q4K;
+      p.rows = shape.experts * (i == 2 ? shape.hiddenSize : shape.expertIntermediateSize);
+      p.columns = i == 2 ? shape.expertIntermediateSize : shape.hiddenSize;
+    }
+  const auto fixed = [&](uint32_t lanes) { return model::ExpertStore::fixedBytes(blocks, shape, lanes); };
+  const uint64_t extra = fixed(8) - fixed(2);
+  require(model::ExpertStore::cycleRows() == model::ExecutionLimits::defaultLanes * SPLASH_DRAFT_QUERY_ROWS &&
+              model::ExpertStore::cycleRows(8) == 8 * SPLASH_DRAFT_QUERY_ROWS &&
+              fixed(2) > fixed(1) && fixed(4) > fixed(2) && fixed(8) >= fixed(4) &&
+              model::ExpertStore::fixedBytes(blocks, shape) == fixed(model::ExecutionLimits::defaultLanes) &&
+              model::ExpertStore::minimumBytes(blocks, shape, 8) - model::ExpertStore::minimumBytes(blocks, shape, 2) == extra,
+          "expert store staging, prediction and minimum must follow the start's lane count");
+}
+
 void checkStreamedMoeGroupSize() {
   const auto model = loadedModel<model::Qwen3_6MoeWeights>();
   const auto chunks = [&](bool experts, bool m2Moe) {
@@ -776,6 +798,7 @@ void checkStreamedMoeGroupSize() {
 
 int main() {
   try {
+    checkExpertStagingWidth();
     checkStreamedMoeGroupSize();
     checkPrefillAttentionHistory();
     checkUnsizedProjection();

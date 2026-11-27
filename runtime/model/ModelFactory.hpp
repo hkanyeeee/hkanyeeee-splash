@@ -53,6 +53,7 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   bool elasticWholeExperts = false;
   std::shared_ptr<SsdReaders> readers;
+  uint32_t lanes = ExecutionLimits::defaultLanes;
 };
 
 struct LoadedModel final {

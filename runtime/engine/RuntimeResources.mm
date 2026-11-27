@@ -803,7 +803,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .windowTokens = config.model.capabilities.maximumContextTokens,
          .requestedContextTokens = requestedContextTokens,
          .relaunchContextTokens = config.relaunchContext,
-         .experts = {streamable.expertBytes, streamable.expertMinimumBytes, experts},
+         .experts = {streamable.expertBytes, lanes == config.lanes ? streamable.expertMinimumBytes
+                                                                  : streamable.defaultExpertMinimumBytes, experts},
          .table = {streamable.tableBytes, streamable.tableMinimumBytes, table},
          .tableShareBytes = streamable.tableShareBytes,
          .hotCacheBytes = config.sparseKvMemory,
@@ -882,15 +883,14 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                        config.model.family() == model::Qwen3_6MoeLayout{}.family &&
                                        config.expertMemory.mode == StreamedSetting::Mode::Auto && !plan.spill.enabled &&
                                        streamable.expertBytes < saturatingSubtract(hardBudgetBytes, streamable.loadedBytes),
-                                   .readers = readers};
+                                   .readers = readers,
+                                   .lanes = lanes};
   };
   model::ModelLoadOptions loadOptions;
   try {
-    // A table set off is among the images that load: its streaming is never
-    // planned.
     streamable = model::streamableWeights(
         config.modelRoot, config.model,
-        {.streamExperts = true, .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off});
+        {.streamExperts = true, .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off}, lanes);
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,

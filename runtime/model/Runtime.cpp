@@ -784,8 +784,8 @@ struct Runtime::Impl {
     if (geometry.target.ffnKind == QwenFfnKind::SparseMoe)
       moe.emplace(geometry.target.moeShape(), geometry.target.moeRouterFormat);
     mostStepRows = geometry.target.stepRows();
-    if (model.expertStore())
-      mostStepRows = std::min(mostStepRows, ExpertStore::cycleRows());
+    if (const auto *store = model.expertStore())
+      mostStepRows = std::min(mostStepRows, store->roundRows());
     stepClasses = operators.decodeRowClasses(mostStepRows, moe);
     // A target whose layers attend through relative attention picks those
     // kernels by a chunk's rows too, in each variant its layout states
