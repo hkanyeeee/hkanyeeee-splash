@@ -300,9 +300,30 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
   }
 }
 
+// The Q8 mixer reuses its weight surface across layers. Compare a prefix of its
+// output rows with the independent GGUF dequantizer, including the zero row.
+void mixerWeights(MetalBackend &backend, const Source &source) {
+  constexpr uint32_t columns = 768;
+  const size_t count = size_t{columns} * kWeightInputs;
+  const MetalBuffer output = filled(backend, (count + 4) * sizeof(uint16_t), kUntouched);
+  CommandGraph graph;
+  graph.add("ane_q8_weights", {source.planes[0], source.planes[2], output},
+            std::array{1024u, kWeightInputs, columns, kWeightRows}, {count / 1024, 1, 1}, {256, 1, 1});
+  run(backend, graph);
+  const uint16_t *values = contents<uint16_t>(output);
+  for (size_t i = 0; i < count; ++i)
+    if (fromHalf(values[i]) != toHalf(source.values[i])) {
+      fail("Q8 mixer weight " + std::to_string(i));
+      break;
+    }
+  if (!std::all_of(values + count, values + count + 4, [](uint16_t bits) { return bits == kUntouchedHalf; }))
+    fail("Q8 mixer wrote past its assigned columns");
+}
+
 void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign) {
   for (int format = 0; format < gguf_reference::FMT_COUNT; ++format) {
     const Source source = ggufSource(backend, gguf_reference::Fmt(format));
+    if (format == gguf_reference::Q80) mixerWeights(backend, source);
     weights(backend, signs, sign, source, ANE_FFN_INPUT_BLOCK, 512, 0, 512);
     weights(backend, signs, sign, source, ANE_FFN_INTERMEDIATE_BLOCK, 0, 512, 1024);
   }
