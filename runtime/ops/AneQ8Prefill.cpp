@@ -9,49 +9,63 @@
 
 namespace splash::ops {
 namespace {
-constexpr uint32_t rows = 512, inputs = 2048, columns = 6144, stride = 12544;
+constexpr uint32_t rows = 512;
 std::string tensor(uint32_t height, uint32_t width) {
   return "tensor<fp16, [1, 1, " + std::to_string(height) + ", " + std::to_string(width) + "]>";
 }
-}
+} // namespace
 
-AneQ8Prefill::AneQ8Prefill(metal::MetalBackend &backend)
-    : backend_(backend),
+AneQ8Prefill::AneQ8Prefill(metal::MetalBackend &backend, uint32_t inputWidth, uint32_t outputWidth, uint32_t aneColumns)
+    : backend_(backend), inputs(inputWidth), stride(outputWidth), columns(aneColumns),
       input_(ane::Surface::create(backend, inputs, rows, ane::Surface::Element::Float16)),
       output_(ane::Surface::create(backend, columns, rows, ane::Surface::Element::Float16)),
-      tail_(backend.allocateBuffer(uint64_t{rows} * (stride - columns) * 2, metal::BufferStorage::Shared, "Q8 GPU columns")),
+      tail_(backend.allocateBuffer(uint64_t{rows} * (stride - columns) * 2, metal::BufferStorage::Shared,
+                                   "Q8 GPU columns")),
       fallbackGrid_(backend.allocateBuffer(3 * sizeof(uint32_t), metal::BufferStorage::Shared, "Q8 fallback grid")),
       event_(backend.newSharedEvent()) {}
 
 AneQ8Prefill::Layer &AneQ8Prefill::prepare(const Projection &projection) {
-  if (auto cached = layers_.find(&projection); cached != layers_.end()) return *cached->second;
-  const auto &segment = projection.blocks().segments.front();
-  const auto *codes = static_cast<const int8_t *>(segment.plane0.contents());
-  const auto *scales = static_cast<const _Float16 *>(segment.meta.contents());
-  if (!codes || !scales) throw std::runtime_error("Q8 planes are not CPU visible");
-  std::vector<_Float16> values(size_t{columns} * inputs);
-  for (uint32_t column = 0; column < columns; ++column) {
-    for (uint32_t group = 0; group < inputs/32; ++group) {
-      const size_t block = (size_t{column / 64} * (inputs/32) + group) * 64 + column % 64;
-      for (uint32_t i = 0; i < 32; ++i) {
-        const uint32_t offset = 8*((i%16)/4) + i%4 + (i >= 16 ? 4 : 0);
-        values[size_t{column}*inputs + group*32+i] = float(codes[block*32+offset]) * float(scales[block]);
+  const Projection *key = &projection;
+  if (auto cached = layers_.find(key); cached != layers_.end())
+    return *cached->second;
+  std::vector<_Float16> values;
+  std::string weightTensor;
+  {
+    const auto &segment = projection.blocks().segments.front();
+    const auto *codes = static_cast<const int8_t *>(segment.plane0.contents());
+    const auto *scales = static_cast<const _Float16 *>(segment.meta.contents());
+    if (!codes || !scales)
+      throw std::runtime_error("Q8 planes are not CPU visible");
+    values.resize(size_t{columns} * inputs);
+    for (uint32_t column = 0; column < columns; ++column) {
+      for (uint32_t group = 0; group < inputs / 32; ++group) {
+        const size_t block = (size_t{column / 64} * (inputs / 32) + group) * 64 + column % 64;
+        for (uint32_t i = 0; i < 32; ++i) {
+          const uint32_t offset = 8 * ((i % 16) / 4) + i % 4 + (i >= 16 ? 4 : 0);
+          values[size_t{column} * inputs + group * 32 + i] = float(codes[block * 32 + offset]) * float(scales[block]);
+        }
       }
     }
+    weightTensor = "const()[name = string(\"weights\"), val = " + tensor(columns, inputs) +
+                   "(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(64)))]";
   }
-  const std::string mil = "program(1.3)\n{\n func dense<ios18>(" + input_.bufferType(inputs,rows) +
-      " x) {\n" + tensor(columns,inputs) + " wt = const()[name = string(\"weights\"), val = " +
-      tensor(columns,inputs) + "(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(64)))];\n" +
-      tensor(inputs,rows) + " xt = tensor_buffer_to_tensor<ios17>(input = x);\n" + tensor(columns,rows) +
-      " out = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wt, y = xt);\n" +
-      output_.bufferType(columns,rows) + " y = tensor_to_tensor_buffer<ios17>(input = out, interleave_factors = "
-      "tensor<uint8,[4]>([1,1,1,1]), strides = tensor<int64,[4]>(" + output_.strides(columns) + "));\n } -> (y);\n}\n";
+  const std::string mil = "program(1.3)\n{\n func dense<ios18>(" + input_.bufferType(inputs, rows) + " x) {\n" +
+                          tensor(columns, inputs) + " wt = " + weightTensor + ";\n" + tensor(inputs, rows) +
+                          " xt = tensor_buffer_to_tensor<ios17>(input = x);\n" + tensor(columns, rows) +
+                          " out = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wt, y = xt);\n" +
+                          output_.bufferType(columns, rows) +
+                          " y = tensor_to_tensor_buffer<ios17>(input = out, interleave_factors = "
+                          "tensor<uint8,[4]>([1,1,1,1]), strides = tensor<int64,[4]>(" +
+                          output_.strides(columns) + "));\n } -> (y);\n}\n";
   auto layer = std::make_unique<Layer>();
-  layer->program = std::make_unique<ane::Program>(mil,ane::constantBlob(values),
-                                                  ane::Program::Limits{std::chrono::seconds(30),{}});
-  layer->binding = std::make_unique<ane::Program::Binding>(
-      layer->program->bind(layer->program->procedure("dense"),std::array{input_},output_));
-  auto [it, inserted] = layers_.emplace(&projection,std::move(layer));
+  layer->program = std::make_unique<ane::Program>(mil, ane::constantBlob(values),
+                                                  ane::Program::Limits{std::chrono::seconds(30), {}});
+  const auto proc = layer->program->procedure("dense");
+  if (layer->program->inputs(proc) != std::vector<std::string>{"x"})
+    throw std::runtime_error("unexpected ANE projection input");
+  const std::array arguments{input_};
+  layer->binding = std::make_unique<ane::Program::Binding>(layer->program->bind(proc, arguments, output_));
+  auto it = layers_.emplace(key, std::move(layer)).first;
   if (layers_.size() == 1 || layers_.size() == 30)
     logLine("Q8 prefill split loaded ", layers_.size(), " layer programs of ", columns, " columns.");
   return *it->second;
@@ -65,8 +79,10 @@ void AneQ8Prefill::evaluate(Layer &layer) {
       const auto result = std::make_shared<std::promise<bool>>();
       auto finished = result->get_future();
       event_.signal(ready);
-      layer.program->enqueue(*layer.binding,event_,ready,done,[result](bool success){ result->set_value(success); });
-      ok = finished.wait_until(AwakeClock::now() + std::chrono::seconds(5)) == std::future_status::ready && finished.get();
+      layer.program->enqueue(*layer.binding, event_, ready, done,
+                             [result](bool success) { result->set_value(success); });
+      ok = finished.wait_until(AwakeClock::now() + std::chrono::seconds(5)) == std::future_status::ready &&
+           finished.get();
     } catch (const std::exception &error) {
       logLine("Q8 prefill split evaluation failed: ", error.what());
     }
@@ -82,34 +98,60 @@ void AneQ8Prefill::evaluate(Layer &layer) {
 }
 
 bool AneQ8Prefill::add(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer input,
-                       metal::MetalBuffer output, LinearScratch scratch, const Projection &p) {
+                       metal::MetalBuffer output, LinearScratch scratch, const Projection &p,
+                       metal::MetalBuffer residual) {
+  if (p.blocks().segments.empty())
+    return false;
   const auto &first = p.blocks().segments.front();
   if (retired_ || p.rotation || p.planeInputs() || p.inputSize != inputs || p.outputSize != stride ||
       first.formatId != GGUF_FMT_Q80 || first.isFloat() || first.outputSize <= columns || first.columnOffset)
+    return false;
+  if (residual && p.blocks().segments.size() != 1)
     return false;
   Layer *layer;
   try {
     layer = &prepare(p);
   } catch (const std::exception &error) {
-    logLine("Q8 prefill split unavailable: ",error.what());
+    logLine("Q8 prefill split unavailable: ", error.what());
     retired_ = true;
     return false;
   }
   BlockWeights blocks{p.blocks().segments};
-  Projection firstTensor(first.outputSize,inputs,{{first}});
-  blocks.segments.front() = firstTensor.rows(backend_,{{columns,first.outputSize-columns}}).blocks().segments.front();
-  for (size_t i=1; i<blocks.segments.size(); ++i) blocks.segments[i].columnOffset -= columns;
-  Projection tail(stride-columns,inputs,std::move(blocks));
-  const std::array dims{rows,inputs,columns,stride};
-  graph.add("ane_q8_input",{input,input_.buffer},dims,{inputs/32,rows/32,1},{256,1,1});
-  graph.host([this,layer]{evaluate(*layer);},{},metal::HostStepGpu::Idle,{},[&] {
-    linear.addProjection(graph,input,tail,tail_,rows,scratch);
-  },{fallbackGrid_,output_.buffer});
-  graph.add("ane_q8_tail",{tail_,output},dims,{rows*(stride-columns)/256,1,1},{256,1,1});
-  graph.add("ane_q8_output",{output_.buffer,output},dims,{rows/32,columns/32,1},{256,1,1});
-  graph.add("gguf_prefill_mma_q80_a",{input,first.plane0,first.plane1Slot(),first.meta,output},
-            GgufPrefillParams{inputs,rows,stride,0},{rows/64,columns/64,1},
-            metal::IndirectGrid{fallbackGrid_,0},{128,1,1});
+  Projection firstTensor(first.outputSize, inputs, {{first}});
+  blocks.segments.front() =
+      firstTensor.rows(backend_, {{columns, first.outputSize - columns}}).blocks().segments.front();
+  for (size_t i = 1; i < blocks.segments.size(); ++i)
+    blocks.segments[i].columnOffset -= columns;
+  Projection tail(stride - columns, inputs, std::move(blocks));
+  const std::array dims{rows, inputs, columns, stride};
+  graph.add("ane_q8_input", {input, input_.buffer}, dims, {inputs / 32, rows / 32, 1}, {256, 1, 1});
+  graph.host([this, layer] { evaluate(*layer); }, {}, metal::HostStepGpu::Idle, {},
+             [&] {
+               if (residual) {
+                 const auto &remaining = tail.blocks().segments.front();
+                 graph.add("gguf_prefill_mma_q80_r",
+                           {input, remaining.plane0, remaining.plane1Slot(), remaining.meta, output, residual},
+                           GgufPrefillParams{inputs, rows, stride, columns}, {rows / 64, (stride - columns) / 64, 1},
+                           {128, 1, 1});
+               } else {
+                 linear.addProjection(graph, input, tail, tail_, rows, scratch);
+               }
+             },
+             {fallbackGrid_, output_.buffer});
+  graph.add("ane_q8_validate", {output_.buffer, fallbackGrid_}, dims, {rows * columns / (256 * 4), 1, 1}, {256, 1, 1});
+  metal::BufferList fallback{input, first.plane0, first.plane1Slot(), first.meta, output};
+  if (residual) {
+    graph.add("ane_q8_residual", {output_.buffer, residual, output, fallbackGrid_}, dims, {rows / 32, columns / 32, 1},
+              {256, 1, 1});
+    fallback.push_back(residual);
+  } else {
+    graph.add("ane_q8_tail", {tail_, output}, dims, {rows * (stride - columns) / 256, 1, 1}, {256, 1, 1});
+    graph.add("ane_q8_output", {output_.buffer, output, fallbackGrid_}, dims, {rows / 32, columns / 32, 1},
+              {256, 1, 1});
+  }
+  graph.add(residual ? "gguf_prefill_mma_q80_r" : "gguf_prefill_mma_q80_a", std::move(fallback),
+            GgufPrefillParams{inputs, rows, stride, 0}, {rows / 64, columns / 64, 1},
+            metal::IndirectGrid{fallbackGrid_, 0}, {128, 1, 1});
   return true;
 }
 } // namespace splash::ops

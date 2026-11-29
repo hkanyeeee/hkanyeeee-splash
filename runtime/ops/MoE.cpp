@@ -143,7 +143,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const MoeShape shape = plan.shape();
   const uint32_t tiles = plan.maximumTiles();
   const bool mma = plan.configuration().simdgroupMma;
-  const bool columns = mma && buffers.lanes && plan.configuration().kquantColumns && plan.tileRows() == 8 &&
+  const bool columns = mma && plan.configuration().kquantColumns && plan.tileRows() == 8 &&
                        weights.gate.routed.formatId == GGUF_FMT_Q4K && weights.up.routed.formatId == GGUF_FMT_Q4K &&
                        weights.gate.shared.formatId == weights.up.shared.formatId;
   const auto kernel = [&](uint32_t partitions) {

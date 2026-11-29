@@ -93,6 +93,8 @@ public:
   void releaseComponent(std::string_view component);
   [[nodiscard]] uint64_t missingComponentBytes(std::string_view component) const;
   void restoreComponent(std::string_view component);
+  // A table gathered from its source never needs the full image on restore.
+  [[nodiscard]] uint64_t streamComponent(std::string_view component);
   // Ends the write of the last image it took back, then takes back the next
   // and starts writing it on a thread of its own.
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
@@ -116,6 +118,7 @@ private:
     metal::MetalBuffer buffer;
     ImageWriter write;
     bool needsRewrite = false;
+    bool streamed = false;
   };
   [[nodiscard]] size_t componentIndex(std::string_view component) const;
   // The write of the last image restore() took back, on its thread: whether

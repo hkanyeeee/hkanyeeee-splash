@@ -172,11 +172,12 @@ public:
   // every capture inside them, follows the last run. The scan is sequential,
   // so with an fp32 state the runs compute what one run does, and a bf16
   // state is rounded at each capture as a prefill ending there rounds it.
-  // Without `codes` a capture holds the state as it is.
-  static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
-                         GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
-                         GdnStateFormat state, GdnHeadOrder order,
-                         std::span<const GdnPrefillCapture> captures = {}, bool codes = true);
+  // Without `codes` a capture holds the state as it is. A caller that allows
+  // the block scan accepts FP32 reassociation inside each eight-token block.
+  static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend, GdnPrefillBuffers buffers,
+                         GdnShape shape, uint32_t tokens, GdnStateFormat state, GdnHeadOrder order,
+                         std::span<const GdnPrefillCapture> captures = {}, bool codes = true,
+                         bool allowBlockScan = false);
   // The step of buffers.tapes' lanes, 1 to SPLASH_MAXIMUM_BATCH_WIDTH.
   // Also writes the out-projection's `input` table into
   // buffers.linearScratch when it is not Plain, the table rows of the step's

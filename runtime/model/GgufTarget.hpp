@@ -61,6 +61,9 @@ public:
   // The GGUF's header, for what a family reads beside its images (Flash-Next's
   // PLE hash).
   [[nodiscard]] const GgufFile &file() const noexcept { return planned_->source.file(); }
+  [[nodiscard]] std::shared_ptr<const WeightSource> source(uint32_t index) const {
+    return std::shared_ptr<const WeightSource>(planned_, &file().source(index));
+  }
   // The input rotation of a Prism ML GGUF, which planImages checked names
   // every quantized tensor of the target and its token table.
   [[nodiscard]] const std::optional<GgufRotation> &rotation() const noexcept { return file().rotation(); }

@@ -9,9 +9,10 @@ namespace splash::ops {
 // Offloads the leading Q8_0 columns of a full Qwen3.6 GDN prefill chunk.
 class AneQ8Prefill final {
 public:
-  explicit AneQ8Prefill(metal::MetalBackend &backend);
+  AneQ8Prefill(metal::MetalBackend &backend, uint32_t inputWidth, uint32_t outputWidth, uint32_t aneColumns);
   bool add(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer input, metal::MetalBuffer output,
-           LinearScratch scratch, const Projection &projection);
+           LinearScratch scratch, const Projection &projection, metal::MetalBuffer residual = {});
+
 private:
   struct Layer {
     std::unique_ptr<ane::Program> program;
@@ -20,6 +21,7 @@ private:
   Layer &prepare(const Projection &projection);
   void evaluate(Layer &layer);
   metal::MetalBackend &backend_;
+  const uint32_t inputs, stride, columns;
   ane::Surface input_, output_;
   metal::MetalBuffer tail_, fallbackGrid_;
   metal::SharedEvent event_;

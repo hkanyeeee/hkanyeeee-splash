@@ -129,10 +129,9 @@ void requireStates(const GdnShape &shape, GdnStateStrides strides, uint32_t laye
 
 } // namespace
 
-void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
-                     GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
-                     GdnStateFormat state, GdnHeadOrder order,
-                     std::span<const GdnPrefillCapture> captures, bool codes) {
+void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend, GdnPrefillBuffers buffers,
+                     GdnShape shape, uint32_t tokens, GdnStateFormat state, GdnHeadOrder order,
+                     std::span<const GdnPrefillCapture> captures, bool codes, bool allowBlockScan) {
   if (!tokens || !validFormat(state))
     throw std::invalid_argument("invalid GDN prefill geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
@@ -204,10 +203,11 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     // other one reads or writes those rows, so a run continues in place.
     const auto outputRows = rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2);
     const uint32_t blocks = (params.tokens + 7) / 8;
-    const bool blockScan = backend.capabilities().appleGpuFamily == 8 && backend.capabilities().gpuCoreCount == 30 &&
-        shape.valueHeads == 32 && shape.keyHeads == 16 && shape.headDimension == 128 &&
-        state == GdnStateFormat::BFloat16 && params.tokens >= 64 &&
-        buffers.hidden.sizeBytes() >= uint64_t{blocks} * 32 * 152 * sizeof(float);
+    const bool blockScan = allowBlockScan && backend.capabilities().appleGpuFamily == 8 &&
+                           backend.capabilities().gpuCoreCount == 30 && shape.valueHeads == 32 &&
+                           shape.keyHeads == 16 && shape.headDimension == 128 && state == GdnStateFormat::BFloat16 &&
+                           params.tokens >= 64 &&
+                           buffers.hidden.sizeBytes() >= uint64_t{blocks} * 32 * 152 * sizeof(float);
     if (blockScan) {
       graph.add("gdn_block_coefficients", {queries, keys, decay, beta, buffers.hidden},
                 params, {blocks, 32, 1}, {32, 1, 1});

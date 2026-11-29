@@ -521,13 +521,15 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // row, so each expert's routes are one tile and its weights are read once,
   // where 8-row tiles read them again for each further 8 routes (a block's
   // rows route alike).
-  config.expertTile = !config.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= MOE_NARROW_ROWS
-                          ? MoeExpertTile::M16
-                      : routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && !config.int8Passes &&
-                              routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
-                          ? MoeExpertTile::M64
-                          : MoeExpertTile::M32;
+  config.expertTile =
+      !config.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= MOE_NARROW_ROWS
+          ? MoeExpertTile::M16
+      : (routes <= shape.experts || (config.kquantColumns && step == StepKind::Prefill && rows <= 128))
+          ? MoeExpertTile::M8
+      : step == StepKind::Prefill && !config.int8Passes &&
+              routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
+          ? MoeExpertTile::M64
+          : MoeExpertTile::M32;
   // A decode step's pass on 8-row tiles splits K by its grid's threadgroups a
   // core (MoeCalibration): gate/up's of intermediate / 32 column tiles a tile,
   // down's of hidden / 64. Its tiles are the step's distinct experts,

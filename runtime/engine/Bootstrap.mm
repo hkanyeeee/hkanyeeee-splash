@@ -589,9 +589,11 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         config.resources.memoryPressure ? config.resources.memoryPressure() : MemoryPressure::Normal);
   };
   grow();
-  if (lentVision && resources->streamedExpertStats()->growUnitBytes) {
+  while (lentVision && resources->streamedExpertStats()->growUnitBytes) {
+    const auto slots = resources->streamedExpertStats()->slots;
     std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(kHostSettleMilliseconds));
     grow();
+    if (resources->streamedExpertStats()->slots == slots) break;
   }
 
   return std::unique_ptr<ServingRuntime>(

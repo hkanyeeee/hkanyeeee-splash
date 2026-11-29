@@ -52,6 +52,15 @@ void WeightImages::releaseComponent(std::string_view component) {
   if (image.buffer.contents()) backend_->releaseMemory(image.buffer);
 }
 
+uint64_t WeightImages::streamComponent(std::string_view component) {
+  if (backend_->commandInFlight() || released_)
+    throw std::logic_error("streaming a weight image requires an idle loaded model");
+  releaseComponent(component);
+  Image &image = images_[componentIndex(component)];
+  image.streamed = true;
+  return image.buffer.sizeBytes();
+}
+
 uint64_t WeightImages::missingComponentBytes(std::string_view component) const {
   const Image &image = images_[componentIndex(component)];
   return image.buffer.contents() ? 0 : image.buffer.sizeBytes();
@@ -102,6 +111,8 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
       throw;
     }
   }
+  while (restored_ < images_.size() && images_[restored_].streamed)
+    ++restored_;
   if (restored_ < images_.size()) {
     Image &image = images_[restored_];
     const metal::AllocationResult admitted =

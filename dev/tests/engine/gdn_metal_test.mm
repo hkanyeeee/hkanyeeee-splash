@@ -514,6 +514,30 @@ void runBfloatStateCase(MetalBackend &backend, const GdnShape &shape,
   for (uint64_t i = 0; i < elements; ++i)
     require(narrowOut[i] == toBf16(wideOut[i]),
             label + "the state is not the fp32 scan's rounded to nearest even");
+  if (backend.capabilities().appleGpuFamily == 8 && backend.capabilities().gpuCoreCount == 30 && shape.keyHeads == 16 &&
+      shape.valueHeads == 32 && shape.headDimension == 128 && tokens >= 64) {
+    GdnPrefillBuffers blocked =
+        prefillBuffers(backend, shape, tokens, wide.packed, wide.convolutionIn, narrowIn, wide.convolutionWeights,
+                       wide.decayWeights, wide.timeBias, wide.mixerNorm);
+    CommandGraph graph;
+    GDN::addPrefill(graph, backend, blocked, shape, tokens, GdnStateFormat::BFloat16, GdnHeadOrder::Grouped, {}, true,
+                    true);
+    require(graph.dispatches().size() == 4, label + "missing block scan");
+    (void)backend.submitCommandAsync(graph.dispatches()).wait();
+    const auto compare = [&](const MetalBuffer &got, const MetalBuffer &expected, size_t count) {
+      double squaredError = 0, reference = 0;
+      for (size_t i = 0; i < count; ++i) {
+        const double value = fromBf16(data<uint16_t>(expected)[i]);
+        const double delta = fromBf16(data<uint16_t>(got)[i]) - value;
+        squaredError += delta * delta;
+        reference += value * value;
+      }
+      require(squaredError <= 1e-6 * reference, label + "block scan relative RMS exceeds 0.001");
+    };
+    compare(blocked.recurrentRows, narrow.recurrentRows, uint64_t{tokens} * shape.valueHeads * kHeadDim);
+    compare(blocked.hidden, narrow.hidden, uint64_t{tokens} * shape.valueHeads * kHeadDim);
+    compare(blocked.recurrentOut, narrow.recurrentOut, elements);
+  }
   std::cout << label << "the fp32 scan's rows and its state rounded\n";
 }
 

@@ -64,6 +64,17 @@ using QwenMixerWeights = std::variant<QwenGdnWeights, QwenAttentionWeights>;
 
 class ExpertStore;
 class SparseRowStore;
+class WeightSource;
+
+struct StreamedEmbedding {
+  void gather(const metal::MetalBuffer &tokens, uint32_t rows, uint32_t vocabulary,
+              const metal::MetalBuffer &destination) const;
+  std::shared_ptr<const WeightSource> source;
+  uint64_t offset;
+  uint32_t rowBytes;
+  ops::EmbeddingWeights staging;
+  metal::MetalBuffer indices;
+};
 
 // A Qwen target's weights outside its layers and the record of every file
 // its weights were read from. A MoE target whose routed experts stream reads
@@ -73,6 +84,7 @@ class SparseRowStore;
 struct QwenTargetWeightsBase {
   ops::Projection logitsProjection;
   ops::EmbeddingWeights tokenEmbedding;
+  std::shared_ptr<StreamedEmbedding> streamedEmbedding;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
   std::string manifestFingerprintSha256;
@@ -890,8 +902,10 @@ protected:
   const QwenTargetWeightsBase &weightsBase_;
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
-  mutable std::unique_ptr<ops::AneQ8Prefill> aneQ8_;
-  mutable bool aneQ8Unavailable_ = false;
+  bool addAneProjection(PrefillStep &step, const ops::Projection &projection, metal::MetalBuffer input,
+                        metal::MetalBuffer output, metal::MetalBuffer residual = {}) const;
+  mutable std::array<std::unique_ptr<ops::AneQ8Prefill>, 3> aneQ8_;
+  mutable std::array<bool, 3> aneQ8Unavailable_{};
   const ops::ExecutionPlans &operators_;
 
 private:
