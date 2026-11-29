@@ -1481,6 +1481,12 @@ void RuntimeResources::adoptPersistentCache() {
               points, " restore points the records describe; requests recompute what the others held.");
 }
 
+bool RuntimeResources::lendIdleVisionToExperts() {
+  if (!model_.vision.lendToText || !model_.expertStore()) return false;
+  model_.images->releaseComponent(model_.vision.files.front().relativePath);
+  return true;
+}
+
 void RuntimeResources::beginServing() {
   startScope_.reset();
   memoryGovernor_->ledger().close(startClaim_);

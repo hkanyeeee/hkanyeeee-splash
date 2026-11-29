@@ -1,6 +1,6 @@
 // GGUF MoE experts for Apple7/8 (M1/M2) on the simdgroup MMA tile (kernels/common/gguf_mma_tile.h): the bindings,
 // grid and outputs of moe_expert_gguf_m* (kernels/shared/moe_gguf.metal), whose MPP matmul2d runs far below the MMA
-// rate there. A tile runs the 8-, 16- or 32-row MMAs that hold its live rows.
+// rate there. A tile runs the 8-, 16-, 24- or 32-row MMAs that hold its live rows.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/gguf_mma_tile.h"
 #include "metal/kernels/common/gguf_column_tile.h"
@@ -9,6 +9,14 @@
 #include "metal/kernels/common/moe_formats.h"
 
 using namespace gguf_mma;
+
+template <ushort Rows, typename Run>
+inline void moe_mma_rows(uint rows, Run run) {
+  if constexpr (Rows == 32) {
+    if (rows > 16 && rows <= 24) return run(integral_constant<ushort, 24>{});
+  }
+  moe_live_rows<Rows>(rows, run);
+}
 
 template <ushort Rows, uint Shared, bool KquantColumns = false>
 kernel void moe_expert_gguf_mma(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
@@ -51,8 +59,8 @@ kernel void moe_expert_gguf_mma(device bfloat *input [[buffer(0)]], device const
     }
     return;
   }
-  const auto run = [&](auto fragments) {
-    constexpr uint FM = decltype(fragments)::value;
+  const auto run = [&](auto rows) {
+    constexpr uint FM = decltype(rows)::value / 8;
     float2 acc[FN][FM];
     zero(acc);
     moe_formats<2>{}(s.format, [&](auto f) {
@@ -66,10 +74,7 @@ kernel void moe_expert_gguf_mma(device bfloat *input [[buffer(0)]], device const
       if (row < tile.rows) output[o] = bfloat(v * scale);
     });
   };
-  if constexpr (Rows == 8) run(integral_constant<uint, 1>{});
-  else if (tile.rows <= 8) run(integral_constant<uint, 1>{});
-  else if (tile.rows <= 16) run(integral_constant<uint, 2>{});
-  else run(integral_constant<uint, 4>{});
+  moe_mma_rows<Rows>(tile.rows, run);
 }
 // Gate and up in one pass on Apple7/8 in decode (ops/MoE.cpp oneGateUpPass): the bindings and grid of
 // moe_expert_gguf_m*_gate_up (kernels/shared/moe_gguf.metal), threadgroup (x, y) a gate and an up simdgroup on the same
@@ -185,7 +190,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
         if (row < tile.rows) output[out + ulong(row) * N + origin + column] = product(v, gate[row * kColumns + column]);
       });
   };
-  moe_live_rows<Rows>(tile.rows, run);
+  moe_mma_rows<Rows>(tile.rows, run);
 }
 using MoeExpertGgufMmaGateUpKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *,
                                        device uchar *, device uchar *, device uchar *, device uchar *, device uchar *,

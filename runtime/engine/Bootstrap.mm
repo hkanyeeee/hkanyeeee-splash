@@ -554,17 +554,11 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       resources->memoryPlan(), modelRuntime->prefillRowClasses(), *modelRuntime, resources->kvPool(),
       [loopPointer](const protocol::WarmingEvent &event) { loopPointer->announceWarming(event); },
       [resourcesPointer, modelPointer] {
-        // Audit every attempted warmup before reclaiming idle buffers.
-        // Wider batches and cache memory grow on demand after Ready.
-        ActualMemoryReport report = resourcesPointer->actualMemoryReport(
-            modelPointer->actualRuntimeMemory());
-        // Keep what the first request starts from: one lane's state buffers
-        // and one empty KV extent. No cache data is evicted.
+        // Audit peak warmup allocations before returning idle lane buffers and empty KV extents.
+        ActualMemoryReport report = resourcesPointer->actualMemoryReport(modelPointer->actualRuntimeMemory());
         while (modelPointer->releaseIdleBuffer(true)) {
         }
         static_cast<void>(resourcesPointer->cache().releaseEmptyExtents(true));
-        // The last check of the host's reserve before Ready weighs what the
-        // engine serves with, not the lanes the optional warmups left idle.
         const auto deadline = AwakeClock::now() + kMemoryReleaseWait;
         for (;;) {
           try {
@@ -579,9 +573,6 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         return report;
       },
       aneFfn);
-  // The precision the runtime runs at, once warmup has planned every class of
-  // chunk and step: how the target's 16-bit projections loaded, then its KV
-  // cache, cached states and activations.
   const DeviceCapabilities &device = resources->backend().capabilities();
   logLine("Runtime precision on GPU family ", device.appleGpuFamily, " with ", device.gpuCoreCount, " cores: weights ",
           config.resources.weights == model::gguf::Float16Weights::Q8_0 ? "auto, 16-bit projections as Q8_0"
@@ -591,13 +582,17 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
           resources->aneFfnMinimumRows() ? "; the Neural Engine FFN split multiplies its share in int8" : "", ".");
-  // The pools start at their floors and grow before Ready into the room the
-  // host's rule for growth leaves (MemoryGovernor::growToTargets), which
-  // serving's control passes keep to, at macOS's pressure now: a warning that
-  // began during the start holds them at their floors.
-  resources->memoryGovernor().growToTargets(nativeLoop->monotonicMilliseconds(),
-                                            config.resources.memoryPressure ? config.resources.memoryPressure()
-                                                                            : MemoryPressure::Normal);
+  // Image admission restores the idle tower on demand. Grow experts again after host accounting settles.
+  const bool lentVision = resources->lendIdleVisionToExperts();
+  const auto grow = [&] {
+    resources->memoryGovernor().growToTargets(nativeLoop->monotonicMilliseconds(),
+        config.resources.memoryPressure ? config.resources.memoryPressure() : MemoryPressure::Normal);
+  };
+  grow();
+  if (lentVision && resources->streamedExpertStats()->growUnitBytes) {
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(kHostSettleMilliseconds));
+    grow();
+  }
 
   return std::unique_ptr<ServingRuntime>(
       new ServingRuntime(std::move(resources), std::move(modelRuntime), std::move(nativeLoop), ready,

@@ -310,6 +310,7 @@ public:
   // persistent tier's directory marks this process serving, on probation for
   // its first minute (CacheDirectory::beginServing).
   void beginServing();
+  [[nodiscard]] bool lendIdleVisionToExperts();
   // The engine reported its own failure: within probation, the next start
   // finds a persistent tier emptied (CacheDirectory::engineFailed).
   void engineFailed() noexcept;
