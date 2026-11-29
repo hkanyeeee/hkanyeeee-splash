@@ -370,7 +370,7 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
 // its rows in order from its states into theirs, capturing those inside.
 bool QwenTarget::addAneProjection(PrefillStep &step, const ops::Projection &projection, metal::MetalBuffer input,
                                   metal::MetalBuffer output, metal::MetalBuffer residual) const {
-  if (step.decode || warmupTrace_ || step.rows != 512 || backend_.capabilities().appleGpuFamily != 8 ||
+  if (step.decode || warmupTrace_ || step.rows != SPLASH_PREFILL_TOKEN_BUDGET || backend_.capabilities().appleGpuFamily != 8 ||
       backend_.capabilities().gpuCoreCount != 30 || geometry_.hiddenSize != 2048 || geometry_.packedGdnWidth != 12544 ||
       geometry_.gdnValueHeads != 32)
     return false;

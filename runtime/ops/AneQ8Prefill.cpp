@@ -9,7 +9,7 @@
 
 namespace splash::ops {
 namespace {
-constexpr uint32_t rows = 512;
+constexpr uint32_t rows = SPLASH_PREFILL_TOKEN_BUDGET;
 std::string tensor(uint32_t height, uint32_t width) {
   return "tensor<fp16, [1, 1, " + std::to_string(height) + ", " + std::to_string(width) + "]>";
 }

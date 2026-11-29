@@ -133,8 +133,8 @@ struct RuntimeGeometry final {
     if (const auto *layout = std::get_if<Qwen3_6MoeLayout>(&descriptor.target))
       result.groupMoe = parts.experts && layout->family == Qwen3_6MoeLayout{}.family;
     if (parts.experts || parts.kv) {
-      const bool wideGroup = kPrefillRows == 512 && m2Moe && result.groupMoe && !parts.kv;
-      result.prefillChunks = wideGroup ? 8 : kPrefillGroupChunks;
+      const bool wideGroup = (kPrefillRows == 512 || kPrefillRows == 1024) && m2Moe && result.groupMoe && !parts.kv;
+      result.prefillChunks = wideGroup ? 4096 / kPrefillRows : kPrefillGroupChunks;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;
