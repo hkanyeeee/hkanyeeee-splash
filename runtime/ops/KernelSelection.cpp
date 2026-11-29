@@ -400,7 +400,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
       calibration, step, w, {.registerTakes = unit.registerTakes, .decodeInt8Takes = unit.decodeInt8Takes}, {})};
   // The column and matrix tiles at the most splits, a unit of the fewest bits
   // per weight; the matrix tile runs every plan it takes.
-  if (configurations.front().tile == LinearTile::GgufPrefill)
+  if (configurations.front().mmaPrefill && w.rows <= decodeTileRows(step))
     configurations.front() = stagedProjection(calibration, step, w, {}, {});
   if (configurations.front().tile == LinearTile::GgufColumn)
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
