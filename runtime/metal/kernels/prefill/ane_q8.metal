@@ -32,12 +32,22 @@ kernel void ane_q8_validate(device const half4 *values [[buffer(0)]], device ato
 }
 
 kernel void ane_q8_output(device const half *x [[buffer(0)]], device bfloat *y [[buffer(1)]],
-                          device const uint *grid [[buffer(2)]], constant Dims &p [[buffer(3)]],
+                          device atomic_uint *grid [[buffer(2)]], constant Dims &p [[buffer(3)]],
                           uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  if (grid[0])
-    return;
+  if (!atomic_load_explicit(grid + 3, memory_order_relaxed)) return;
   threadgroup float tile[32 * 33];
-  transpose(x, y, p.rows, p.stride, g, tid, tile);
+  const uint tx = tid % 32, ty = tid / 32;
+  bool finite = true;
+  for (uint t = 0; t < 32; t += 8) {
+    const half value = x[(g.y * 32 + ty + t) * p.rows + g.x * 32 + tx];
+    finite = finite && ((as_type<ushort>(value) & 0x7c00u) != 0x7c00u);
+    tile[(ty + t) * 33 + tx] = float(value);
+  }
+  if (!simd_all(finite) && simd_is_first())
+    atomic_store_explicit(grid, p.rows / 64, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint t = 0; t < 32; t += 8)
+    y[(g.x * 32 + ty + t) * p.stride + g.y * 32 + tx] = bfloat(tile[tx * 33 + ty + t]);
 }
 
 // GPU residual columns are already complete. The fallback dispatch adds the residual itself on failure.
@@ -56,10 +66,4 @@ kernel void ane_q8_residual(device const half *x [[buffer(0)]], device const bfl
     const uint offset = (g.x * 32 + t + ty) * p.stride + g.y * 32 + tx;
     out[offset] = bfloat(float(residual[offset]) + tile[tx * 33 + t + ty]);
   }
-}
-
-kernel void ane_q8_tail(device const bfloat *input [[buffer(0)]], device bfloat *output [[buffer(1)]],
-                        constant Dims &p [[buffer(2)]], uint id [[thread_position_in_grid]]) {
-  const uint width = p.stride - p.n;
-  output[(id / width) * p.stride + p.n + id % width] = input[id];
 }

@@ -389,7 +389,7 @@ bool QwenTarget::addAneProjection(PrefillStep &step, const ops::Projection &proj
       return false;
     }
   }
-  return aneQ8_[kind]->add(step.graph, linear(step), input, output, step.buffers.linearScratch, projection, residual);
+  return aneQ8_[kind]->add(step.graph, linear(step), input, output, projection, residual);
 }
 
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
@@ -416,7 +416,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
         {b.gdnPacked, mixer.convolutionWeights, d->currentGdnStates, d->nextGdnStates, d->gdnTape,
          std::span(d->gdnTapeLanes).first(d->step.lanes), b.laneRows, step.rows, d->step.laneCap, mixer.decay,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
-        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input());
+        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
+        operators_.calibration().m2Moe);
   } else {
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {

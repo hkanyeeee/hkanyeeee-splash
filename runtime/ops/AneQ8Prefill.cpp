@@ -2,6 +2,7 @@
 #include "StderrLine.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/Gguf.h"
+#include "ops/KernelSelection.hpp"
 
 #include <array>
 #include <chrono>
@@ -19,9 +20,7 @@ AneQ8Prefill::AneQ8Prefill(metal::MetalBackend &backend, uint32_t inputWidth, ui
     : backend_(backend), inputs(inputWidth), stride(outputWidth), columns(aneColumns),
       input_(ane::Surface::create(backend, inputs, rows, ane::Surface::Element::Float16)),
       output_(ane::Surface::create(backend, columns, rows, ane::Surface::Element::Float16)),
-      tail_(backend.allocateBuffer(uint64_t{rows} * (stride - columns) * 2, metal::BufferStorage::Shared,
-                                   "Q8 GPU columns")),
-      fallbackGrid_(backend.allocateBuffer(3 * sizeof(uint32_t), metal::BufferStorage::Shared, "Q8 fallback grid")),
+      fallbackGrid_(backend.allocateBuffer(4 * sizeof(uint32_t), metal::BufferStorage::Shared, "Q8 fallback grid")),
       event_(backend.newSharedEvent()) {}
 
 AneQ8Prefill::Layer &AneQ8Prefill::prepare(const Projection &projection) {
@@ -95,10 +94,11 @@ void AneQ8Prefill::evaluate(Layer &layer) {
   grid[0] = ok ? 0 : rows / 64;
   grid[1] = columns / 64;
   grid[2] = 1;
+  grid[3] = ok;
 }
 
 bool AneQ8Prefill::add(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer input,
-                       metal::MetalBuffer output, LinearScratch scratch, const Projection &p,
+                       metal::MetalBuffer output, const Projection &p,
                        metal::MetalBuffer residual) {
   if (p.blocks().segments.empty())
     return false;
@@ -116,36 +116,38 @@ bool AneQ8Prefill::add(metal::CommandGraph &graph, const Linear &linear, metal::
     retired_ = true;
     return false;
   }
-  BlockWeights blocks{p.blocks().segments};
+  const auto &segments = p.blocks().segments;
   Projection firstTensor(first.outputSize, inputs, {{first}});
-  blocks.segments.front() =
+  const auto remaining =
       firstTensor.rows(backend_, {{columns, first.outputSize - columns}}).blocks().segments.front();
-  for (size_t i = 1; i < blocks.segments.size(); ++i)
-    blocks.segments[i].columnOffset -= columns;
-  Projection tail(stride - columns, inputs, std::move(blocks));
   const std::array dims{rows, inputs, columns, stride};
   graph.add("ane_q8_input", {input, input_.buffer}, dims, {inputs / 32, rows / 32, 1}, {256, 1, 1});
   graph.host([this, layer] { evaluate(*layer); }, {}, metal::HostStepGpu::Idle, {},
              [&] {
-               if (residual) {
-                 const auto &remaining = tail.blocks().segments.front();
-                 graph.add("gguf_prefill_mma_q80_r",
-                           {input, remaining.plane0, remaining.plane1Slot(), remaining.meta, output, residual},
-                           GgufPrefillParams{inputs, rows, stride, columns}, {rows / 64, (stride - columns) / 64, 1},
-                           {128, 1, 1});
-               } else {
-                 linear.addProjection(graph, input, tail, tail_, rows, scratch);
-               }
+               const auto gpuColumns = [&](const QuantizedSegment &segment, uint32_t offset) {
+                 if (segment.isFloat()) {
+                   addGgufFloat(graph, input, segment, output, rows, stride, offset, p.destination,
+                                selectFloatTile(linear.calibration(), rows, segment.outputSize, segment.formatId));
+                   return;
+                 }
+                 metal::BufferList bindings{input, segment.plane0, segment.plane1Slot(), segment.meta, output};
+                 if (residual) bindings.push_back(residual);
+                 const std::string kernel = std::string("gguf_prefill_mma_") + segment.name() + (residual ? "_r" : "_a");
+                 graph.add(kernel, std::move(bindings), GgufPrefillParams{inputs, rows, stride, offset},
+                           {rows / 64, segment.outputSize / GGUF_TILE_COLUMNS, 1}, {128, 1, 1});
+               };
+               gpuColumns(remaining, columns);
+               for (const auto &segment : std::span(segments).subspan(1))
+                 gpuColumns(segment, segment.columnOffset);
              },
              {fallbackGrid_, output_.buffer});
-  graph.add("ane_q8_validate", {output_.buffer, fallbackGrid_}, dims, {rows * columns / (256 * 4), 1, 1}, {256, 1, 1});
   metal::BufferList fallback{input, first.plane0, first.plane1Slot(), first.meta, output};
   if (residual) {
+    graph.add("ane_q8_validate", {output_.buffer, fallbackGrid_}, dims, {rows * columns / (256 * 4), 1, 1}, {256, 1, 1});
     graph.add("ane_q8_residual", {output_.buffer, residual, output, fallbackGrid_}, dims, {rows / 32, columns / 32, 1},
               {256, 1, 1});
     fallback.push_back(residual);
   } else {
-    graph.add("ane_q8_tail", {tail_, output}, dims, {rows * (stride - columns) / 256, 1, 1}, {256, 1, 1});
     graph.add("ane_q8_output", {output_.buffer, output, fallbackGrid_}, dims, {rows / 32, columns / 32, 1},
               {256, 1, 1});
   }

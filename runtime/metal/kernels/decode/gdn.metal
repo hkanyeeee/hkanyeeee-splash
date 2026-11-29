@@ -61,11 +61,12 @@ template <uint HeadDim, uint Rows> struct GdnPendingShared {
 // faster than the base, 16-row trees 0.4-1.5% faster than with rows of
 // HeadDim values and up to 1.4% faster than with rows padded to HeadDim + 2
 // (0.3% slower in one case of eight), 8-row trees within 1.3% of either.
-template <uint HeadDim, uint Rows> struct GdnDecodeShared {
-  static_assert(Rows % kDecodeSimdgroups == 0 && Rows <= SPLASH_TARGET_VERIFY_ROWS && Rows <= 32,
+template <uint HeadDim, uint Rows, uint Groups = kDecodeSimdgroups> struct GdnDecodeShared {
+  static constexpr constant uint Simdgroups = Groups;
+  static_assert(Rows % Groups == 0 && Rows <= SPLASH_TARGET_VERIFY_ROWS && Rows <= 32,
                 "whole rows a simdgroup, and a lane of the simdgroup a row");
   // The rows each simdgroup holds.
-  static constexpr constant uint Passes = Rows / kDecodeSimdgroups;
+  static constexpr constant uint Passes = Rows / Groups;
   bfloat queries[Rows * HeadDim];
   bfloat keys[Rows * HeadDim];
   bfloat values[HeadDim * Rows];
@@ -137,13 +138,13 @@ inline uint gdn_decode_path(device const SplashTreeRow *tree, uint row) {
 // threadgroup memory for the recurrence. A simdgroup's rows past the block's
 // write none of theirs, but the pending rows and the state's carried rows.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
-          uint PackedWidth, uint Rows>
+          uint PackedWidth, uint Rows, uint GroupsPerHead>
 inline void gdn_decode_prologue(
     device const bfloat *packed, device const bfloat *conv_weights,
     GdnConvHistory history, uint pending_path, device bfloat *conv_state_out,
     GdnTape pending_tape, GdnTape step_tape, device const SplashTreeRow *tree,
     uint rows, device const float *a_scale, device const bfloat *dt_bias,
-    threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint value_head, uint lane,
+    threadgroup GdnDecodeShared<HeadDim, Rows, GroupsPerHead> &shared, uint value_head, uint lane,
     uint simd_group) {
   constexpr uint Taps = SPLASH_GDN_CONVOLUTION_TAPS;
   constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
@@ -180,8 +181,8 @@ inline void gdn_decode_prologue(
       carry_k[g] = shared_writer ? history.at(simd_group, k_channel + 32 * g) : bfloat(0.0f);
     }
   }
-  for (uint pass = 0; pass < GdnDecodeShared<HeadDim, Rows>::Passes; ++pass) {
-    const uint token = simd_group + pass * kDecodeSimdgroups;
+  for (uint pass = 0; pass < GdnDecodeShared<HeadDim, Rows, GroupsPerHead>::Passes; ++pass) {
+    const uint token = simd_group + pass * GroupsPerHead;
     // Pending row `token` is the pending path's row at that depth.
     if (token < uint(popcount(pending_path)))
       gdn_load_pending<KeyHeads, ValueHeads, HeadDim, Rows>(
@@ -309,16 +310,16 @@ inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
 // is loaded before these rows' state is stored. State is the stored element:
 // float, or bfloat, widened as it is loaded and rounded to nearest even as
 // it is stored; the arithmetic is fp32 with either.
-template <uint HeadDim, uint Rows, uint RowsInFlight, bool Tree, class State>
+template <uint HeadDim, uint Rows, uint RowsInFlight, bool Tree, class State, uint GroupsPerHead>
 inline void gdn_decode_scan(device const State *state_in,
                             device State *state_out,
-                            threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
+                            threadgroup GdnDecodeShared<HeadDim, Rows, GroupsPerHead> &shared,
                             uint pending, uint rows, uint value_head,
                             uint lane, uint simd_group) {
-  constexpr uint Batches = HeadDim / kDecodeSimdgroups;
+  constexpr uint Batches = HeadDim / GroupsPerHead;
   static_assert(Batches % RowsInFlight == 0, "rows in flight tile the head");
   const auto base = [&](uint batch, uint r) {
-    const uint value_dim = (batch + r) * kDecodeSimdgroups + simd_group;
+    const uint value_dim = (batch + r) * GroupsPerHead + simd_group;
     return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
   };
   threadgroup const float *transformed =
@@ -330,7 +331,7 @@ inline void gdn_decode_scan(device const State *state_in,
   for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
     uint value_dim[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r)
-      value_dim[r] = (batch + r) * kDecodeSimdgroups + simd_group;
+      value_dim[r] = (batch + r) * GroupsPerHead + simd_group;
     gdn_fold_rows<HeadDim, Rows, RowsInFlight>(state, shared.pending, pending, value_dim, lane);
     float upcoming[RowsInFlight][4] = {};
     if (batch + RowsInFlight < Batches) {
@@ -417,8 +418,8 @@ inline void gdn_decode_scan(device const State *state_in,
 // Whether the block's `rows` rows are a chain, each row's parent the row
 // before it, from their paths the prologue left. Every simdgroup reads the
 // same paths, so every thread takes the same branch on it.
-template <uint HeadDim, uint Rows>
-inline bool gdn_decode_chain(threadgroup const GdnDecodeShared<HeadDim, Rows> &shared, uint rows, uint lane) {
+template <uint HeadDim, uint Rows, uint GroupsPerHead>
+inline bool gdn_decode_chain(threadgroup const GdnDecodeShared<HeadDim, Rows, GroupsPerHead> &shared, uint rows, uint lane) {
   return simd_all(lane >= rows || shared.paths[lane] == (2u << lane) - 1u);
 }
 
@@ -432,13 +433,13 @@ inline bool gdn_decode_chain(threadgroup const GdnDecodeShared<HeadDim, Rows> &s
 // of its rows (zero for the others) and its transformed query z_-1, which
 // takes the q/k rows' place once every row read them, go to threadgroup
 // memory for gdn_decode_scan.
-template <uint HeadDim, uint Rows>
-inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint rows, uint lane,
+template <uint HeadDim, uint Rows, uint GroupsPerHead>
+inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows, GroupsPerHead> &shared, uint rows, uint lane,
                                  uint simd_group) {
-  constexpr uint Passes = GdnDecodeShared<HeadDim, Rows>::Passes;
+  constexpr uint Passes = GdnDecodeShared<HeadDim, Rows, GroupsPerHead>::Passes;
   float z[Passes][4], coefficient[Passes];
   for (uint pass = 0; pass < Passes; ++pass) {
-    const uint token = simd_group + pass * kDecodeSimdgroups;
+    const uint token = simd_group + pass * GroupsPerHead;
     coefficient[pass] = 0.0f;
     if (token >= rows)
       continue;
@@ -466,7 +467,7 @@ inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &sha
   static_assert(sizeof(shared.queries) + sizeof(shared.keys) == Rows * HeadDim * sizeof(float),
                 "the transformed queries take the q/k rows' place");
   for (uint pass = 0; pass < Passes; ++pass) {
-    const uint token = simd_group + pass * kDecodeSimdgroups;
+    const uint token = simd_group + pass * GroupsPerHead;
     if (token >= rows)
       continue;
     for (uint i = 0; i < 4; ++i)
@@ -487,8 +488,8 @@ inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &sha
 // differently. Leaves the gated row in shared.rows for the out-projection
 // table.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
-          uint PackedWidth, uint Rows, class W>
-inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
+          uint PackedWidth, uint Rows, class W, uint GroupsPerHead>
+inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows, GroupsPerHead> &shared,
                             device const bfloat *packed,
                             device const W *norm_weight, device bfloat *hidden,
                             bool tiled, bool sigmoid_gate, uint value_head, uint lane,
@@ -527,7 +528,7 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
 
 // Grid {value heads, lanes}.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
-          uint PackedWidth, uint Rows, uint RowsInFlight, class Table, class W, class State>
+          uint PackedWidth, uint Rows, uint RowsInFlight, class Table, class W, class State, uint GroupsPerHead>
 inline void gdn_decode_batch_phase(
     device const bfloat *packed, device const bfloat *conv_weights,
     device const uchar *current0, device const uchar *current1,
@@ -542,7 +543,7 @@ inline void gdn_decode_batch_phase(
     device const SplashTreeRow *tree,
     device const SplashLaneRows *lane_rows, constant GDNDecodeBatchParams &params,
     uint2 group, uint lane, uint simd_group,
-    threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
+    threadgroup GdnDecodeShared<HeadDim, Rows, GroupsPerHead> &shared,
     device typename Table::Elem *table, device float *sums) {
   constexpr uint ValueWidth = ValueHeads * HeadDim;
   uint batch = group.y;
@@ -591,8 +592,8 @@ inline void gdn_decode_batch_phase(
   // The gate and the table need no barrier past here: a simdgroup's rows
   // past the block's are done.
   const bool tiled = (params.flags & GDN_TILED_HEADS) != 0;
-  for (uint pass = 0; pass < GdnDecodeShared<HeadDim, Rows>::Passes; ++pass) {
-    const uint token = simd_group + pass * kDecodeSimdgroups;
+  for (uint pass = 0; pass < GdnDecodeShared<HeadDim, Rows, GroupsPerHead>::Passes; ++pass) {
+    const uint token = simd_group + pass * GroupsPerHead;
     if (token >= rows)
       return;
     gdn_decode_gate<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows>(
@@ -717,13 +718,16 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
 #define GDN_DECODE_THREADS \
     uint2 group [[threadgroup_position_in_grid]], \
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
-#define GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State) \
-    threadgroup GdnDecodeShared<HeadDim, Rows> shared; \
-    gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, 2, Layout, W, State>( \
+#define GDN_DECODE_SIZED_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, Simdgroups, StateRows) \
+    threadgroup GdnDecodeShared<HeadDim, Rows, Simdgroups> shared; \
+    gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, StateRows, Layout, W, State>( \
         packed, conv_weights, current0, current1, current2, current3, current4, current5, current6, current7, next0, \
         next1, next2, next3, next4, next5, next6, next7, tape, a_scale, dt_bias, \
         gdn_norm_weight, gdn_hidden, tree, lane_rows, params, group, lane, simd_group, shared, \
         table, sums);
+#define GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State) \
+    GDN_DECODE_SIZED_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, \
+                          kDecodeSimdgroups, 2)
 // Entries without a table pass null pointers, which skip the write; their Layout only completes the template.
 #define GDN_DECODE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, W, State) \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
@@ -759,6 +763,14 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                           SPLASH_TARGET_VERIFY_ROWS, Layout, W, bfloat)
 
 // Two rows overlap reductions and arithmetic without the register cost of four.
+// Four simdgroups per value head, each advancing eight state rows together.
+// This overlaps independent row reductions while keeping the scan's FP32 order.
+kernel void verify_gdn_m2_table16f_vh32_f32_bf16_state_r16(
+    GDN_DECODE_BUFFERS(float), device gguf_sg::Table16F::Elem *table [[buffer(25)]], device float *sums [[buffer(26)]],
+    constant GDNDecodeBatchParams &params [[buffer(27)]], GDN_DECODE_THREADS) {
+  GDN_DECODE_SIZED_BODY(16, 32, 128, 8192, 12544, 16, table, sums, gguf_sg::Table16F, float, bfloat, 4, 8)
+}
+
 GDN_DECODE_ENTRY(verify_gdn_fused, 16, 48, 128, 10240, 16640, bfloat)
 GDN_DECODE_ENTRY(verify_gdn_fused_vh32, 16, 32, 128, 8192, 12544, bfloat)
 // Table16 feeds the register tile, after norms that are F32 (a GGUF's) or bf16 (an MLX target's).

@@ -235,7 +235,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
 
 PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                              GdnShape shape, uint32_t layer,
-                             GdnStateStrides state, GdnHeadOrder order, LinearInput input) {
+                             GdnStateStrides state, GdnHeadOrder order, LinearInput input, bool m2Moe) {
   const uint32_t lanes = static_cast<uint32_t>(buffers.tapes.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
@@ -302,10 +302,15 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
                                    buffers.hidden, buffers.tree, buffers.laneRows});
   if (prepare)
     bindings.insert(bindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
-  const std::string name = std::string("verify_gdn_fused") + tableSuffix(input) + std::string(kernel.suffix);
+  const bool wideState = m2Moe && lanes == 1 && most > SPLASH_GDN_NARROW_ROWS &&
+                         input == LinearInput::Table16F && buffers.mixerNorm.float32 &&
+                         shape.valueHeads == 32 && shape.packedWidth == 12544 && state.format == GdnStateFormat::BFloat16;
+  const auto name = std::string(wideState ? "verify_gdn_m2" : "verify_gdn_fused") + tableSuffix(input) +
+                    std::string(kernel.suffix);
   graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension), state.format) +
                 (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
-            std::move(bindings), params, {shape.valueHeads, lanes, 1});
+            std::move(bindings), params, {shape.valueHeads, lanes, 1},
+            {wideState ? 128u : metal::CommandGraph::kDefaultThreads, 1, 1});
   if (!prepare) return {};
   return {buffers.hidden, input};
 }
