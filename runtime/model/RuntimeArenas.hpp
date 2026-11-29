@@ -328,6 +328,13 @@ struct TargetRows final {
 [[nodiscard]] std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeometry &target,
                                                                        const TargetRows &shape);
 
+struct TargetTensorLayout {
+  std::array<uint64_t, targetTensorCount> sizes{};
+  std::array<uint64_t, targetTensorCount> offsets{};
+  uint64_t bytes = 0;
+};
+[[nodiscard]] TargetTensorLayout targetTensorLayout(const QwenTargetGeometry &target, const TargetRows &shape);
+
 // The target step tensors of a command (TargetRows), views of an arena's
 // allocation from `offset` on: a prompt's (the prefill arena's) or a decode
 // step's (the decode arena's, which runs between a prompt's passes). Row
@@ -337,24 +344,21 @@ struct TargetRows final {
 class TargetArena final {
 public:
   [[nodiscard]] static uint64_t bytes(const QwenTargetGeometry &target, const TargetRows &shape) {
-    uint64_t total = 0;
-    for (const uint64_t value : targetTensorBytes(target, shape))
-      total = checkedAdd(total, alignUp(value), "target arena");
-    return total;
+    return targetTensorLayout(target, shape).bytes;
   }
 
   TargetArena(metal::MetalBackend &backend, const metal::MetalBuffer &base, uint64_t offset,
               const QwenTargetGeometry &target, const TargetRows &shape)
       : shape_(shape) {
-    const auto sizes = targetTensorBytes(target, shape);
-    uint64_t cursor = offset;
-    for (uint32_t index = 0; index < sizes.size(); ++index) {
-      if (sizes[index]) {
-        tensors_[index] = backend.view(base, cursor, sizes[index]);
+    const auto layout = targetTensorLayout(target, shape);
+    for (uint32_t index = 0; index < layout.sizes.size(); ++index) {
+      const uint64_t size = layout.sizes[index];
+      if (size) {
+        const uint64_t start = checkedAdd(offset, layout.offsets[index], "target tensor offset");
+        tensors_[index] = backend.view(base, start, size);
         if (shape.chunks > 1 && targetGroupTensor(static_cast<TargetTensor>(index)))
-          chunkViews_[index] = groupViews(backend, base, cursor, sizes[index], shape.chunks);
+          chunkViews_[index] = groupViews(backend, base, start, size, shape.chunks);
       }
-      cursor += alignUp(sizes[index]);
     }
     if (shape.groupMoe) {
       const auto whole = [&](TargetTensor t) { return tensors_[static_cast<uint32_t>(t)]; };

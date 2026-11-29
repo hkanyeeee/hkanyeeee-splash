@@ -431,6 +431,53 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
   }
 }
 
+// Grouped mixer and expert temporaries can share bytes only across phases.
+void checkGroupedScratchLifetimes(const model::LoadedModel &loaded) {
+  DeviceCapabilities device{};
+  device.appleGpuFamily = 8;
+  device.gpuCoreCount = 30;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::Off);
+  const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::BFloat16, ops::GdnStateFormat::BFloat16,
+                                                     {.experts = true}, 2, true);
+  auto shape = model::prefillTargetRows(geometry, plans);
+  using T = model::TargetTensor;
+  using M = ops::MoeScratch;
+  const auto phase = [](T tensor) {
+    if (tensor >= T::GdnPacked && tensor <= T::GdnHidden) return 1;
+    if (tensor >= T::FullPacked && tensor <= T::AttentionHidden) return 2;
+    for (size_t i = 0; i < ops::kMoeScratchFields.size(); ++i) {
+      const auto member = ops::kMoeScratchFields[i].buffer;
+      if (tensor == model::moeScratchTensor<T>(i) &&
+          (member == &M::groupedInput || member == &M::expertIntermediate || member == &M::expertOutput)) return 3;
+    }
+    return 0;
+  };
+  shape.groupMoe = false;
+  const auto ordinary = model::targetTensorLayout(geometry.target, shape);
+  uint64_t next = 0;
+  for (uint32_t i = 0; i < ordinary.sizes.size(); ++i) {
+    require(ordinary.offsets[i] == next, "ordinary target tensor offset changed");
+    next += alignUp(ordinary.sizes[i]);
+  }
+  require(next == ordinary.bytes, "ordinary target arena size differs from its tensors");
+  shape.groupMoe = true;
+  const auto shared = model::targetTensorLayout(geometry.target, shape);
+  require(shared.sizes == ordinary.sizes && shared.bytes < ordinary.bytes, "grouped target scratch did not share space");
+  for (uint32_t i = 0; i < shared.sizes.size(); ++i) {
+    if (!shared.sizes[i]) continue;
+    require(alignUp(shared.offsets[i]) == shared.offsets[i] &&
+            shared.offsets[i] + shared.sizes[i] <= shared.bytes, "target scratch lies outside the arena");
+    for (uint32_t j = 0; j < i; ++j) {
+      if (!shared.sizes[j] || shared.offsets[i] >= shared.offsets[j] + shared.sizes[j] ||
+          shared.offsets[j] >= shared.offsets[i] + shared.sizes[i]) continue;
+      auto left = static_cast<T>(i), right = static_cast<T>(j);
+      require(!model::targetGroupTensor(left) && !model::targetGroupTensor(right) &&
+              phase(left) && phase(right) && phase(left) != phase(right), "simultaneously live target tensors overlap");
+    }
+  }
+  std::cout << "M2 grouped target arena saves " << ordinary.bytes - shared.bytes << " bytes\n";
+}
+
 // A MoE plan runs its experts' int8 passes only where the block's experts
 // take them (MoeShape::int8Experts), int8 activations are on, the device's
 // dense prefill runs the int8 tile and the chunk has more rows than the
@@ -902,6 +949,7 @@ int main() {
     checkDecodeStepRows(loadedModel<model::Qwen3_8Weights>());
     checkDecodeStepRows(loadedModel<model::Qwen3_6MoeWeights>());
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>());
+    checkGroupedScratchLifetimes(loadedModel<model::Qwen3_6MoeWeights>());
     checkMoeInt8Passes(loadedModel<model::Qwen3_6MoeWeights>());
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     checkDecodeStepMoe(loadedModel<model::Qwen4ExpWeights>());
