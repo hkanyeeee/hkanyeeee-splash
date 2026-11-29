@@ -497,6 +497,9 @@ void m2Plans() {
                 "Apple7/8 register projection must hold a whole FP32 activation table");
       }
       require(config.mmaPrefill == (legacy && rows > 32), "Apple7/8 32-row prefill crossover");
+      ProjectionShape rotated{.outputSize = 6144, .inputSize = 2048, .rotated = true};
+      require(linear.scratchSize(rotated, rows).rotated >= uint64_t{2048} * projection.storageRows() * 2,
+              "rotation scratch does not cover the selected projection's storage rows");
       require(plans.moe(routedShape, kRouterFormat, rows, StepKind::Prefill).configuration().simdgroupMma == legacy,
               "Qwen3.6 experts must use the device tile");
     }

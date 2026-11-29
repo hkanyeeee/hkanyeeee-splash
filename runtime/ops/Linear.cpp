@@ -271,7 +271,9 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   // the staged tile's or the matrix tile's fragments, the prefill tiles'
   // whole 128-row tiles.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
-  const uint32_t storage = rows <= (step_ == StepKind::Decode ? kMaximumStagedRows : kMaximumDecodeTileRows)
+  const uint32_t decodeRows = calibration_.simdgroupMma ? 32u :
+      step_ == StepKind::Decode ? kMaximumStagedRows : kMaximumDecodeTileRows;
+  const uint32_t storage = rows <= decodeRows
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
                                : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
