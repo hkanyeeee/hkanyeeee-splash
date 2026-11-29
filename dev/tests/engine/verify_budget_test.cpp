@@ -1109,21 +1109,20 @@ void invalidSteps() {
   // Four lanes of four rows hold their anchors alone.
   rejects([&] { StepCosts costs(kClasses, StepCosts::kLanes, false); }, "hold nothing past its lanes' anchors",
           "a table of the anchors alone was made");
-  // The startup runway of a runtime's lanes holds each lane count's
-  // measurement from page 5 (ExecutionLimits::runwayPages): four lanes' 64
-  // pages hold four lanes of 14 points, a MoE target's most today, eight
-  // lanes' 128 eight lanes of 14 at 128 rows a step; a table of a class every
-  // row makes runs past eight lanes' and is refused.
+  // Verify both runway profiles and exercise the production offset.
   using splash::model::ExecutionLimits;
-  static_assert(ExecutionLimits::runwayPages(32, 1) == 64 && ExecutionLimits::runwayPages(32, 4) == 64 &&
-                ExecutionLimits::runwayPages(32, 8) == 128 && ExecutionLimits::runwayPages(128, 5) == 128);
+  constexpr bool compact = ExecutionLimits::prefillTokenBudget == 512;
+  constexpr uint32_t start = ExecutionLimits::decodeRunwayStart;
+  static_assert(ExecutionLimits::runwayPages(32, 1, 1) ==
+                (ExecutionLimits::warmupKvPages + 31) / 32 * 32);
+  static_assert(!compact || (start == 0 && ExecutionLimits::runwayPages(1, 2, 1) == 16));
   std::vector<uint32_t> everyRow;
   for (uint32_t row = 1; row <= 128; ++row) everyRow.push_back(row);
   const StepCosts every(everyRow, 128, false), moe(kClasses, 128, true), four(kClasses, 64, true);
-  rejects([&] { every.requireRunway(5, ExecutionLimits::runwayPages(128, 8), 8); }, "startup runway",
+  rejects([&] { every.requireRunway(start, ExecutionLimits::runwayPages(128, 8, 1), 8); }, "startup runway",
           "a table whose measurement runs past the startup runway was taken");
-  moe.requireRunway(5, ExecutionLimits::runwayPages(32, 8), 8);
-  four.requireRunway(5, ExecutionLimits::runwayPages(32, 4), 4);
+  moe.requireRunway(start, ExecutionLimits::runwayPages(32, 8, 1), 8);
+  four.requireRunway(start, ExecutionLimits::runwayPages(32, 4, 1), 4);
   StepCosts costs(kClasses, 64, false);
   const size_t points = costs.points(2).size();
   for (const std::vector<std::vector<double>> &replays :
