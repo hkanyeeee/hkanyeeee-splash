@@ -277,7 +277,7 @@ void checkPrefillInt8Scratch() {
 
 // Where a start gives no --activations its model's family gives the default (ModelDescriptor::activations):
 // bf16 for Inkling-2, auto's int8 paths for every other family. So on a GPU with int8-activation paths (Apple10,
-// Apple11) Inkling-2's plans by default run an af4g64 projection's 2048-row chunk on the bf16 prefill tile and score
+// Apple11) Inkling-2's plans by default run an af4g64 projection's full prefill chunk on the bf16 prefill tile and score
 // no INT8 queries after 32K tokens, --activations auto gives it both as it gives every family, and a Qwen
 // target's default takes both as it did.
 void checkFamilyActivations() {
@@ -304,7 +304,7 @@ void checkFamilyActivations() {
     // Whether the plans of a start that gave `given`, or nothing, take the int8 paths.
     const auto int8Paths = [&](std::optional<ops::Int8Activations> given, const model::ModelDescriptor &model) {
       const ops::ExecutionPlans plans(device, given.value_or(model.activations()));
-      const bool tile = plans.linear().plan(af4, 2048, ops::LinearEpilogue::Residual).configuration().tile ==
+      const bool tile = plans.linear().plan(af4, model::ExecutionLimits::prefillTokenBudget, ops::LinearEpilogue::Residual).configuration().tile ==
                         ops::LinearTile::GgufPrefillInt8;
       const bool queries = plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout))
                                .splitPipeline()

@@ -1116,6 +1116,10 @@ void invalidSteps() {
   static_assert(ExecutionLimits::runwayPages(32, 1, 1) ==
                 (ExecutionLimits::warmupKvPages + 31) / 32 * 32);
   static_assert(!compact || (start == 0 && ExecutionLimits::runwayPages(1, 2, 1) == 16));
+  static_assert(ExecutionLimits::prefillTokenBudget != 2048 ||
+                (start == 5 && ExecutionLimits::runwayPages(32, 1, 1) == 64 &&
+                 ExecutionLimits::runwayPages(32, 4, 1) == 64 && ExecutionLimits::runwayPages(32, 8, 1) == 128 &&
+                 ExecutionLimits::runwayPages(128, 5, 1) == 128));
   std::vector<uint32_t> everyRow;
   for (uint32_t row = 1; row <= 128; ++row) everyRow.push_back(row);
   const StepCosts every(everyRow, 128, false), moe(kClasses, 128, true), four(kClasses, 64, true);

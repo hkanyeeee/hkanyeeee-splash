@@ -147,7 +147,7 @@ void moe() {
                              .sharedSlices = 2,
                              .sharedGate = false};
   for (const MoeShape shape : {MoeShape{256, 8, 2, 512}, MoeShape{2048, 256, 8, 512}, kSlices}) {
-    for (uint32_t rows = 1; rows <= 2048; ++rows)
+    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
       checkMoe(MoE::plan(shape, rows, {MoeExpertTile::M32}).workspace(), shape, rows, 32);
     const auto single = MoE::plan(shape, 8, {MoeExpertTile::M8}).workspace();
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
@@ -160,7 +160,7 @@ void moe() {
                       lanes * single.tileDescriptorsBytes,
               "batched decode workspace exceeds per-lane allocation bound");
     }
-    for (const uint32_t rows : {0U, 2049U})
+    for (const uint32_t rows : {0U, SPLASH_PREFILL_TOKEN_BUDGET + 1})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");
   }

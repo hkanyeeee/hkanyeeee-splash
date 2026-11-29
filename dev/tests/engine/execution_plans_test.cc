@@ -142,7 +142,7 @@ void baselinePlans() {
     for (auto shape : moeShapes) {
       // A bound holds the plan of every step up to its rows: a decode step's
       // and a prompt chunk's.
-      for (const uint32_t most : {kStepRows, 2048U}) {
+      for (const uint32_t most : {kStepRows, SPLASH_PREFILL_TOKEN_BUDGET}) {
         const auto bound = plans.moeWorkspace(shape, kRouterFormat, most, StepKind::Prefill);
         for (uint32_t rows = 1; rows <= most; ++rows)
           covers(bound, plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).workspace(), 1, kMoeWorkspaceFields);
@@ -290,8 +290,9 @@ void ggufMoePlans() {
     for (const auto [routerFormat, first] :
          {std::pair{uint32_t{GGUF_FMT_BF16}, 321U}, std::pair{QuantizedSegment::kFloat32, 449U},
           std::pair{uint32_t{GGUF_FMT_AF8G64}, 705U}}) {
-      const MoeWorkspace bound = plans.moeWorkspace(shape, routerFormat, 2048, StepKind::Prefill);
-      for (uint32_t rows : {1U, 8U, 17U, 32U, 33U, 100U, 256U, 257U, 320U, 321U, 448U, 449U, 704U, 705U, 2048U}) {
+      const MoeWorkspace bound = plans.moeWorkspace(shape, routerFormat, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill);
+      for (uint32_t rows : {1U, 8U, 17U, 32U, 33U, 100U, 256U, 257U, 320U, 321U, 448U, 449U, 704U, 705U, SPLASH_PREFILL_TOKEN_BUDGET}) {
+        if (rows > SPLASH_PREFILL_TOKEN_BUDGET) continue;
         const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Prefill);
         const FloatTile router = family != 9 && rows >= first ? FloatTile::NeuralAccelerator : FloatTile::Simdgroup;
         require(plan.tileRows() == (rows <= 32 ? 8U : 32U) && plan.configuration().ggufRouterTile == router,
@@ -302,11 +303,11 @@ void ggufMoePlans() {
     // The prefill bound is the bound of the device's plans: from 33 rows
     // their 32-row tiles (26624 grouped rows at 2048 rows).
     MoeWorkspace devicePlans;
-    for (uint32_t rows = 1; rows <= 2048; ++rows) {
+    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
       const MoeWorkspace workspace = plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).workspace();
       for (const auto field : kMoeWorkspaceFields) devicePlans.*field = std::max(devicePlans.*field, workspace.*field);
     }
-    require(plans.moeWorkspace(shape, kRouterFormat, 2048, StepKind::Prefill) == devicePlans,
+    require(plans.moeWorkspace(shape, kRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill) == devicePlans,
             "GGUF MoE prefill bound is not the bound of the device's plans");
   }
   // The M5 Pro (Apple10, 16 to 31 cores) runs a prefill chunk whose routes
@@ -332,13 +333,15 @@ void ggufMoePlans() {
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
     const bool pro = family == 10 && cores >= 16 && cores < 32, sixtyFour = pro && cores >= 20;
-    for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
+    for (const uint32_t rows : {33U, 1024U, 2047U, 2048U}) {
+      if (rows > SPLASH_PREFILL_TOKEN_BUDGET) continue;
       for (const auto &[block, wide] : {std::pair{shape, sixtyFour && rows == 2048},
                                         {eightOf128, (sixtyFour && rows >= 1024) || (pro && rows == 2048)}})
         require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == (wide ? 64U : 32U),
                 "GGUF MoE prefill plan of " + std::to_string(block.experts) + " experts on Apple" +
                     std::to_string(family) + ", " + std::to_string(cores) + " cores, at " + std::to_string(rows) +
                     " rows left its tiles");
+    }
     for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
       require(plans.moe(flint, kRouterFormat, rows, StepKind::Prefill).tileRows() <= 32,
               "Flint's MoE prefill plan on Apple" + std::to_string(family) + ", " + std::to_string(cores) +
@@ -347,12 +350,12 @@ void ggufMoePlans() {
       for (uint32_t lanes = 1; lanes <= 4; ++lanes)
         require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode).tileRows() <= 32,
                 "a GGUF MoE decode plan runs 64-row tiles");
-      const MoePlan widest = plans.moe(block, kRouterFormat, 2048, StepKind::Prefill);
-      covers(plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill), widest.workspace(), 1,
+      const MoePlan widest = plans.moe(block, kRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill);
+      covers(plans.moeWorkspace(block, kRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill), widest.workspace(), 1,
              kMoeWorkspaceFields);
     }
   }
-  rejects([&] { (void)MoE::plan(flint, 2048, MoeConfig{MoeExpertTile::M64}); },
+  rejects([&] { (void)MoE::plan(flint, SPLASH_PREFILL_TOKEN_BUDGET, MoeConfig{MoeExpertTile::M64}); },
           "no 64-row passes for two shared slices", "a MoE plan of two shared slices on 64-row tiles was accepted");
 }
 
