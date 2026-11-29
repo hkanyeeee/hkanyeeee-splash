@@ -202,11 +202,22 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
               params, {uint64_t{end - begin} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
     // A threadgroup loads the rows it carries before it stores them, and no
     // other one reads or writes those rows, so a run continues in place.
-    graph.add(scan,
-              {queries, keys, values, decay, beta, recurrent, recurrentOut,
-               rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2)},
-              params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
-              {SPLASH_GDN_SCAN_THREADS, 1, 1});
+    const auto outputRows = rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2);
+    const uint32_t blocks = (params.tokens + 7) / 8;
+    const bool blockScan = backend.capabilities().appleGpuFamily == 8 && backend.capabilities().gpuCoreCount == 30 &&
+        shape.valueHeads == 32 && shape.keyHeads == 16 && shape.headDimension == 128 &&
+        state == GdnStateFormat::BFloat16 && params.tokens >= 64 &&
+        buffers.hidden.sizeBytes() >= uint64_t{blocks} * 32 * 152 * sizeof(float);
+    if (blockScan) {
+      graph.add("gdn_block_coefficients", {queries, keys, decay, beta, buffers.hidden},
+                params, {blocks, 32, 1}, {32, 1, 1});
+      graph.add("gdn_block_scan", {queries, keys, values, buffers.hidden, recurrent, recurrentOut, outputRows},
+                params, {128, 1, 1}, {128, 1, 1});
+    } else {
+      graph.add(scan, {queries, keys, values, decay, beta, recurrent, recurrentOut, outputRows},
+                params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
+                {SPLASH_GDN_SCAN_THREADS, 1, 1});
+    }
     if (index < captures.size() && captures[index].tokens == end) {
       if (codes)
         StateCodec::addQuantize(graph, recurrentOut, captures[index].recurrent, codec);
