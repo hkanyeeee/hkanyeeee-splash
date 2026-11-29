@@ -229,6 +229,7 @@ private:
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
   uint32_t dispatchCount_ = 0;
   bool registerTile_ = false;
+  uint32_t registerDispatchTiles_ = 16;
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;

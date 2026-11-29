@@ -527,7 +527,7 @@ void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Quer
   const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history, 0, 0, 0});
   const std::string what = describe(data, "prefill") + " rows " + std::to_string(rows);
   double largest = 0;
-  split.insert(split.begin(), rows);
+  split.insert(split.begin(), std::min(rows, kv::kChunkedPrefillMaximumRows));
   bool whole = true;
   for (const uint32_t chunk : split) {
     for (uint32_t first = 0; first < rows; first += chunk) {

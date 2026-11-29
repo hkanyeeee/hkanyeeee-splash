@@ -255,6 +255,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   AttentionPlan plan(layout, queryHeads, sparse, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
   plan.registerTile_ = calibration.registerCores != 0;
+  // On the 30-core M2 Max, a 1024-row chunk has only two history splits per tile.
+  // Dispatching all 128 query tiles together keeps the cores occupied. The page
+  // partitions, partial slots and per-row reduction order stay the same.
+  if (calibration.registerCores == 30 && queryHeads == 16 && layout.kvHeads == 2 &&
+      layout.headDimension == 256 && layout.format == kv::Format::BFloat16 && !sparse && !variant.windowTokens)
+    plan.registerDispatchTiles_ = 128;
   uint64_t splitReads = 0;
   for (const kv::ChunkedPrefillParams &chunk : sequences) {
     const uint32_t tiles = kv::attentionTiles(chunk.chunk_tokens);
@@ -488,17 +494,18 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
         run.splits = std::max(run.splits, sequence.splits);
         run.slots += tiles * sequence.splits;
       }
-      if (plan.registerTile_ && run.tiles > 16) {
+      const uint32_t tileLimit = run.sequences == 1 && !rows.tree ? plan.registerDispatchTiles_ : 16;
+      if (plan.registerTile_ && run.tiles > tileLimit) {
         for (uint32_t d = 0; d < run.sequences; ++d) {
           const uint32_t s = run.sequence[d];
           const auto &sequence = planned[s];
           const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
-          for (uint32_t skip = 0; skip < tiles; skip += 16) {
+          for (uint32_t skip = 0; skip < tiles; skip += tileLimit) {
             AttentionPlan::Dispatch piece{};
             piece.sequences = 1;
             piece.sequence[0] = s;
             piece.splits = sequence.splits;
-            piece.tiles = std::min(16u, tiles - skip);
+            piece.tiles = std::min(tileLimit, tiles - skip);
             slot = encode(piece, layer, slot, skip);
           }
         }

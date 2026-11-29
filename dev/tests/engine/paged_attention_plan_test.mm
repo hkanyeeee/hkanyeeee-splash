@@ -36,6 +36,9 @@
 
 namespace {
 
+constexpr uint32_t kFullPrefill = std::min(2048u, splash::kv::kChunkedPrefillMaximumRows);
+constexpr uint32_t kRaggedPrefill = std::min(1057u, kFullPrefill - 1);
+
 // The attention row these plans take: the Apple10 row (KernelCalibration.hpp),
 // with int8 activations on (kInt8), or off, where its plans score bf16
 // queries (kBf16).
@@ -122,7 +125,7 @@ std::string locatedSplitName(kv::Layout layout) {
 void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
   const std::string split = pipelineName(true, queryHeads, layout), reduce = pipelineName(false, queryHeads, layout);
-  for (uint32_t rows = 1; rows <= 2048; ++rows)
+  for (uint32_t rows = 1; rows <= kFullPrefill; ++rows)
     for (const uint32_t history : {0U, 4000U, 8192U, 32768U, 131072U, 1'000'000U}) {
       const auto plan = planOf(sequenceOf(history, rows), queryHeads, layout);
       const uint32_t tiles = kv::attentionTiles(rows), splits = test::attentionSplits(rows, history, sparse);
@@ -164,7 +167,7 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
           std::array{64U, 0U, 4U}, std::array{256U, 1500U, 1U}, std::array{64U, 4096U, 4U},
           std::array{256U, 4096U, 4U}, std::array{64U, 8192U, 8U}, std::array{256U, 16'384U, 8U},
           std::array{64U, 65'536U, 32U}, std::array{256U, 131'072U, 8U}, std::array{512U, 65'536U, 4U},
-          std::array{300U, 65'536U, 6U}, std::array{2048U, 131'072U, 1U}, std::array{16U, 65'536U, 32U},
+          std::array{300U, 65'536U, 6U}, std::array{kFullPrefill, 131'072U, 256U / kv::attentionTiles(kFullPrefill)}, std::array{16U, 65'536U, 32U},
           std::array{40U, 131'072U, 32U}, std::array{16U, 1000U, 16U}})
       require(planOf(sequenceOf(history, rows), queryHeads, layout).sequences()[0].splits == splits,
               "a sequence's split count changed: " + std::to_string(rows) + " rows after " + std::to_string(history));
@@ -856,7 +859,7 @@ void checkPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout layou
   checkEquivalent(data, output, run(backend, data));
   auto oneExtent = makeCase(backend, heads, layout, lane, true);
   require(run(backend, oneExtent) == output, "attention over extents differs from one extent of the same pages");
-  if (rows == 1057) {
+  if (rows == kRaggedPrefill) {
     // Reuse the identical BF16 inputs and KV history across unaligned
     // host chunks, checking each path against its independent causal oracle.
     const auto copy = [](metal::MetalBuffer buffer) {
@@ -867,6 +870,8 @@ void checkPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout layou
     const Case full = makeCase(backend, heads, layout, lane);
     uint32_t offset = 0;
     for (uint32_t chunk : {3U, 5U, 31U, 509U, 509U}) {
+      if (offset == rows) break;
+      chunk = std::min(chunk, rows - offset);
       data.rows[0] = chunk;
       data.stores[0].committed_tokens = history + offset;
       data.stores[0].chunk_tokens = chunk;
@@ -2293,7 +2298,7 @@ int main(int argc, char **argv) {
         for (const Geometry geometry : kGeometries)
           for (uint32_t history : {131072U, 260096U}) {
             const kv::Layout layout = geometry.layout(format);
-            const std::array lane{Lane{2048, history, 0}};
+            const std::array lane{Lane{kFullPrefill, history, 0}};
             auto chunkCase = makeCase(backend, geometry.queryHeads, layout, lane);
             checkReference(chunkCase, run(backend, chunkCase, {.testBounds = true}));
             auto lanesCase = makeCase(backend, geometry.queryHeads, layout, lanesOf(4, kLaneRows, history));
@@ -2311,12 +2316,12 @@ int main(int argc, char **argv) {
         const uint32_t heads = geometry.queryHeads;
         const kv::Layout layout = geometry.layout(format);
         for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 10>{
-                 {{0, 1}, {33, 7}, {255, 17}, {1023, 8}, {0, 2048}, {4093, 1057}, {16383, 257}, {100, 77}, {8064, 130},
-                  {6145, 2048}}})
+                 {{0, 1}, {33, 7}, {255, 17}, {1023, 8}, {0, kFullPrefill}, {4093, kRaggedPrefill}, {16383, 257}, {100, 77}, {8064, 130},
+                  {6145, kFullPrefill}}})
           checkPrefill(backend, heads, layout, history, rows);
         for (const std::vector<Lane> &lanesOfTails :
-             {std::vector<Lane>{{1, 0, 0}}, std::vector<Lane>{{17, 255, 0}}, std::vector<Lane>{{1057, 4093, 0}},
-              std::vector<Lane>{{256, 16383, 0}}, std::vector<Lane>{{2048, 6145, 0}},
+             {std::vector<Lane>{{1, 0, 0}}, std::vector<Lane>{{17, 255, 0}}, std::vector<Lane>{{kRaggedPrefill, 4093, 0}},
+              std::vector<Lane>{{256, 16383, 0}}, std::vector<Lane>{{kFullPrefill, 6145, 0}},
               std::vector<Lane>{{13, 4093, 0}, {1, 0, 1}, {40, 1023, 2}, {77, 6145, 3}, {5, 300, 4}, {32, 31, 5},
                                 {2, 2047, 6}, {9, 64, 7}}})
           checkLastTiles(backend, heads, layout, lanesOfTails);
