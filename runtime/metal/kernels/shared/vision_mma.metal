@@ -53,7 +53,7 @@ inline float erf_approx(float x) {
 template <ushort TileM, ushort TileN, Activation Act, bool AddResidual, typename Output>
 inline void gemm(device const bfloat *input, device const bfloat *weights,
                  device const bfloat *bias, device Output *output,
-                 device const Output *residual, uint N, uint K, uint2 tg,
+                 device const Output *residual, uint N, uint K, uint rows, uint2 tg,
                  uint sg, uint lane) {
   constexpr uint FM = 4, FN = 4, SGN = TileN / (FN * 8);
   static_assert((TileM / (FM * 8)) * SGN == 8, "eight simdgroups per tile");
@@ -103,6 +103,7 @@ inline void gemm(device const bfloat *input, device const bfloat *weights,
     for (uint j = 0; j < FM; ++j)
 #pragma unroll
       for (uint e = 0; e < 2; ++e) {
+        if (row0 + 8 * j + e >= rows) continue;
         const ulong o = ulong(row0 + 8 * j + e) * N + n;
         float value = acc[i][j][e] + b;
         if (Act == GeluTanh)
@@ -219,11 +220,11 @@ inline void attention(device const bfloat *queries, device const bfloat *keys,
     }
   }
 
-  device bfloat *o = output + (plane + row) * kHeadDim + fm;
+  device bfloat *o = output + ulong(row) * p.output_stride + head * kHeadDim + fm;
 #pragma unroll
   for (uint d = 0; d < kHeadDim / 8; ++d) {
-    o[8 * d] = bfloat(out[d].x / row_sum.x);
-    o[kHeadDim + 8 * d] = bfloat(out[d].y / row_sum.y);
+    if (row < context) o[8 * d] = bfloat(out[d].x / row_sum.x);
+    if (row + 1 < context) o[p.output_stride + 8 * d] = bfloat(out[d].y / row_sum.y);
   }
 }
 
@@ -238,7 +239,7 @@ inline void attention(device const bfloat *queries, device const bfloat *keys,
                    uint sg [[simdgroup_index_in_threadgroup]],                              \
                    uint lane [[thread_index_in_simdgroup]]) {                               \
     vision_mma::gemm<tile_m, tile_n, vision_mma::activation, add_residual, output_type>(    \
-        input, weights, bias, output, residual, params.output_size, params.input_size, tg,  \
+        input, weights, bias, output, residual, params.output_size, params.input_size, params.rows, tg,  \
         sg, lane);                                                                          \
   }
 

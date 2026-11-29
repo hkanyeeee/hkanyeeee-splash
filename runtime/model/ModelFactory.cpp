@@ -12,6 +12,7 @@
 
 #include <array>
 #include <functional>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -39,9 +40,9 @@ std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root
   return std::make_unique<VisionLoader>(root / "vision", descriptor.visionSource, descriptor.vision);
 }
 
-QwenVisionWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
-                                    const VisionLoader *loader) {
-  return loader ? loadQwenVisionWeights(backend, images, *loader) : QwenVisionWeights{};
+VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
+                                     const VisionLoader *loader) {
+  return loader ? loadVisionTowerWeights(backend, images, *loader) : VisionTowerWeights{};
 }
 
 namespace {
@@ -65,6 +66,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout
   return loadFlintWeights(backend, layout, files);
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout &layout,
+                         const QwenTargetFiles &files) {
+  return loadInkling2LoopWeights(backend, layout, files);
+}
+
 } // namespace
 
 SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &) { return {}; }
@@ -80,6 +86,34 @@ StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept 
 
 namespace {
 
+// The GGUF embedding is stored in gather order. Read only the token rows of each
+// step so that the mixed accelerator weights and routed experts can stay resident.
+void streamTokenEmbedding(metal::MetalBackend &backend, WeightImages &images, const GgufTargetLoader &loader,
+                          Qwen3_6MoeWeights &qwen) {
+  const auto &embedding = qwen.tokenEmbedding;
+  const auto &weights = embedding.rows();
+  const GgufTensor &tensor = loader.file().require("token_embd.weight");
+  if (tensor.type != ggml::kQ8_0 || weights.formatId != GGUF_FMT_Q80 || embedding.rotation ||
+      tensor.columns() != embedding.inputSize || tensor.rows() != embedding.outputSize)
+    return;
+  const uint32_t rowBytes = quant_stored_row_bytes(weights.formatId, embedding.inputSize);
+  if (tensor.bytes != uint64_t{embedding.outputSize} * rowBytes || tensor.bytes != weights.rows.sizeBytes())
+    return;
+  constexpr uint32_t rows =
+      std::max(ExecutionLimits::prefillTokenBudget, ExecutionLimits::stepRows(ExecutionLimits::maximumBatchWidth));
+  const auto staging =
+      backend.allocateBuffer(uint64_t{rows} * rowBytes, metal::BufferStorage::Shared, "streamed token embedding");
+  const auto indices =
+      backend.allocateBuffer(uint64_t{rows} * sizeof(uint32_t), metal::BufferStorage::Shared, "embedding row indices");
+  auto *ids = static_cast<uint32_t *>(indices.contents());
+  std::iota(ids, ids + rows, 0u);
+  qwen.streamedEmbedding = std::make_shared<StreamedEmbedding>(StreamedEmbedding{
+      loader.source(tensor.file), tensor.offset, rowBytes,
+      ops::EmbeddingWeights(rows, embedding.inputSize, ops::StoredRows(staging, weights.formatId)), indices});
+  qwen.actualAllocatedBytes += staging.sizeBytes() + indices.sizeBytes();
+  qwen.actualAllocatedBytes -= images.streamComponent(qwen.files.back().relativePath);
+}
+
 // The target of `descriptor` in `root`, its images loaded into `images` as
 // `options` says.
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
@@ -89,24 +123,29 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .elasticWhole = options.elasticWholeExperts,
-                                   .readers = options.readers};
+                                   .readers = options.readers,
+                                   .lanes = options.lanes};
   return std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
+        // A streamed table's store: its memory and readers here, the rows a
+        // step stages and prefetches from the family.
+        SparseRowStoreOptions table = streamedTableRows(layout);
+        table.cacheBytes = options.streamedTableBytes;
+        table.readers = options.readers;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          SafetensorsTargetLoader loader(backend, images, directory, layout, experts);
+          SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
+                                         options.weights);
           return readTarget(backend, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
-          // A streamed table's store: its memory and readers here, the rows
-          // a step stages and prefetches from the family.
-          SparseRowStoreOptions table = streamedTableRows(layout);
-          table.cacheBytes = options.streamedTableBytes;
-          table.readers = options.readers;
-          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), layout.ggufArchitecture, layout, table,
-                                  experts);
-          return readTarget(backend, layout, std::ref(loader));
+          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
+                                  experts, options.weights);
+          TargetWeights target = readTarget(backend, layout, std::ref(loader));
+          if (auto *qwen = std::get_if<Qwen3_6MoeWeights>(&target); qwen && options.elasticWholeExperts)
+            streamTokenEmbedding(backend, images, loader, *qwen);
+          return target;
         }
         }
         throw std::invalid_argument("unknown target source");
@@ -118,13 +157,14 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
 
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
                                          const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
-                                         std::shared_ptr<SsdReaders> readers) {
+                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
   images.release();
-  const TargetWeights target = loadTarget(backend, images, root, descriptor,
-                                          {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers)});
+  const TargetWeights target =
+      loadTarget(backend, images, root, descriptor,
+                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }

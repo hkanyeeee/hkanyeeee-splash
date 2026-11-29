@@ -32,9 +32,9 @@
 // A streamed block's load runs after its steps' grouping (ops::
 // MoeExpertStream), in rounds: each a host step of the command, which claims
 // a slot for each routed expert that is not resident (in the first round),
-// never one of an expert the same load routes, and reads the native rows of
-// some of them into places of the store's staging, then a repack
-// (moe_expert_load) of those places into their slots. A load of at most 32
+// never one of an expert the same load routes, and reads the rows of some
+// of them into places of the store's staging, then a repack
+// (moe_expert_load) of those places into their slots. A load of at most cycleRows(lanes)
 // rows (a decode step's, or a prompt chunk's of so few rows)
 // is one round over every place; any other load stages half the places a
 // round, as many rounds as its rows may need, so that the other half is free
@@ -42,8 +42,11 @@
 // experts' rows that a file stores as they are is read straight from it
 // (F_NOCACHE without the buffer cache): its bytes widened to whole pages, into
 // places that start on a page, and the repack starts from the rows' offset
-// in the first page. Rows a loader builds (a quantized safetensors tensor's)
-// are built into the places instead.
+// in the first page. An MLX affine, mxfp4 or mxfp8 tensor's experts are read
+// so too, as three such runs, its codes', scales' and biases' planes as the
+// checkpoint stores them (storedPlanes), which the repack interleaves; rows a
+// loader builds (an NVFP4 or FP8 tensor's, or permuted ones) are built into
+// the places instead.
 //
 // Once a round has staged its experts, the next experts are read ahead while
 // the GPU runs, into the places the round left free, an expert at a time in
@@ -151,6 +154,7 @@ struct ExpertStoreOptions final {
   // size needs larger ones to fit the expert kernels' table
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
+  uint32_t lanes = SPLASH_DEFAULT_LANES;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
@@ -173,13 +177,14 @@ public:
 
   // The most rows a decode step routes in one round of loads: a step of more
   // rows stages its experts in a second round.
-  [[nodiscard]] static uint32_t cycleRows() noexcept;
+  [[nodiscard]] static uint32_t cycleRows(uint32_t lanes = SPLASH_DEFAULT_LANES);
+  [[nodiscard]] uint32_t roundRows() const noexcept;
 
   // Block `block`'s routed segments (the format and size of its size's
   // slots), chunks and slot table, which `weights` reads them through, and,
   // when its experts stream, the store, which loads them; the store keeps the
-  // block's router and shared-expert gate, set before, which predict its
-  // routes.
+  // block's router, shared-expert gate and selection bias, set before, which
+  // predict its routes.
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   [[nodiscard]] bool needsLoad(uint32_t block) const override;
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
@@ -224,12 +229,14 @@ public:
   [[nodiscard]] metal::AllocationResult growTowardCap(const metal::AllocationAdmission &admit);
   // The bytes a store of these blocks allocates besides its chunks: its
   // staging, slot tables, jobs and a cycle's load's prediction buffers.
-  [[nodiscard]] static uint64_t fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
+  [[nodiscard]] static uint64_t fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape,
+                                           uint32_t lanes = SPLASH_DEFAULT_LANES);
   // The smallest store of these blocks (ExpertStoreOptions::memoryBytes and
   // floorBytes), which the constructor refuses a byte less than: its fixed
   // bytes, a block's experts of each streamed size and every expert of a
   // size of one block.
-  [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
+  [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape,
+                                             uint32_t lanes = SPLASH_DEFAULT_LANES);
 
 private:
   struct Impl;

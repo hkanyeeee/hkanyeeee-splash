@@ -229,6 +229,7 @@ private:
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
   uint32_t dispatchCount_ = 0;
   bool registerTile_ = false;
+  uint32_t registerDispatchTiles_ = 16;
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;
@@ -328,7 +329,8 @@ public:
                                     const metal::MetalBuffer &statistics,
                                     std::span<const kv::ChunkedPrefillParams> sequences,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {});
+                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {},
+                                    metal::MetalBuffer replayGrids = {});
   // One dispatch of the block lists of up to a batch of sequences of a
   // command's rows (`rows`, whose tree it does not read), whose block masks
   // are rows of `mask`, one a packed row, `maskWords` words each
@@ -357,7 +359,7 @@ public:
   // slots of laneRows rows from committed[lane], the most rows a lane's
   // block held. `paths` holds each lane's path (a row mask, metal/abi/
   // VerifyTree.h), as acceptance wrote it; a chain's moves nothing.
-  static void addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t extentPages,
+  static void addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
                             std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
                             uint32_t laneRows, const metal::MetalBuffer &paths);
 

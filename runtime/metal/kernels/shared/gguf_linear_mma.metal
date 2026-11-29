@@ -13,8 +13,16 @@ kernel void gguf_decode_mma(device bfloat *input [[buffer(0)]], device uchar *w0
                             device uchar *meta [[buffer(3)]], device Out *output [[buffer(4)]],
                             device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
                             device bfloat *aux [[buffer(7)]], constant GgufDecodeParams &p [[buffer(8)]],
-                            uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                            uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  const ulong first = ulong(group.z) * Rows;
+  input += first * p.input_size;
+  output += first * p.out_stride;
+  if (p.splits > 1) {
+    partials += first * p.splits * p.out_stride;
+    counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
+  }
+  if constexpr (Ep != EpNone) aux += first * p.out_stride;
   constexpr uint FM = Rows / 8;
   threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];
   const uint thread_index = simd_group * 32 + simd_lane;
@@ -39,12 +47,12 @@ kernel void gguf_decode_mma(device bfloat *input [[buffer(0)]], device uchar *w0
 template <class Out>
 using GgufDecodeMmaKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device Out *,
                                  device coherent(device) float *, device atomic_uint *, device bfloat *,
-                                 constant GgufDecodeParams &, uint2, uint, uint);
+                                 constant GgufDecodeParams &, uint3, uint, uint);
 #define GGUF_DECODE_MMA(F, f, R, ep, Ep, Out)                                                                    \
   template [[host_name("gguf_decode_mma_" #f "_m" #R "_" #ep)]] kernel GgufDecodeMmaKernel<Out>                 \
       gguf_decode_mma<F, R, Ep, Out>;
 #define GGUF_DECODE_MMA_ROWS(F, f, ep, Ep, Out) \
-  GGUF_DECODE_MMA(F, f, 8, ep, Ep, Out) GGUF_DECODE_MMA(F, f, 16, ep, Ep, Out) GGUF_DECODE_MMA(F, f, 32, ep, Ep, Out) GGUF_DECODE_MMA(F, f, 64, ep, Ep, Out)
+  GGUF_DECODE_MMA(F, f, 8, ep, Ep, Out) GGUF_DECODE_MMA(F, f, 16, ep, Ep, Out) GGUF_DECODE_MMA(F, f, 32, ep, Ep, Out) GGUF_DECODE_MMA(F, f, 48, ep, Ep, Out) GGUF_DECODE_MMA(F, f, 64, ep, Ep, Out)
 #define GGUF_DECODE_MMA_FORMAT(F, f)                                                                           \
   GGUF_DECODE_MMA_ROWS(F, f, a, EpNone, bfloat) GGUF_DECODE_MMA_ROWS(F, f, a_f32, EpNone, float)               \
   GGUF_DECODE_MMA_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_MMA_ROWS(F, f, g, EpUpWithGate, bfloat)
@@ -83,7 +91,7 @@ QUANT_FORMATS(GGUF_DECODE_MMA_FORMAT)
                   counters + p.offset[s] / GGUF_TILE_COLUMNS + local, p.out_stride, column0, thread_index, &arrival, \
                   [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
   }
-GGUF_DECODE_MMA_FUSED(8) GGUF_DECODE_MMA_FUSED(16) GGUF_DECODE_MMA_FUSED(32) GGUF_DECODE_MMA_FUSED(64)
+GGUF_DECODE_MMA_FUSED(8) GGUF_DECODE_MMA_FUSED(16) GGUF_DECODE_MMA_FUSED(32) GGUF_DECODE_MMA_FUSED(48) GGUF_DECODE_MMA_FUSED(64)
 #undef GGUF_DECODE_MMA_FUSED
 #undef GGUF_SEGMENT
 

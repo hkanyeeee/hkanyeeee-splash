@@ -25,6 +25,8 @@ struct StreamableWeights final {
   // (ExpertStore::minimumBytes); zero for a dense FFN.
   uint64_t expertBytes = 0;
   uint64_t expertMinimumBytes = 0;
+  // The comparison start at default concurrency may need a different staging allocation.
+  uint64_t defaultExpertMinimumBytes = 0;
   // The table a GGUF target holds (Qwen3.8-Flash-Next's PLE n-gram table):
   // what its image takes where it loads, the smallest row cache that
   // streams it, which holds one row beside its working memory
@@ -44,8 +46,9 @@ struct StreamableWeights final {
 // The model's weights in `root`, planned from its files' metadata as its
 // loaders plan them, without loading them, with the parts `streams` lets
 // stream as parts of their own: one it does not is among the images that
-// load.
+// load. Its 16-bit projections take the planes streams.weights gives them.
 [[nodiscard]] StreamableWeights streamableWeights(const std::filesystem::path &root,
-                                                  const ModelDescriptor &descriptor, gguf::PlanOptions streams);
+                                                  const ModelDescriptor &descriptor, gguf::PlanOptions streams,
+                                                  uint32_t lanes = ExecutionLimits::defaultLanes);
 
 } // namespace splash::model
