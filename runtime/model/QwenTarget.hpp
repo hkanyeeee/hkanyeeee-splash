@@ -7,6 +7,7 @@
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
 #include "ops/GDN.hpp"
+#include "ops/AneQ8Prefill.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -889,6 +890,8 @@ protected:
   const QwenTargetWeightsBase &weightsBase_;
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
+  mutable std::unique_ptr<ops::AneQ8Prefill> aneQ8_;
+  mutable bool aneQ8Unavailable_ = false;
   const ops::ExecutionPlans &operators_;
 
 private:

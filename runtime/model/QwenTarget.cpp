@@ -340,10 +340,24 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  const bool eligible = !step.decode && !warmupTrace_ && step.rows == 512 && !aneQ8Unavailable_ &&
+      backend_.capabilities().appleGpuFamily == 8 && backend_.capabilities().gpuCoreCount == 30 &&
+      geometry_.hiddenSize == 2048 && geometry_.packedGdnWidth == 12544 && geometry_.gdnValueHeads == 32;
+  if (eligible && !aneQ8_) {
+    try {
+      aneQ8_ = std::make_unique<ops::AneQ8Prefill>(backend_);
+    } catch (const std::exception &error) {
+      aneQ8Unavailable_ = true;
+      logLine("Q8 prefill split unavailable: ", error.what());
+    }
+  }
+  if (!(eligible && aneQ8_ && aneQ8_->add(step.graph, linear, b.normalized, b.gdnPacked,
+                                          b.linearScratch, mixer.inputProjection))) {
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  }
   if (warmupTrace_) {
     const uint32_t live = geometry_.convolutionDimension + geometry_.attentionWidth + 2 * geometry_.gdnValueHeads;
     observe(step.graph, "gdn_packed", b.gdnPacked, step.rows, live, 2, 1, {}, geometry_.packedGdnWidth);
