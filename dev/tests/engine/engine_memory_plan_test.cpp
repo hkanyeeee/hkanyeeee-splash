@@ -921,7 +921,7 @@ struct CappedTarget final {
       return {std::move(result), std::nullopt};
     }
     ModelMemoryProfile profile = target.profile(result.plan->expertBytes);
-    profile.commandPages = (result.plan->expertBytes ? 4 : 1) * 2048 / kv::kPageTokens;
+    profile.commandPages = result.plan->expertBytes ? inputs.groupPages : 0;
     profile.footprint.cachedStatesBytes = result.plan->cachedStatesBytes;
     const EngineMemoryPlanResult engine = evaluateEngineMemoryPlan(deviceOf(k48g), profile, capBytes);
     if (!engine.plan) {
