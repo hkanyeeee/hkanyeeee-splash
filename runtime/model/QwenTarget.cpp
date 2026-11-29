@@ -184,7 +184,31 @@ std::function<void()> QwenTarget::takeRequestTrace(const metal::CommandGraph &gr
 
 void QwenTarget::discardWarmupTrace() { warmupTrace_.reset(); }
 
-QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept { return {}; }
+namespace {
+struct MixerProjection {
+  uint32_t inputs, width, columns;
+};
+constexpr std::array<MixerProjection, 3> mixerProjections{{{2048, 12544, 6144}, {2048, 9216, 4096}, {4096, 2048, 1024}}};
+bool usesAneProjections(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans) {
+  return plans.m2AneProjections() && geometry.hiddenSize == 2048 && geometry.packedGdnWidth == 12544 &&
+         geometry.gdnValueHeads == 32 && SPLASH_PREFILL_TOKEN_BUDGET % 64 == 0;
+}
+} // namespace
+
+uint64_t QwenTarget::aneProjectionBytes(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans) {
+  uint64_t bytes = 0;
+  if (usesAneProjections(geometry, plans))
+    for (const auto &shape : mixerProjections)
+      bytes += ops::AneQ8Prefill::plannedBytes(shape.inputs, shape.columns);
+  return bytes;
+}
+
+QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept {
+  uint64_t bytes = 0;
+  for (const auto &projection : aneQ8_)
+    if (projection) bytes += projection->allocatedBytes();
+  return {.prefill = bytes};
+}
 
 const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
   return weightsBase_.logitsProjection;
@@ -370,19 +394,17 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
 // its rows in order from its states into theirs, capturing those inside.
 bool QwenTarget::addAneProjection(PrefillStep &step, const ops::Projection &projection, metal::MetalBuffer input,
                                   metal::MetalBuffer output, metal::MetalBuffer residual) const {
-  if (step.decode || warmupTrace_ || step.rows != SPLASH_PREFILL_TOKEN_BUDGET || backend_.capabilities().appleGpuFamily != 8 ||
-      backend_.capabilities().gpuCoreCount != 30 || geometry_.hiddenSize != 2048 || geometry_.packedGdnWidth != 12544 ||
-      geometry_.gdnValueHeads != 32)
+  if (step.decode || warmupTrace_ || step.rows != SPLASH_PREFILL_TOKEN_BUDGET || !usesAneProjections(geometry_, operators_))
     return false;
-  const auto width = projection.outputSize;
-  const uint32_t kind = width == 12544 ? 0 : width == 9216 ? 1 : 2;
-  if (aneQ8Unavailable_[kind] || (kind == 2 && (width != 2048 || projection.inputSize != 4096)) ||
-      (kind != 2 && projection.inputSize != 2048))
-    return false;
+  const auto shape = std::find_if(mixerProjections.begin(), mixerProjections.end(), [&](const MixerProjection &m) {
+    return m.width == projection.outputSize && m.inputs == projection.inputSize;
+  });
+  if (shape == mixerProjections.end()) return false;
+  const auto kind = static_cast<size_t>(shape - mixerProjections.begin());
+  if (aneQ8Unavailable_[kind]) return false;
   if (!aneQ8_[kind]) {
     try {
-      const uint32_t columns = kind == 0 ? 6144 : kind == 1 ? 4096 : 1024;
-      aneQ8_[kind] = std::make_unique<ops::AneQ8Prefill>(backend_, projection.inputSize, width, columns);
+      aneQ8_[kind] = std::make_unique<ops::AneQ8Prefill>(backend_, shape->inputs, shape->width, shape->columns);
     } catch (const std::exception &error) {
       aneQ8Unavailable_[kind] = true;
       logLine("Q8 prefill split unavailable: ", error.what());

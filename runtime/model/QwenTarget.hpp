@@ -526,6 +526,7 @@ public:
                                          uint32_t rows, QwenPrefillLayers layers);
   void traceFinalRow(metal::CommandGraph &, const char *stage, const metal::MetalBuffer &) const;
 
+  [[nodiscard]] static uint64_t aneProjectionBytes(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans);
   // The step scratch the target allocated itself (qwenTargetScratchBytes).
   [[nodiscard]] virtual QwenTargetScratchBytes allocatedScratchBytes() const noexcept;
 

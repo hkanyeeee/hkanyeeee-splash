@@ -203,7 +203,7 @@ uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                             const ops::ExecutionPlans &operators) {
   return checkedAdd(prefillArenaBytes(geometry, operators),
-                    geometry.targetScratch.prefill,
+                    geometry.targetScratch.prefill + QwenTarget::aneProjectionBytes(geometry.target, operators),
                     "prefill scratch");
 }
 

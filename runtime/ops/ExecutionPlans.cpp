@@ -16,8 +16,9 @@
 
 namespace splash::ops {
 
-ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations)
-    : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
+ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations, bool enableAne)
+    : m2AneProjections_(enableAne && device.appleGpuFamily == 8 && device.gpuCoreCount == 30),
+      taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
       decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
       draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
       draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode) {}

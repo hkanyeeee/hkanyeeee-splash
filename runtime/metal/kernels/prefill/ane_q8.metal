@@ -15,6 +15,17 @@ inline void transpose(device const I *src, device O *dst, uint inStride, uint ou
   for (uint t = 0; t < 32; t += 8)
     dst[(group.x * 32 + t + ty) * outStride + group.y * 32 + tx] = O(buf[tx * 33 + ty + t]);
 }
+// Each lane writes four contiguous weights. Every layer uses the same shared surface.
+kernel void ane_q8_weights(device const char4 *codes [[buffer(0)]], device const half *scales [[buffer(1)]],
+                           device half4 *output [[buffer(2)]], constant Dims &p [[buffer(3)]],
+                           uint id [[thread_position_in_grid]]) {
+  const uint groups = p.k / 4;
+  const uint column = id / groups, k = id % groups;
+  const uint block = ((column / 64) * (p.k / 32) + k / 8) * 64 + column % 64;
+  const uint offset = 2 * (k % 4) + (k % 8) / 4;
+  output[id] = half4(codes[block * 8 + offset]) * scales[block];
+}
+
 kernel void ane_q8_input(device const bfloat *x [[buffer(0)]], device half *y [[buffer(1)]],
                          constant Dims &p [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
