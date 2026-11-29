@@ -8,6 +8,7 @@
 #include "WeightStore.hpp"
 #include "ops/GDN.hpp"
 #include "ops/AneQ8Prefill.hpp"
+#include "ops/AnePagedPrefill.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -907,6 +908,8 @@ protected:
                         metal::MetalBuffer output, metal::MetalBuffer residual = {}) const;
   mutable std::array<std::unique_ptr<ops::AneQ8Prefill>, 3> aneQ8_;
   mutable std::array<bool, 3> aneQ8Unavailable_{};
+  mutable std::unique_ptr<ops::AnePagedPrefill> aneAttention_;
+  mutable bool aneAttentionUnavailable_ = false;
   const ops::ExecutionPlans &operators_;
 
 private:

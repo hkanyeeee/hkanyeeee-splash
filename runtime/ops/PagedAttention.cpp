@@ -361,7 +361,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                            const metal::MetalBuffer &statistics,
                                            std::span<const kv::ChunkedPrefillParams> sequences,
                                            std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                           const AttentionOutputRows &output, metal::MetalBuffer sinks) {
+                                           const AttentionOutputRows &output, metal::MetalBuffer sinks, metal::MetalBuffer replayGrids) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -475,10 +475,11 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     if (plan.sinks) reduce.push_back(sinks);
     graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
-              plan.splitGroups(dispatch),
+              plan.splitGroups(dispatch), metal::IndirectGrid{replayGrids,16},
               {plan.registerTile_ ? 32 * group / (plan.sparse ? 1 : tileParts(plan.queryHeads, plan.layout))
                                   : metal::CommandGraph::kDefaultThreads, 1, 1});
-    graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
+    graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch),
+              metal::IndirectGrid{replayGrids,32}, reduceThreads(plan.layout));
     return slot;
   };
   for (const AttentionPlan::Dispatch &dispatch : plan.dispatches()) {

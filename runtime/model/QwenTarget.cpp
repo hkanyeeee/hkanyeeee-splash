@@ -193,6 +193,12 @@ bool usesAneProjections(const QwenTargetGeometry &geometry, const ops::Execution
   return plans.m2AneProjections() && geometry.hiddenSize == 2048 && geometry.packedGdnWidth == 12544 &&
          geometry.gdnValueHeads == 32 && SPLASH_PREFILL_TOKEN_BUDGET % 64 == 0;
 }
+bool usesAneAttention(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans) {
+  return usesAneProjections(geometry, plans) && SPLASH_PREFILL_TOKEN_BUDGET == ops::AnePagedPrefill::kRows &&
+         geometry.attentionQueryHeads == 16 && geometry.kvLayout.kvHeads == 2 &&
+         geometry.kvLayout.headDimension == 256 && geometry.kvLayout.format == kv::Format::BFloat16 &&
+         geometry.kvLayout.reads == kv::Reads::EveryPage && !geometry.kvLayout.windowTokens;
+}
 } // namespace
 
 uint64_t QwenTarget::aneProjectionBytes(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans) {
@@ -200,6 +206,7 @@ uint64_t QwenTarget::aneProjectionBytes(const QwenTargetGeometry &geometry, cons
   if (usesAneProjections(geometry, plans))
     for (const auto &shape : mixerProjections)
       bytes += ops::AneQ8Prefill::plannedBytes(shape.inputs, shape.columns);
+  if (usesAneAttention(geometry, plans)) bytes += ops::AnePagedPrefill::plannedBytes();
   return bytes;
 }
 
@@ -207,6 +214,7 @@ QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept {
   uint64_t bytes = 0;
   for (const auto &projection : aneQ8_)
     if (projection) bytes += projection->allocatedBytes();
+  if (aneAttention_) bytes += aneAttention_->allocatedBytes();
   return {.prefill = bytes};
 }
 
@@ -574,12 +582,31 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::LinearPlan outputPlan =
       linear.plan(mixer.outputProjection, step.outputRows(),
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
-  const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
-      step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
-      b.attentionStatistics, sequences, std::span(histories).first(sequences.size()), rows,
-      {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
-      mixer.sinks);
+  const ops::AttentionOutputRows outputRows{b.fullPacked, b.attentionHidden,
+      lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every, b.linearScratch,
+      lastRows ? ops::LinearInput::Plain : outputPlan.input()};
+  bool hybrid = false;
+  if (!step.decode && !lastRows && !warmupTrace_ && !aneAttentionUnavailable_ && !variant.windowTokens &&
+      sequences.size() == 1 && !mixer.sinks && outputRows.input == ops::LinearInput::Plain &&
+      step.rows == ops::AnePagedPrefill::kRows && sequences.front().committed_tokens >= 4 * ops::AnePagedPrefill::kKeys &&
+      usesAneAttention(geometry_, operators_)) {
+    if (!aneAttention_) {
+      try {
+        aneAttention_ = std::make_unique<ops::AnePagedPrefill>(backend_);
+      } catch (const std::exception &error) {
+        aneAttentionUnavailable_ = true;
+        logLine("Could not prepare ANE attention: ", error.what());
+      }
+    }
+    if (aneAttention_)
+      hybrid = aneAttention_->add(step.graph, operators_, plan, sequences.front(), histories.front(), rows,
+                                  outputRows, b.fullQueries, b.attentionPartials, b.attentionStatistics);
+  }
+  ops::PreparedInput hidden{};
+  if (!hybrid)
+    hidden = ops::PagedAttention::addAttention(step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan,
+        b.fullQueries, b.attentionPartials, b.attentionStatistics, sequences,
+        std::span(histories).first(sequences.size()), rows, outputRows, mixer.sinks);
   observe(step.graph, "attention_gated_hidden", b.attentionHidden, step.outputRows(), geometry_.attentionWidth);
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.
