@@ -167,12 +167,13 @@ struct ModelRequest final {
   // rotary positions.
   uint32_t restoredTokens = 0;
 
-  // Opt-in policy for this Qwen3.8 tokenizer. A cached prefix immediately
-  // before the final message can serve an edit/fork of that message.
+  // Keep an exact state before the last turn so edits can reuse the conversation.
+  // A document supplied in one message has no such turn. Reserve one near-tail
+  // state there for edits to the document's ending or the question following it.
   [[nodiscard]] uint32_t messageCheckpointBoundary(uint32_t vocabulary, uint32_t pageTokens) const {
     const char *option = std::getenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
-    if (!option || std::string_view(option) != "message" ||
-        vocabulary != 248320 || prompt.size() < 16384)
+    if (!option || std::string_view(option) != "message" || vocabulary != 248320 ||
+        !pageTokens || prompt.size() < 1024)
       return 0;
     const auto assistant = std::find(prompt.rbegin(), prompt.rend(), 248045U);
     if (assistant == prompt.rend()) return 0;
@@ -181,8 +182,13 @@ struct ModelRequest final {
       return 0;
     const auto message = std::find(assistant + 1, prompt.rend(), 248045U);
     if (message == prompt.rend()) return 0;
-    return uint32_t(prompt.size() - 1 - size_t(message - prompt.rbegin())) /
-           pageTokens * pageTokens;
+    const uint32_t turn = uint32_t(prompt.size() - 1 - size_t(message - prompt.rbegin())) / pageTokens * pageTokens;
+    if (turn >= 1024 || (turn && prompt.size() >= 16384)) return turn;
+    // Leave room for small suffix edits and round to a common boundary across
+    // nearby prompt lengths. Prefix equality is checked by the ordinary cache.
+    const uint64_t stride = uint64_t{2} * pageTokens;
+    const uint32_t tail = at > stride ? static_cast<uint32_t>((at - stride) / stride * stride) : 0;
+    return tail >= 1024 ? tail : 0;
   }
 };
 

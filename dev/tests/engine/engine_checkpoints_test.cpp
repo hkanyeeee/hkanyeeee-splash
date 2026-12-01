@@ -1215,6 +1215,20 @@ void testMessageCheckpointRetainsRecoveryPoint() {
         unsetenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
     }
   } environment;
+  // A medium document and an edit to its ending share the same aligned
+  // checkpoint. In a conversation prefer the actual start of the last turn.
+  std::vector<uint32_t> document(1971, 7);
+  document[0] = document[1965] = 248045;
+  document[1966] = 74455;
+  document[1967] = 198;
+  const auto boundary = [&](uint32_t vocabulary = 248320) {
+    return request(0, document).modelView().messageCheckpointBoundary(vocabulary, 32);
+  };
+  require(boundary() == 1856 && boundary(1000) == 0, "incorrect document checkpoint");
+  document[1689] = 248045;
+  require(boundary() == 1664, "did not prefer the last message boundary");
+  document[1967] = 0;
+  require(boundary() == 0, "unrecognized generation prompt acquired a checkpoint");
   test::TestKvStorage storage(2048, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
