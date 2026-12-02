@@ -95,8 +95,8 @@ TargetScratchPhase scratchPhase(TargetTensor tensor) {
 }
 } // namespace
 
-TargetTensorLayout targetTensorLayout(const QwenTargetGeometry &target, const TargetRows &shape) {
-  TargetTensorLayout layout{.sizes = targetTensorBytes(target, shape)};
+TargetArenaLayout targetTensorLayout(const QwenTargetGeometry &target, const TargetRows &shape) {
+  TargetArenaLayout layout{.sizes = targetTensorBytes(target, shape)};
   std::array<uint64_t, static_cast<uint32_t>(TargetScratchPhase::Count)> ends{};
   std::array<TargetScratchPhase, targetTensorCount> phases{};
   for (uint32_t index = 0; index < layout.sizes.size(); ++index) {

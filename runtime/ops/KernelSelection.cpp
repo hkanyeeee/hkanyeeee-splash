@@ -517,12 +517,13 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
   // A decode step of more rows than an 8-row tile holds, up to a verify block
-  // (MOE_NARROW_ROWS), runs 16-row tiles: an expert takes at most one route a
+  // (config.narrowRows), runs 16-row tiles: an expert takes at most one route a
   // row, so each expert's routes are one tile and its weights are read once,
   // where 8-row tiles read them again for each further 8 routes (a block's
   // rows route alike).
+  config.narrowRows = calibration.moe.narrowRows;
   config.expertTile =
-      !config.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= MOE_NARROW_ROWS
+      !config.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
           ? MoeExpertTile::M16
       : (routes <= shape.experts || (config.kquantColumns && step == StepKind::Prefill && rows <= 128))
           ? MoeExpertTile::M8
