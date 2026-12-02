@@ -236,7 +236,7 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
 std::optional<ops::PrefillCpuScratch> QwenTarget::prefillCpuScratch(
     const PrefillStep &step, const metal::MetalBuffer &activations, const metal::MetalBuffer &weights) const {
   if (step.decode || step.rows < 1024 || !geometry_.isDense27B() ||
-      !backend_.capabilities().is40CoreM4Max())
+      !operators_.linear().supportsSmePrefill())
     return std::nullopt;
   return ops::PrefillCpuScratch{activations, weights, step.buffers.gdnValues};
 }

@@ -907,6 +907,39 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
   }
 }
 
+// The M4 host SME overlaps a GPU projection and borrows scratch from
+// other phases. Its borrowed buffers cannot share cache lines with those
+// GPU dispatches; memory planning and the arena constructor must agree.
+void checkM4DenseHostScratch() {
+  DeviceCapabilities device;
+  device.deviceName = "Apple M4 Max";
+  device.appleGpuFamily = 9;
+  device.gpuCoreCount = 40;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+  const auto loaded = loadedModel<model::Qwen3_8Weights>();
+  const auto g = model::RuntimeGeometry::from(loaded, kv::Format::BFloat16, ops::GdnStateFormat::Float32);
+  const auto shape = model::prefillTargetRows(g, plans);
+  const auto layout = model::targetArenaLayout(g.target, shape);
+  uint64_t unaliased = 0;
+  for (uint32_t i = 0; i < layout.sizes.size(); ++i) {
+    const uint64_t bytes = layout.sizes[i];
+    unaliased += alignUp(bytes);
+    if (!bytes) continue;
+    for (uint32_t j = i + 1; j < layout.sizes.size(); ++j) {
+      if (!layout.sizes[j]) continue;
+      require(layout.offsets[i] + bytes <= layout.offsets[j] ||
+                  layout.offsets[j] + layout.sizes[j] <= layout.offsets[i],
+              "M4 dense prefill host scratch overlaps another phase");
+    }
+  }
+  require(layout.bytes == unaliased && layout.bytes == model::TargetArena::bytes(g.target, shape),
+          "M4 dense prefill host scratch is not included in the arena budget");
+  const auto decode = model::targetArenaLayout(g.target, model::decodeTargetRows(g, plans));
+  uint64_t decodeUnaliased = 0;
+  for (const auto bytes : decode.sizes) decodeUnaliased += alignUp(bytes);
+  require(decode.bytes < decodeUnaliased, "M4 host prefill guard must not disable decode overlay");
+}
+
 } // namespace
 
 // A prefill chunk's attention plan follows the history its chunk committed:
@@ -963,6 +996,7 @@ int main() {
                               {396'541'952, 388'612'096}, {807'010'304, 799'080'448, 799'080'448});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {183'156'736, 179'830'784}, {593'559'552, 590'446'592, 590'233'600});
+    checkM4DenseHostScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
     checkTargetArenaTransientAliasing("Qwen3.5-122B",

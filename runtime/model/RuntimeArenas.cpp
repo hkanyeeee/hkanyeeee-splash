@@ -79,7 +79,11 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
                    // Any one sequence's splits: a chunk's sequences share the
                    // workspace in turn where they do not fit together.
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Prefill),
-                   .moe = {}};
+                   .moe = {},
+                   // Dense M4 SME prefill borrows tensors from other phases
+                   // while a Metal projection runs beside it. Keep the old
+                   // disjoint prefill layout for that path only.
+                   .phaseOverlay = !(target.isDense27B() && operators.linear().supportsSmePrefill())};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, kPrefillRows, ops::StepKind::Prefill);
   return shape;

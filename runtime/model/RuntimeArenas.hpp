@@ -286,6 +286,7 @@ struct TargetRows final {
   uint32_t lanes = ExecutionLimits::defaultLanes;
   ops::AttentionWorkspace attention{};
   ops::MoeWorkspace moe{};
+  bool phaseOverlay = true;
 };
 
 // Whether a target tensor's rows outlive a layer of a prefill group, which
@@ -397,6 +398,13 @@ struct TargetArenaLayout final {
 [[nodiscard]] inline TargetArenaLayout targetArenaLayout(const QwenTargetGeometry &target, const TargetRows &shape) {
   TargetArenaLayout layout;
   layout.sizes = targetTensorBytes(target, shape);
+  if (!shape.phaseOverlay) {
+    for (uint32_t index = 0; index < targetTensorCount; ++index) {
+      layout.offsets[index] = layout.bytes;
+      layout.bytes = checkedAdd(layout.bytes, alignUp(layout.sizes[index]), "target arena");
+    }
+    return layout;
+  }
   uint64_t carried = 0;
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
     if (targetTensorPhase(static_cast<TargetTensor>(index)) != TargetPhase::Carried) continue;

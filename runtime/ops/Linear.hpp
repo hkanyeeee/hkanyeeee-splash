@@ -400,6 +400,7 @@ public:
                   std::shared_ptr<Int8PathsTaken> taken = {}, bool pairedGateUp = false) noexcept;
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return calibration_; }
   [[nodiscard]] Int8Activations int8Activations() const noexcept { return int8Activations_; }
+  [[nodiscard]] bool supportsSmePrefill() const noexcept { return smePrefill_; }
 
   // Geometry of eligible packed projections at this row count, used by dispatch and startup warmup.
   [[nodiscard]] PrefillGeometry prefillGeometry(uint32_t rows) const noexcept;
