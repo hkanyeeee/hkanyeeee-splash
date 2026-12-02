@@ -271,9 +271,9 @@ class PromptTokenizer:
             tokens.extend(following.ids)
         return tokens
 
-    def encode(self, text):
-        """The tokens of the rendered prompt `text` (tokens), reusing a
-        cached prompt's."""
+    def encode(self, text, *, record=True):
+        """Encode rendered text, reusing cached tokens. A prefix probe may
+        read cached tokens without publishing a prompt or counting a hit."""
         boundary = text.rfind(self.marker)
         if not self.enabled or boundary < 0:
             return self.tokens(text)
@@ -310,14 +310,16 @@ class PromptTokenizer:
                     if start > reused_chars:
                         key, shared, reused_chars = kept, count, start
             if key is None:
-                self.misses += 1
+                if record:
+                    self.misses += 1
                 reused, char_ends, token_ends = array("I"), array("Q"), array("Q")
             else:
                 cached_tokens, char_ends, token_ends = self.entries.get(key)
                 char_ends, token_ends = char_ends[:shared], token_ends[:shared]
                 reused = cached_tokens[: token_ends[-1]]
-                self.hits += 1
-                self.reused_tokens += len(reused)
+                if record:
+                    self.hits += 1
+                    self.reused_tokens += len(reused)
         tokens = reused.tolist()
         if reused_chars < boundary:
             # The rest of the prefix encodes in one call: one call per message
@@ -339,6 +341,8 @@ class PromptTokenizer:
                     return self.tokens(text)
                 char_ends.append(end)
                 token_ends.append(index + 1)
+            if not record:
+                return tokens + self.tokens(text[boundary:])
             # A cached prompt: its tokens, and where each of its messages
             # ends, in characters and in tokens.
             entry = (array("I", tokens), char_ends, token_ends)

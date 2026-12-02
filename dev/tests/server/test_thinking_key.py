@@ -40,6 +40,7 @@ class ThinkingKeyTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"HOME": str(self.home / "user")})
         )
         os.environ.pop("SPLASH_DATA_DIR", None)
+        os.environ.pop("SPLASH_ISOLATED_STATE_DIR", None)
 
     def test_default_path_is_shared_across_instances(self):
         with mock.patch.object(paths, "DATA", self.home / "data"):
@@ -52,6 +53,15 @@ class ThinkingKeyTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), key)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(path.stat().st_uid, os.getuid())
+
+    def test_legacy_isolated_state_is_private(self):
+        with (
+            mock.patch.object(paths, "DATA", self.home / "data"),
+            mock.patch.dict(os.environ, {"SPLASH_ISOLATED_STATE_DIR": str(self.path.parent)}),
+        ):
+            key = load_thinking_key()
+        self.assertEqual(self.path.read_bytes(), key)
+        self.assertFalse((self.home / "data").exists())
 
     def test_the_key_is_in_the_data_directory(self):
         # As a server started with the test's HOME and SPLASH_DATA_DIR, or

@@ -843,6 +843,7 @@ class Frontend:
             )
             raise APIError(400, f"messages could not be rendered{reason}") from error
         # The text the model reads; the marks said how it encodes.
+        marked_rendered = rendered
         rendered = unquoted(rendered)
         # Text a client sent encodes as no added token, so each pad among the
         # tokens is one the template wrote for an image.
@@ -877,8 +878,8 @@ class Frontend:
                 prefix = self._apply_chat_template(
                     messages[:-1], source, {**options, "add_generation_prompt": False}
                 )
-                if prefix and rendered.startswith(unquoted(prefix)):
-                    prefix_tokens = self.prompt_tokenizer.encode(prefix)
+                if prefix and marked_rendered.startswith(prefix):
+                    prefix_tokens = self.prompt_tokenizer.encode(prefix, record=False)
                     for previous, current in zip(prefix_tokens, tokens):
                         if previous != current:
                             break
