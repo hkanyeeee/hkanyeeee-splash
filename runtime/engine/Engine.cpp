@@ -1513,13 +1513,10 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     // The captured state goes back to the model's pool.
     ++counters_.deduplicatedStatePublications;
   } else {
-    // The previous recovery point retires here or after the publication.
-    // Here, before a checkpoint or a junction is published, a resident one
-    // goes, and gives its buffers to the state of a boundary the command
-    // ended at without them (below). One only on disk gives none: it stays
-    // the recovery point until this state is published, and retires after
-    // the publication, as does the one a reused state leaves. No checkpoint
-    // is published while a restore lease pins the one before it. The
+    // Retire a resident recovery point before publishing a checkpoint or
+    // junction so its buffers can hold the new state. A disk-only point or
+    // one left by a reused state retires after publication. A restore lease
+    // pinning the previous point prevents publication. The
     // prompt's replay point and the head's state keep the lane's checkpoint
     // (below).
     if (checkpoint && checkpointPinned(active)) {
