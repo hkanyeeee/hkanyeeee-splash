@@ -119,10 +119,13 @@ void streamTokenEmbedding(metal::MetalBackend &backend, WeightImages &images, co
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
                          const ModelDescriptor &descriptor, const ModelLoadOptions &options) {
   // The weights that stream from their files read on the engine's readers.
+  const bool warmM2Qwen4 = descriptor.family() == kQwen4_35BLayout.family &&
+                           backend.capabilities().appleGpuFamily == 8;
   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .elasticWhole = options.elasticWholeExperts,
+                                   .primeFreeSlots = warmM2Qwen4,
                                    .readers = options.readers,
                                    .lanes = options.lanes};
   return std::visit(

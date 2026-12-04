@@ -1491,6 +1491,7 @@ bool RuntimeResources::lendIdleVisionToExperts() {
 }
 
 void RuntimeResources::beginServing() {
+  if (auto *experts = model_.expertStore()) experts->primeAfterWarmup();
   startScope_.reset();
   memoryGovernor_->ledger().close(startClaim_);
   CacheDirectory *directory = persistentCache_.directory.get();

@@ -499,6 +499,60 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
   return failures;
 }
 
+// Priming fills free slots without displacing warm routes. A failed optional
+// read leaves a valid store that can resume loading and serve the same logits.
+int primeFreeSlots(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  auto blocks = file.blocks;
+  blocks.blocks.push_back(blocks.blocks.front());
+  bool failRead = false;
+  blocks.checks.emplace_back([&] {
+    if (failRead) throw std::runtime_error("injected optional read failure");
+  });
+  auto options = storeOptions(arenaBytes(m, 2 * shape.experts), blocks, shape);
+  options.primeFreeSlots = true;
+  options.floorBytes = options.memoryBytes;
+  ExpertStore store(backend, blocks, shape, options);
+  std::array<BlockMoeWeights, 3> bound{m.weights, m.weights, m.weights};
+  for (uint32_t i = 0; i < bound.size(); ++i) store.bind(i, bound[i]);
+  Buffers b;
+  freshRows(backend, b, shape);
+  const auto row = prefillStep(shape, 1);
+  const auto want = runWeights(backend, m.weights, b, row);
+  if (runWeights(backend, bound.front(), b, row) != want) return 1;
+  const auto table = [&](const BlockMoeWeights &block) {
+    const auto *start = static_cast<const uint32_t *>(block.slotTable.contents());
+    return std::vector<uint32_t>(start, start + shape.experts);
+  };
+  const auto warm = table(bound.front());
+  const auto before = store.stats();
+  if (!before.resident || before.resident >= before.slots) return 1;
+  failRead = true;
+  store.primeAfterWarmup();
+  if (table(bound.front()) != warm || store.stats().resident != before.resident) return 1;
+  failRead = false;
+  store.primeAfterWarmup();
+  const auto filled = store.stats();
+  if (filled.resident != before.slots || filled.liveBytes != before.liveBytes) return 1;
+  const auto first = table(bound.front());
+  for (uint32_t i = 0; i < shape.experts; ++i)
+    if (warm[i] != MOE_SLOT_ABSENT && first[i] != warm[i]) return 1;
+  std::vector<std::vector<uint32_t>> tables;
+  for (const auto &block : bound) {
+    tables.push_back(table(block));
+    if (std::all_of(tables.back().begin(), tables.back().end(), [](uint32_t v) { return v == MOE_SLOT_ABSENT; }))
+      return 1;
+  }
+  store.primeAfterWarmup();
+  for (size_t i = 0; i < bound.size(); ++i)
+    if (table(bound[i]) != tables[i]) return 1;
+  for (const auto &block : bound)
+    if (runWeights(backend, block, b, row) != want) return 1;
+  printf("after-warmup expert priming preserves warm slots and resident outputs ok\n");
+  return 0;
+}
+
 // A long prefill chunk's loads are recycled before the experts a decode step
 // routed: three blocks share the slots of one block and the decode step's
 // experts and three slots, and after a decode step of the last block two
@@ -1980,6 +2034,7 @@ int main(int argc, const char *argv[]) {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = elasticWholeLayout(backend, kShapes[0], directory.path());
+      failures += primeFreeSlots(backend, kShapes[0], directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);

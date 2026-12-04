@@ -141,6 +141,8 @@ struct ExpertStoreOptions final {
   double floorShare = kExpertFloorShare;
   // Optional slots above the planned store borrow unused KV memory through the ledger.
   bool elasticWhole = false;
+  // Seed available slots without retaining those experts against future routes.
+  bool primeFreeSlots = false;
   // The readers its reads run on: the engine's one pool, which the other
   // streamed weights and KV reads share.
   std::shared_ptr<SsdReaders> readers;
@@ -172,6 +174,8 @@ public:
   // growTowardCap takes the elastic chunks.
   ExpertStore(metal::MetalBackend &backend, StreamedBlocks blocks, ops::MoeShape shape, ExpertStoreOptions options);
   ~ExpertStore() override;
+  // May fill already allocated free slots after warmup and before the first request.
+  void primeAfterWarmup();
   ExpertStore(const ExpertStore &) = delete;
   ExpertStore &operator=(const ExpertStore &) = delete;
 
