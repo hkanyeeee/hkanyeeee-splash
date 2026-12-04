@@ -143,6 +143,8 @@ struct ExpertStoreOptions final {
   bool elasticWhole = false;
   // Seed available slots without retaining those experts against future routes.
   bool primeFreeSlots = false;
+  // A long prompt uses all staging places once in-flight reads have ended.
+  bool fullPrefillStaging = false;
   // The readers its reads run on: the engine's one pool, which the other
   // streamed weights and KV reads share.
   std::shared_ptr<SsdReaders> readers;

@@ -126,6 +126,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorShare = options.expertFloorShare,
                                    .elasticWhole = options.elasticWholeExperts,
                                    .primeFreeSlots = warmM2Qwen4,
+                                   .fullPrefillStaging = warmM2Qwen4,
                                    .readers = options.readers,
                                    .lanes = options.lanes};
   return std::visit(

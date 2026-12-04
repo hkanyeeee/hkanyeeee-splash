@@ -289,14 +289,14 @@ bool longChunk(const MoeShape &shape, uint32_t rows) {
 // The host steps of a load of `rows` rows, a round each: the staging places
 // the experts of a block a decode cycle's rows may route, and at least two; a
 // load of at most a cycle's rows, which they hold, stages them all in one
-// round, any other load half of them a round. A long chunk's load whose next
+// round, the other chunks use half unless full staging is enabled. A long chunk whose next
 // block streams (`nextStreams`) reads it ahead in one step more.
-uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams) {
+uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams, bool fullPrompt = false) {
   const uint32_t cycleRows = ExpertStore::cycleRows();
   const uint64_t places =
       std::max<uint64_t>(2, std::min<uint64_t>(shape.experts, uint64_t{cycleRows} * shape.expertsPerToken));
   const uint64_t routable = std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
-  const uint64_t perRound = rows <= cycleRows ? places : places / 2;
+  const uint64_t perRound = rows <= cycleRows || (fullPrompt && longChunk(shape, rows)) ? places : places / 2;
   return static_cast<uint32_t>((routable + perRound - 1) / perRound) + (longChunk(shape, rows) && nextStreams);
 }
 
@@ -863,11 +863,14 @@ int streamedLoneBlockSize(MetalBackend &backend, const MoeShape &shape, const st
 // rows after another release, four lanes of 16 rows, in the rounds its rows
 // take. Each step gives the resident experts' bits, and each load's host
 // steps are its rounds.
-int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory,
+                   bool fullPrompt = false) {
   const Model m = makeModel(backend, shape, Q4K, true);
   ExpertFile file(m, directory / "experts.bin");
   const uint64_t slots = 2 * shape.experts;
-  ExpertStore store(backend, file.blocks, shape, storeOptions(arenaBytes(m, slots), file.blocks, shape));
+  auto options = storeOptions(arenaBytes(m, slots), file.blocks, shape);
+  options.fullPrefillStaging = fullPrompt;
+  ExpertStore store(backend, file.blocks, shape, options);
   growToCap(store);
   std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
@@ -909,7 +912,7 @@ int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::file
     const ExpertStoreStats::Use &use = store.stats().uses[useIndex];
     const uint64_t hostSteps = use.pickup.count - used.pickup.count, read = use.read - used.read,
                    routed = use.routed - used.routed;
-    const uint32_t rounds = loadSteps(shape, plan.plan.rows(), step.block == 0);
+    const uint32_t rounds = loadSteps(shape, plan.plan.rows(), step.block == 0, fullPrompt && !plan.lanes);
     if (got != want || !slotsHoldTheirExperts(m, streamed[step.block], b, plan.plan) || hostSteps != rounds ||
         read != (step.reads ? routed : 0) || !store.stats().failure.empty()) {
       printf("  block %u %s of %u rows%s: %llu host steps of %u rounds, %llu of %llu routed experts read, or its "
@@ -920,9 +923,9 @@ int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::file
       ++failures;
     }
   }
-  printf("streamed experts loading long chunks in %u rounds through a staging of %llu KiB, across a release, and a "
+  printf("streamed experts loading long chunks (rounds: %u) through a staging of %llu KiB, across a release, and a "
          "decode step of %u rows in %u: bitwise the resident experts' %s\n",
-         loadSteps(shape, chunk.plan.rows(), false), (unsigned long long)(store.stats().stagingBytes >> 10),
+         loadSteps(shape, chunk.plan.rows(), false, fullPrompt), (unsigned long long)(store.stats().stagingBytes >> 10),
          wideDecode.plan.rows(), loadSteps(shape, wideDecode.plan.rows(), true), failures ? "FAIL" : "ok");
   return failures;
 }
@@ -2043,6 +2046,7 @@ int main(int argc, const char *argv[]) {
                     streamedUnionLoads(backend, shape, directory.path()) +
                     streamedLoneBlockSize(backend, shape, directory.path()) +
                     streamedRounds(backend, shape, directory.path()) +
+                    streamedRounds(backend, shape, directory.path(), true) +
                     streamedReadFailures(argv[1], shape, directory.path()) +
                     streamedFaultBeforeRound(argv[1], shape, directory.path()) +
                     streamedRefusal(backend, shape, directory.path()) +

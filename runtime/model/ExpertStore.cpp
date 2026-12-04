@@ -329,10 +329,12 @@ struct ExpertStore::Impl {
   [[nodiscard]] uint64_t routable(uint32_t rows) const noexcept {
     return std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
   }
-  // The places a round of a load of `rows` rows stages: every place for a
-  // cycle's load, which they hold, else half of them.
-  [[nodiscard]] uint32_t roundPlaces(uint32_t rows) const noexcept {
-    return cycleLoad(rows) ? places.count : places.count / 2;
+  [[nodiscard]] bool fullPromptRound(LoadUse use, uint32_t rows) const noexcept {
+    return fullPrefillStaging && use == LoadUse::Prefill && !cycleLoad(rows) && longChunk(rows);
+  }
+  // Other prefill rounds reserve half the places for overlapping read-ahead.
+  [[nodiscard]] uint32_t roundPlaces(LoadUse use, uint32_t rows) const noexcept {
+    return cycleLoad(rows) || fullPromptRound(use, rows) ? places.count : places.count / 2;
   }
   [[nodiscard]] bool streams(uint32_t block) const noexcept {
     const Size &size = sizes[blocks[block].size];
@@ -485,6 +487,7 @@ struct ExpertStore::Impl {
   bool released = false;
   bool elasticWhole = false;
   bool primeFreeSlots = false;
+  bool fullPrefillStaging = false;
   // Per LoadUse, the round trips of the loads' host steps, which their
   // commands' completions add from Metal's thread.
   struct StepTimes final {
@@ -1174,8 +1177,13 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
       return;
     }
     // The read-ahead halts: its readers take no more pieces.
-    if (ahead.batch) readers->halt(*ahead.batch);
-    stage(index, roundPlaces(rows), use);
+    if (ahead.batch) {
+      // When all places can be reused, finish the reads already in flight
+      // before stage() assigns their destinations to different experts.
+      if (fullPromptRound(loadUse, rows)) readers->stop(*ahead.batch);
+      else readers->halt(*ahead.batch);
+    }
+    stage(index, roundPlaces(loadUse, rows), use);
     // Once the round is staged, what comes next is read ahead while the GPU
     // repacks it: the load's experts still waiting, else the next block's
     // likely experts.
@@ -1222,6 +1230,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   Impl &impl = *impl_;
   impl.elasticWhole = options.elasticWhole;
   impl.primeFreeSlots = options.primeFreeSlots && !options.elasticWhole;
+  impl.fullPrefillStaging = options.fullPrefillStaging;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
   impl.files = std::move(streamed.sources);
@@ -1490,7 +1499,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     tiles.push_back({part.buffers->scratch.tileDescriptors, part.buffers->scratch.tileCount});
   }
   const uint64_t routable = impl.routable(rows);
-  const uint64_t perRound = impl.roundPlaces(rows);
+  const uint64_t perRound = impl.roundPlaces(use, rows);
   const uint32_t rounds = static_cast<uint32_t>((routable + perRound - 1) / perRound);
   // A cycle's load predicts the next block's routes, when its experts
   // stream: that block's routing of this block's input, over the rows the
