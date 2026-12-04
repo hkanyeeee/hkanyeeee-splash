@@ -253,11 +253,12 @@ private:
 class QwenStateStorage final {
 public:
   // The file, when given, holds one state per slot and shares the cache's
-  // disk budget.
+  // disk budget. warmLanes controls how many previously used lanes the pool
+  // keeps ready under ordinary reclaim.
   QwenStateStorage(metal::MetalBackend &backend,
                    metal::AllocationAdmission admitAllocation,
                    CompositeStateLayout layout,
-                   std::shared_ptr<SlotFile> file);
+                   std::shared_ptr<SlotFile> file, uint32_t warmLanes = 1);
 
   ~QwenStateStorage();
   QwenStateStorage(const QwenStateStorage &) = delete;
@@ -300,7 +301,7 @@ public:
 
   // Returns one pooled buffer to macOS, a lane's cell before a cached one,
   // cells before draft rings and rings before a window, keeping with
-  // keepLane the buffers the next lane starts from (keptForStart): what a
+  // keepLane the buffers its remaining warm lanes start from (keptForStart): what a
   // reclaim step for a denied allocation releases. Zero when none is left to
   // give. Active lanes and cached states are never moved or reclaimed.
   [[nodiscard]] uint64_t releaseOneIdle(bool keepLane) noexcept;
@@ -317,8 +318,8 @@ public:
   // What releaseOneIdle(keepLane), called until it gives none, releases
   // once `evictedStates` more cached states have returned their cached cell
   // and context window to the pool (QwenBufferPool::give), at the layout's
-  // sizes, which each allocation covers: with keepLane less what the next
-  // lane starts from (keptForStart), and cells of no bytes count none. With
+  // sizes, less the buffers kept for warm lanes (keptForStart). Cells of
+  // no bytes count none. With
   // `afterStart`, of the pool a lane's activation leaves once it took its
   // buffers from it first (startBytes).
   [[nodiscard]] uint64_t idleBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept;
@@ -453,13 +454,9 @@ private:
   acquire(BufferCounts counts, std::string_view label, Buffers &buffers, uint64_t extraBytes = 0,
           const std::function<void()> &allocateExtra = {});
   [[nodiscard]] BufferCounts idle() const noexcept;
-  // The pooled buffers keepLane keeps for the next lane's start: a lane's
-  // two cells, draft rings and window while no lane holds its own, and none
-  // beside a lane that does (or one `afterStart` makes), whose own the next
-  // start takes once it ends. A lane's cells serve no cached state, which
-  // takes codes, so another lane's kept beside one in service stayed past
-  // every cached unit a KV admission evicted: after two concurrent chats at
-  // a 22 GB limit, 22 cached 4K-token chats where 24 fit before them.
+  // Keep enough of each buffer for the configured warm lanes still idle
+  // after accounting for lanes in service and an imminent start. With the
+  // usual single warm lane, serving one releases the rest to the host.
   [[nodiscard]] BufferCounts keptForStart(bool keepLane, bool afterStart) const noexcept;
   // The buffers of `count` beyond those of `taken`, each kind apart.
   [[nodiscard]] static BufferCounts beyond(BufferCounts count, BufferCounts taken) noexcept;
@@ -493,6 +490,7 @@ private:
   metal::MetalBackend &backend_;
   metal::AllocationAdmission admitAllocation_;
   CompositeStateLayout layout_;
+  uint32_t warmLanes_;
   std::shared_ptr<StateAllocationTracker> allocations_;
   std::shared_ptr<QwenBufferPool> pool_;
   std::array<Lane, ExecutionLimits::maximumBatchWidth> lanes_;

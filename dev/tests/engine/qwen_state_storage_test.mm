@@ -1043,6 +1043,30 @@ void testKeptLaneBesideALaneInService(metal::MetalBackend &backend) {
           "the kept lane's buffers were not reclaimed");
 }
 
+void testTwoWarmLanes(metal::MetalBackend &backend) {
+  MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
+  const test::ClaimScope start(governor, ClaimClass::Floor);
+  model::QwenStateStorage storage(backend, governor.allocationAdmission(), kStateLayout, nullptr, 2);
+  require(storage.tryActivateLane(0, 1) && storage.tryActivateLane(1, 2), "two lanes could not warm");
+  storage.releaseLane(1, 2);
+  require(storage.startBytes() == 0 && storage.idleBytes(0, false, true) == 0 && !releaseAllIdle(storage, true),
+          "the unused warm lane was discarded while serving its peer");
+  metal::AllocationFailure refusal;
+  auto snapshot = storage.reserve(refusal);
+  require(snapshot && storage.startBytes() == 0, "a snapshot took the warm lane's window");
+  storage.releaseLane(0, 1);
+  require(storage.idleBytes(0, true, true) == 0 && !releaseAllIdle(storage, true),
+          "the second warm lane was counted as reclaimable after a start");
+  snapshot.reset();
+  releaseAllIdle(storage, true);
+  const uint64_t allocated = storage.actualAllocatedBytes();
+  require(storage.tryActivateLane(0, 3) && storage.tryActivateLane(1, 4) &&
+              storage.actualAllocatedBytes() == allocated, "a warm pair required another state allocation");
+  storage.releaseLane(1, 4);
+  storage.releaseLane(0, 3);
+  require(releaseAllIdle(storage, false) == allocated, "urgent reclaim could not release both warm lanes");
+}
+
 // Captures, demotions, direct writes, RAM and SSD restores, promotions and
 // drops interleaved on four lanes. Every restore reproduces the codes of the
 // state it came from; at every step the storage tracks the lanes', the
@@ -1169,6 +1193,7 @@ void run(const std::string &metallib) {
   testReservations(backend);
   testAttentionOnlyTarget(backend);
   testKeptLaneBesideALaneInService(backend);
+  testTwoWarmLanes(backend);
   testAccountingAcrossCapturesAndRestores(backend);
   testStartBytes(backend);
   MemoryGovernor governor(
