@@ -255,7 +255,9 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparse = selectsBlocks(layout);
   AttentionPlan plan(layout, queryHeads, sparse, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
-  plan.registerTile_ = calibration.registerCores != 0;
+  // The M2 sparse register variant exists for Flash-Next's group of twelve.
+  // Qwen4-35B-A3B's group of eight uses its upstream sparse tile.
+  plan.registerTile_ = calibration.registerCores != 0 && (!sparse || queryHeads == 24);
   // On the 30-core M2 Max, a 1024-row chunk has only two history splits per tile.
   // Dispatching all 128 query tiles together keeps the cores occupied. The page
   // partitions, partial slots and per-row reduction order stay the same.

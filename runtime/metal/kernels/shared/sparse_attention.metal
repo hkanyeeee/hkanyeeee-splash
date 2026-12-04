@@ -318,10 +318,10 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
     REGISTER_SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true, locations,    \
                       location_pages, places)                                  \
   }
-REGISTER_SPARSE_SPLIT(attention_q8_sparse_sgf_kv2_g12, 2, 12, 256, int8_t)
-REGISTER_SPARSE_SPLIT(attention_bf16_sparse_sgf_kv2_g12, 2, 12, 256, bfloat)
-REGISTER_SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_sgf_kv2_g12, 2, 12, 256, int8_t)
-REGISTER_SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_sgf_kv2_g12, 2, 12, 256, bfloat)
+REGISTER_SPARSE_SPLIT(attention_q8_sparse_sgf_kv2_g12_vt, 2, 12, 256, int8_t)
+REGISTER_SPARSE_SPLIT(attention_bf16_sparse_sgf_kv2_g12_vt, 2, 12, 256, bfloat)
+REGISTER_SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_sgf_kv2_g12_vt, 2, 12, 256, int8_t)
+REGISTER_SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_sgf_kv2_g12_vt, 2, 12, 256, bfloat)
 #undef REGISTER_SPARSE_LOCATED_SPLIT
 #undef REGISTER_SPARSE_SPLIT
 #undef REGISTER_SPARSE_SPLIT_BODY

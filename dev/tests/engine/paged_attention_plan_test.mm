@@ -2246,6 +2246,21 @@ int main(int argc, char **argv) {
         checkInt8Queries(geometry.queryHeads, geometry.layout(format));
       }
     checkDecodeLaw();
+    for (auto format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      const kv::Layout sparse{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256, .format = format,
+                              .valuesTokenMajor = true, .reads = kv::Reads::SelectedBlocks};
+      constexpr ops::AttentionCalibration m2{.registerCores = 30};
+      const auto sequence = sequenceOf(2048, 64);
+      const auto qwen4 = planOf(sequence, 16, sparse, kBf16, m2);
+      const auto flashNext = planOf(sequence, 24, sparse, kBf16, m2);
+      const std::string type = format == kv::Format::Int8 ? "q8" : "bf16";
+      require(qwen4.splitPipeline() == "attention_" + type + "_sparse_kv2_g8_vt" &&
+                  qwen4.splitPipeline(true) == "attention_" + type + "_sparse_located_kv2_g8_vt",
+              "M2 Qwen4 selected an uncompiled sparse register kernel instead of upstream group-eight kernels");
+      require(flashNext.splitPipeline() == "attention_" + type + "_sparse_sgf_kv2_g12_vt" &&
+                  flashNext.splitPipeline(true) == "attention_" + type + "_sparse_located_sgf_kv2_g12_vt",
+              "M2 Flash-Next lost its compiled group-twelve sparse register kernels");
+    }
     if (argc == 1) {
       std::cout << "paged attention plans: CPU PASS\n";
       return 0;
