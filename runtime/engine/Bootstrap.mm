@@ -453,6 +453,10 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
                                                              : "this Mac's memory") +
              " allow; omit it or pass at most " + std::to_string(planContext));
   }
+  if (resources->backend().capabilities().appleGpuFamily == 8 &&
+      config.resources.model.family() == model::kQwen4_35BLayout.family &&
+      resources->memoryPlan().breakdown().maximumBatchWidth > 1)
+    config.nativeLoop.prefillBatchWaitMilliseconds = 12;
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;
   // Images are admitted up to the server's pixel cap; a model without vision

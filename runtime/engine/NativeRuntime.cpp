@@ -92,7 +92,10 @@ bool NativeRuntime::tick() {
   if (closeConnection_ || !engineHealthy_)
     return false;
   try {
-    return core_.tick(config_.monotonicMilliseconds());
+    const double now = config_.monotonicMilliseconds();
+    if (prefillBatchDeadline_ && now < *prefillBatchDeadline_) return false;
+    prefillBatchDeadline_.reset();
+    return core_.tick(now);
   } catch (...) {
     executionFailed(std::current_exception());
   }
@@ -168,6 +171,7 @@ void NativeRuntime::announceReady(const protocol::ReadyEvent &ready) {
 }
 
 std::optional<double> NativeRuntime::millisecondsUntilNextWakeup() const {
+  if (prefillBatchDeadline_) return std::max(0.0, *prefillBatchDeadline_ - config_.monotonicMilliseconds());
   auto wakeup = core_.nextWakeupMilliseconds();
   if (!wakeup)
     return std::nullopt;
@@ -242,7 +246,13 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =
         nowMonotonic + double(remaining) / 1000.0;
+    const bool waitForPeer = config_.prefillBatchWaitMilliseconds > 0 && telemetry_.empty() && !core_.commandInFlight() &&
+                             request.priority == RequestPriority::Normal && engineRequest.images.empty() &&
+                             engineRequest.prompt.size() <= model::ExecutionLimits::prefillTokenBudget;
+    const double wake = std::min(engineRequest.deadlineMilliseconds, nowMonotonic + config_.prefillBatchWaitMilliseconds);
     core_.submit(std::move(engineRequest));
+    if (waitForPeer) prefillBatchDeadline_ = wake;
+    else prefillBatchDeadline_.reset();
   } catch (const std::invalid_argument &error) {
     requestError(request.requestId, "invalid_request", error.what());
     return true;
@@ -517,6 +527,7 @@ void NativeRuntime::failed(uint64_t requestId, LaneOutcome outcome,
 }
 
 void NativeRuntime::ended(uint64_t requestId) {
+  prefillBatchDeadline_.reset();
   pendingMasks_.erase(requestId);
   telemetry_.erase(requestId);
   if (telemetry_.empty() && config_.holdingRequests)

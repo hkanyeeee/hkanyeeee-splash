@@ -44,6 +44,37 @@ protocol::RequestFrame scoreRequest(uint64_t id, uint32_t promptTokens) {
   return result;
 }
 
+void testPrefillBatchWait() {
+  engine::NativeLoopConfig config;
+  config.prefillBatchWaitMilliseconds = 12;
+  config.engine.maxContext = 1024;
+  LoopFixture fixture(config);
+  auto &loop = fixture.loop;
+  loop.announceReady(protocol::peer::kTestReady);
+  const auto submit = [&](uint64_t id, uint64_t remaining = 1'000'000) {
+    auto input = request(id);
+    input.promptTokens[0] = static_cast<uint32_t>(id);
+    input.priority = RequestPriority::Normal;
+    input.remainingDeadlineMicros = remaining;
+    require(loop.receive(protocol::peer::serialize(input)), "short request submission failed");
+  };
+  submit(1);
+  require(!loop.tick() && loop.millisecondsUntilNextWakeup() == 12, "first prompt did not wait for a peer");
+  fixture.monotonic += 4;
+  submit(2);
+  require(loop.tick() && loop.commandInFlight(), "a peer did not wake the idle batch");
+  runUntilIdle(loop);
+  submit(3);
+  fixture.monotonic += 12;
+  require(loop.tick(), "a lone prompt did not start when its wait expired");
+  runUntilIdle(loop);
+  submit(4, 2'000);
+  require(loop.millisecondsUntilNextWakeup() == 2, "peer wait exceeded the request deadline");
+  fixture.monotonic += 2;
+  runUntilIdle(loop);
+  require(loop.statusSnapshot().timedOut == 1, "a deadline during batch wait was lost");
+}
+
 void testPromptProgress() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 8192;
@@ -1385,6 +1416,7 @@ std::span<const test::TestCase> wireTests() {
       {"testRequestFlagsReachTheModel", testRequestFlagsReachTheModel},
       {"testSamplingReachesTheModel", testSamplingReachesTheModel},
       {"testPromptProgress", testPromptProgress},
+      {"testPrefillBatchWait", testPrefillBatchWait},
       {"testCapacityFailureHasOneTerminalFrame", testCapacityFailureHasOneTerminalFrame},
       {"testFatalFramingClosesConnection", testFatalFramingClosesConnection},
       {"testInvalidLimitsAreRejectedAtConstruction", testInvalidLimitsAreRejectedAtConstruction},

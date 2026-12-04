@@ -26,6 +26,8 @@ namespace splash::engine {
 // (EngineConfig::weights) or its clocks.
 struct NativeLoopConfig {
   engine::EngineConfig engine;
+  // Maximum time an idle engine may wait for a second short prefill.
+  double prefillBatchWaitMilliseconds = 0;
   // Told true when the engine takes a request while it holds none, and false
   // when its last request ends; the process keeps the Mac from idle sleep in
   // between (main.mm). It must not throw. Empty where nothing needs to know.
@@ -191,6 +193,7 @@ private:
   engine::Engine core_;
   std::unordered_map<uint64_t, RequestTelemetry> telemetry_;
   std::unordered_map<uint64_t, PendingMask> pendingMasks_;
+  std::optional<double> prefillBatchDeadline_;
   uint64_t nextMaskRequestId_ = 1;
   bool ready_ = false;
   bool closeConnection_ = false;
