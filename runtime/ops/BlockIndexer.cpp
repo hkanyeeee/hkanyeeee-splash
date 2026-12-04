@@ -125,7 +125,7 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
               {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS,
                (params.rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
               {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
-    if (registerTile) graph.specialize(std::array<uint32_t, 1>{1});
+    graph.specialize(std::array<uint32_t, 1>{static_cast<uint32_t>(registerTile)});
     graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
               {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
   }
@@ -191,7 +191,7 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
             {(history + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS + 1,
              (rows.laneCap + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, params.lanes},
             {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
-  if (registerTile) graph.specialize(std::array<uint32_t, 1>{1});
+  graph.specialize(std::array<uint32_t, 1>{static_cast<uint32_t>(registerTile)});
   graph.add("block_indexer_select_tree", {scores, rows.tree, rows.laneRows, std::move(mask), std::move(rowMasks)},
             params, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
 }

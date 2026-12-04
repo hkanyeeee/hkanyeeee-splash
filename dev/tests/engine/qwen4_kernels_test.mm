@@ -1731,7 +1731,7 @@ void pleHashPackedLanes(MetalBackend &backend) {
 // YaRN's, to both. Qwen4-35B-A3B's native window, the runtime's 1,048,576
 // tokens, which no YaRN stretches, takes the same rows.
 void qsaScratchCoversWindow(MetalBackend &backend) {
-  constexpr uint32_t kChunk = 2048, kVerify = 8, kBlock = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget, kVerify = 8, kBlock = SPLASH_TARGET_VERIFY_ROWS;
   const model::Qwen4ExpWeights weights;
   const std::array<uint32_t, 1> captured{47}, qwen4Captured{35};
   // A runtime of the default's lanes and one of the most.

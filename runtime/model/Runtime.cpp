@@ -4638,6 +4638,12 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::vector<uint32_t> warmupPrompt(rows, 0);
+  // Exercise different routes in the preallocated expert slots during the
+  // longest synthetic prompt, before admitting the first real request.
+  if (rows == kPrefillRows && impl_->model.expertStore() &&
+      impl_->backend.capabilities().appleGpuFamily == 8 &&
+      impl_->model.descriptor.family() == kQwen4_35BLayout.family)
+    std::iota(warmupPrompt.begin(), warmupPrompt.end(), 256u);
   ModelRequest request;
   request.id = id;
   request.prompt = warmupPrompt;

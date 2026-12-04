@@ -61,8 +61,12 @@ uint32_t scoreStride(const QwenTargetGeometry &g) { return maskWords(g) * 32; }
 // scores take the native window's kPrefillScoreRows rows' scratch, in whole
 // tiles of the score kernel, fewer at a window YaRN stretches.
 uint32_t prefillScoreRows(const QwenTargetGeometry &g) {
-  const uint64_t nativeScores = uint64_t{kPrefillScoreRows} * maskWords(g.nativeContextTokens) * 32;
-  return static_cast<uint32_t>(nativeScores / scoreStride(g) / BLOCK_INDEXER_SCORE_ROWS * BLOCK_INDEXER_SCORE_ROWS);
+  // Short histories pack scores by the blocks actually seen. Even at the
+  // largest history one score tile suffices to keep all rows selectable.
+  const uint32_t nativeRows = g.draftReadsNextMix ? 32u : kPrefillScoreRows;
+  const uint64_t nativeScores = uint64_t{nativeRows} * maskWords(g.nativeContextTokens) * 32;
+  return std::max(BLOCK_INDEXER_SCORE_ROWS, static_cast<uint32_t>(
+      nativeScores / scoreStride(g) / BLOCK_INDEXER_SCORE_ROWS * BLOCK_INDEXER_SCORE_ROWS));
 }
 
 // The attention's tiles of rows, whose block masks become a block list each
