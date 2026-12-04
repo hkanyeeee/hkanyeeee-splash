@@ -255,14 +255,20 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparse = selectsBlocks(layout);
   AttentionPlan plan(layout, queryHeads, sparse, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
-  // The M2 sparse register variant exists for Flash-Next's group of twelve.
-  // Qwen4-35B-A3B's group of eight uses its upstream sparse tile.
-  plan.registerTile_ = calibration.registerCores != 0 && (!sparse || queryHeads == 24);
+  const bool m2Bf16GroupEight = calibration.registerCores == 30 && queryHeads == 16 &&
+                                layout.kvHeads == 2 && layout.headDimension == 256 &&
+                                layout.format == kv::Format::BFloat16 && layout.valuesTokenMajor;
+  // Short Qwen4 pairs run faster on the original tile. Use the register
+  // kernel once a lane has several thousand tokens of history to attend.
+  const bool longGroupEight = sparse && m2Bf16GroupEight && std::ranges::any_of(sequences, [](const auto &lane) {
+    return uint64_t{lane.committed_tokens} + lane.chunk_tokens >= 4096;
+  });
+  plan.registerTile_ = calibration.registerCores != 0 && (!sparse || queryHeads == 24 || longGroupEight);
   // On the 30-core M2 Max, a 1024-row chunk has only two history splits per tile.
   // Dispatching all 128 query tiles together keeps the cores occupied. The page
   // partitions, partial slots and per-row reduction order stay the same.
   if (calibration.registerCores == 30 && queryHeads == 16 && layout.kvHeads == 2 &&
-      layout.headDimension == 256 && layout.format == kv::Format::BFloat16 && !sparse && !variant.windowTokens)
+      layout.headDimension == 256 && layout.format == kv::Format::BFloat16 && !variant.windowTokens)
     plan.registerDispatchTiles_ = 128;
   uint64_t splitReads = 0;
   for (const kv::ChunkedPrefillParams &chunk : sequences) {

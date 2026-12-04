@@ -698,6 +698,7 @@ using AttendedKv = std::pair<metal::MetalBuffer, SplashKvLayer>;
 struct Run final {
   uint32_t slots = 4 * ops::kAttentionSequenceSplits;
   ops::Int8Activations int8 = kInt8;
+  ops::AttentionCalibration calibration = kApple10Row;
   bool lastTiles = false;
   bool testBounds = false;
   // The out-projection's table the reduce writes beside its rows, and the
@@ -712,7 +713,8 @@ struct Run final {
 // command's sequences, each dispatch checked against its plan; its output,
 // the out-projection's input rows (Case::outputIndex).
 std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &how = {}) {
-  const ops::AttentionPlan whole = planOf(data.sequences(), data.queryHeads, data.layout, how.int8, how.slots);
+  const ops::AttentionPlan whole =
+      planOf(data.sequences(), data.queryHeads, data.layout, how.int8, how.slots, how.calibration);
   const ops::AttentionPlan plan = how.lastTiles ? ops::PagedAttention::lastTiles(whole) : whole;
   constexpr uint64_t guardBytes = 256;
   const uint64_t written = how.lastTiles ? data.lanes : data.rowBegin(data.lanes);
@@ -996,16 +998,17 @@ void checkStagedPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout
 // every third entry and the blocks the step writes left to the page table
 // (SPLASH_ATTENTION_PAGED), attend as the lists alone did before the move,
 // bit for bit. Locations past a list's count name no page of the cache.
-void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
+void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout,
+                    ops::AttentionCalibration calibration = kApple10Row, uint32_t history = 1023) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kPageBlocks = kv::kPageTokens / kBlockTokens;
-  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, 1023));
+  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, history));
   setQsaMasks(data);
-  const std::vector<uint16_t> baseline = run(backend, data);
+  const std::vector<uint16_t> baseline = run(backend, data, {.calibration = calibration});
   std::optional<HostKvExtents> cache;
   metal::MetalBuffer locations, cacheTable;
   std::vector<uint32_t> slots;
   uint32_t placed = 0, paged = 0;
-  const std::vector<uint16_t> output = run(backend, data, {.locate = [&](ops::AttentionBlocks &blocks) {
+  const std::vector<uint16_t> output = run(backend, data, {.calibration = calibration, .locate = [&](ops::AttentionBlocks &blocks) {
     const auto *lists = static_cast<const uint32_t *>(blocks.lists.contents());
     const auto *counts = static_cast<const uint32_t *>(blocks.counts.contents());
     // The cache holds the pool's layers where the pool's extents do: the
@@ -2236,6 +2239,21 @@ void checkDecodeLaw() {
           "a decode step of a tile of no costs was planned");
 }
 
+void checkM2Bf16SparseGroupEight(metal::MetalBackend &backend) {
+  constexpr kv::Layout layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256,
+                              .format = kv::Format::BFloat16, .valuesTokenMajor = true,
+                              .reads = kv::Reads::SelectedBlocks};
+  constexpr ops::AttentionCalibration m2{.registerCores = 30};
+  const std::array prompt{Lane{77, 6145, 0}};
+  const std::array decode{Lane{7, 16129, 1}, Lane{8, 1495, 2}};
+  for (const auto lanes : {std::span<const Lane>(prompt), std::span<const Lane>(decode)}) {
+    auto data = makeCase(backend, 16, layout, lanes);
+    setQsaMasks(data);
+    checkReference(data, run(backend, data, {.calibration = m2}));
+  }
+  checkLocations(backend, 16, layout, m2, 6145);
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc >= 1 && argc <= 3, "usage: paged-attention-plan [METALLIB [--long]]");
@@ -2250,13 +2268,17 @@ int main(int argc, char **argv) {
       const kv::Layout sparse{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256, .format = format,
                               .valuesTokenMajor = true, .reads = kv::Reads::SelectedBlocks};
       constexpr ops::AttentionCalibration m2{.registerCores = 30};
-      const auto sequence = sequenceOf(2048, 64);
+      const auto sequence = sequenceOf(8192, 64);
       const auto qwen4 = planOf(sequence, 16, sparse, kBf16, m2);
       const auto flashNext = planOf(sequence, 24, sparse, kBf16, m2);
       const std::string type = format == kv::Format::Int8 ? "q8" : "bf16";
-      require(qwen4.splitPipeline() == "attention_" + type + "_sparse_kv2_g8_vt" &&
-                  qwen4.splitPipeline(true) == "attention_" + type + "_sparse_located_kv2_g8_vt",
-              "M2 Qwen4 selected an uncompiled sparse register kernel instead of upstream group-eight kernels");
+      const std::string tile = format == kv::Format::BFloat16 ? "_sgf" : "";
+      const auto shortPlan = planOf(sequenceOf(1024, 16), 16, sparse, kBf16, m2);
+      require(shortPlan.splitPipeline() == "attention_" + type + "_sparse_kv2_g8_vt",
+              "short M2 Qwen4 history selected the long-history register kernel");
+      require(qwen4.splitPipeline() == "attention_" + type + "_sparse" + tile + "_kv2_g8_vt" &&
+                  qwen4.splitPipeline(true) == "attention_" + type + "_sparse_located" + tile + "_kv2_g8_vt",
+              "M2 Qwen4 selected the wrong sparse group-eight kernels");
       require(flashNext.splitPipeline() == "attention_" + type + "_sparse_sgf_kv2_g12_vt" &&
                   flashNext.splitPipeline(true) == "attention_" + type + "_sparse_located_sgf_kv2_g12_vt",
               "M2 Flash-Next lost its compiled group-twelve sparse register kernels");
@@ -2266,6 +2288,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     metal::MetalBackend backend(argv[1]);
+    checkM2Bf16SparseGroupEight(backend);
     checkBf16StoreEdges(backend);
     for (auto format : {kv::Format::Int8, kv::Format::BFloat16})
       for (const kv::Layout layout :
