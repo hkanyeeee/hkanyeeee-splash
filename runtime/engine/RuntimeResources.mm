@@ -1500,7 +1500,7 @@ void RuntimeResources::beginServing() {
     if (cacheIdentity_.targetModelSha256 == model::qwen4Warmup::kTarget) {
       const bool hasLoan = model_.vision.lendToText && experts->stats().slots == model::qwen4Warmup::kLoanSlots;
       experts->primeAfterWarmup(hasLoan ? model::qwen4Warmup::kLoanPreferred : model::qwen4Warmup::kPreferred,
-                                model::qwen4Warmup::kFrequent);
+                                model::qwen4Warmup::kFrequent, hasLoan ? model::qwen4Warmup::promptReads : nullptr);
     } else {
       experts->primeAfterWarmup();
     }

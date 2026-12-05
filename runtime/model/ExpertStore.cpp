@@ -311,7 +311,7 @@ struct ExpertStore::Impl {
   // rows in the tiles of `parts`, for `use`; `predicted` when the step
   // predicted the next block's routes (predictionRoutes and
   // predictionWeights), from the rows it routes (RoutedRows).
-  void load(uint32_t block, LoadUse use, uint32_t rows, bool predicted, std::span<const PartTiles> parts,
+  void load(uint32_t block, LoadUse use, uint32_t rows, bool predicted, std::span<const uint8_t> nextOrder, std::span<const PartTiles> parts,
             uint32_t round, uint32_t rounds, const RoutedRows &routed);
   void route(uint32_t block, std::span<const std::span<const MoeTileDescriptor>> parts, uint32_t rows,
              ExpertStoreStats::Use &use);
@@ -489,6 +489,7 @@ struct ExpertStore::Impl {
   bool released = false;
   bool elasticWhole = false;
   bool primeFreeSlots = false;
+  PromptReadOrder promptReadOrder = nullptr;
   bool fullPrefillStaging = false;
   // Per LoadUse, the round trips of the loads' host steps, which their
   // commands' completions add from Metal's thread.
@@ -1158,7 +1159,7 @@ void ExpertStore::Impl::publish() {
   published.failure = failure;
 }
 
-void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, bool predicted,
+void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, bool predicted, std::span<const uint8_t> nextOrder,
                              std::span<const PartTiles> parts, uint32_t round, uint32_t rounds,
                              const RoutedRows &routed) {
   std::lock_guard lock(mutex);
@@ -1212,7 +1213,12 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     }
     // A long chunk's next block is read ahead by the host step after its
     // last repack (readBlockAhead).
-    if (predicted) {
+    if (!nextOrder.empty()) {
+      std::vector<uint32_t> experts;
+      for (uint32_t expert : nextOrder)
+        if (blocks[index + 1].slot[expert] == kNoSlot) experts.push_back(expert);
+      planAhead(index + 1, experts, use);
+    } else if (predicted) {
       std::vector<uint32_t> experts;
       for (const uint32_t expert : predictedExperts(rows, routed))
         if (blocks[index + 1].slot[expert] == kNoSlot) experts.push_back(expert);
@@ -1431,7 +1437,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
 
 ExpertStore::~ExpertStore() = default;
 
-void ExpertStore::primeAfterWarmup(std::span<const uint8_t> preferred, std::span<const uint8_t> frequent) {
+void ExpertStore::primeAfterWarmup(std::span<const uint8_t> preferred, std::span<const uint8_t> frequent,
+                                  PromptReadOrder promptReadOrder) {
   Impl &impl = *impl_;
   if (!impl.primeFreeSlots) return;
   std::lock_guard lock(impl.mutex);
@@ -1442,6 +1449,19 @@ void ExpertStore::primeAfterWarmup(std::span<const uint8_t> preferred, std::span
   const size_t bytes = impl.blocks.size() * stride;
   if ((!preferred.empty() && preferred.size() != bytes) || (!frequent.empty() && frequent.size() != bytes))
     throw std::invalid_argument("expert warmup bitmap does not match model geometry");
+  if (promptReadOrder) {
+    std::vector<bool> seen(impl.shape.experts);
+    for (uint32_t block = 0; block < impl.blocks.size(); ++block) {
+      std::fill(seen.begin(), seen.end(), false);
+      const auto order = promptReadOrder(block);
+      if (order.size() != seen.size()) throw std::invalid_argument("expert read order does not match block size");
+      for (uint32_t expert : order) {
+        if (expert >= seen.size() || seen[expert]) throw std::invalid_argument("invalid expert read order");
+        seen[expert] = true;
+      }
+    }
+  }
+  impl.promptReadOrder = promptReadOrder;
   const auto marked = [stride](std::span<const uint8_t> bits, uint32_t block, uint32_t expert) {
     return bits[block * stride + expert / 8] & (1u << (expert % 8));
   };
@@ -1571,7 +1591,14 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // stream: that block's routing of this block's input, over the rows the
   // step routes.
   const bool cycle = impl.cycleLoad(rows);
-  const bool predicted = cycle && block + 1 < impl.blocks.size() && impl.streams(block + 1);
+  const bool nextStreams = block + 1 < impl.blocks.size() && impl.streams(block + 1);
+  const bool predicted = cycle && nextStreams;
+  // After the last demand read, start the next block in the staging places
+  // the current repack leaves free. A full chunk uses the whole staging
+  // after repack, as does a model without an ordered prefetch.
+  std::span<const uint8_t> nextOrder;
+  if (nextStreams && impl.promptReadOrder && rows < ExecutionLimits::prefillTokenBudget && impl.fullPromptRound(use, rows))
+    nextOrder = impl.promptReadOrder(block + 1);
   Impl::RoutedRows routed;
   if (predicted) {
     // Only prompts of more than a chunk's rows, which a cycle's load never
@@ -1603,8 +1630,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // slot table, no line of what a load's step writes.
   for (uint32_t round = 0; round < rounds; ++round) {
     graph.host(
-        [impl = impl_, block, use, rows, predicted, tiles, round, rounds, routed] {
-          impl->load(block, use, rows, predicted, tiles, round, rounds, routed);
+        [impl = impl_, block, use, rows, predicted, nextOrder, tiles, round, rounds, routed] {
+          impl->load(block, use, rows, predicted, nextOrder, tiles, round, rounds, routed);
         },
         timed, gpu, startAhead, round ? std::function<void()>{} : beside,
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
@@ -1617,7 +1644,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // into the whole staging, while the GPU runs this block's experts and the
   // next block's mixing, as many as the next load would otherwise read
   // with the GPU waiting.
-  if (impl.longChunk(rows) && block + 1 < impl.blocks.size() && impl.streams(block + 1))
+  if (nextOrder.empty() && impl.longChunk(rows) && nextStreams)
     graph.host([impl = impl_, block, use] { impl->readBlockAhead(block + 1, use); }, timed,
                metal::HostStepGpu::Idle, startAhead);
 }

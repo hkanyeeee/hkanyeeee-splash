@@ -179,7 +179,11 @@ public:
   ~ExpertStore() override;
   // Fill allocated slots before serving. Optional bitmaps rank the startup
   // set and seed the recycler's frequent list, one bit per expert in each block.
-  void primeAfterWarmup(std::span<const uint8_t> preferred = {}, std::span<const uint8_t> frequent = {});
+  // An optional read order supplies a constant, model-lifetime permutation per
+  // block for overlapping the read of a partial prompt's next block.
+  using PromptReadOrder = std::span<const uint8_t> (*)(uint32_t);
+  void primeAfterWarmup(std::span<const uint8_t> preferred = {}, std::span<const uint8_t> frequent = {},
+                        PromptReadOrder promptReadOrder = nullptr);
   ExpertStore(const ExpertStore &) = delete;
   ExpertStore &operator=(const ExpertStore &) = delete;
 

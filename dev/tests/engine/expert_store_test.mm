@@ -1435,6 +1435,7 @@ int elasticWholeLayout(MetalBackend &backend, const MoeShape &shape, const std::
   auto options = storeOptions(arenaBytes(m, planned) + kSpareBytes, file.blocks, shape);
   options.elasticWhole = true;
   options.primeFreeSlots = prime;
+  options.fullPrefillStaging = prime;
   options.floorBytes = ExpertStore::fixedBytes(file.blocks, shape) + arenaBytes(m, 2 * shape.experts);
   options.elasticChunkBytes = arenaBytes(m, shape.experts);
   ExpertStore store(backend, file.blocks, shape, options);
@@ -1455,7 +1456,26 @@ int elasticWholeLayout(MetalBackend &backend, const MoeShape &shape, const std::
   const uint32_t fixed = prime ? 0 : 1;
   std::vector<uint8_t> preferred;
   if (prime) preferred.assign(file.blocks.blocks.size() * ((shape.experts + 7) / 8), 0x55);
-  store.primeAfterWarmup(preferred, preferred);
+  ExpertStore::PromptReadOrder order = nullptr;
+  if (prime) {
+    // This fixture streams blocks of 16 experts. Exercise the partial
+    // prefill's ordered reads through shrink, refusal, and recovery below.
+    if (shape.experts != 16) return 1;
+    order = +[](uint32_t) -> std::span<const uint8_t> {
+      static constexpr std::array<uint8_t, 16> reversed{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+      return reversed;
+    };
+    const auto invalid = +[](uint32_t) -> std::span<const uint8_t> {
+      static constexpr std::array<uint8_t, 16> duplicate{};
+      return duplicate;
+    };
+    try {
+      store.primeAfterWarmup(preferred, preferred, invalid);
+      return 1;
+    } catch (const std::invalid_argument &) {
+    }
+  }
+  store.primeAfterWarmup(preferred, preferred, order);
   const auto start = store.stats();
   if (prime && start.resident != start.slots) return 1;
   if (start.plannedBytes > options.memoryBytes || start.plannedBytes >= start.capBytes || !check(fixed)) return 1;
