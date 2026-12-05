@@ -370,7 +370,8 @@ struct ExpertStore::Impl {
   void retireAhead();
   void evict(Size &size, uint32_t slot);
   void abandon();
-  void fill(uint32_t layout = kNoSlot, uint32_t only = kNoSlot, uint32_t limit = UINT32_MAX);
+  void fill(uint32_t layout = kNoSlot, uint32_t only = kNoSlot, uint32_t limit = UINT32_MAX,
+            std::span<const uint8_t> selected = {});
   void protectBlocks(uint32_t layout, uint32_t slots, bool populate);
   // The streamed size whose last live elastic chunk goes next, the one with
   // the largest share of its slots above its floor, and the size whose next
@@ -843,7 +844,7 @@ void ExpertStore::Impl::abandon() {
 // Fill holes in one complete block, a full layout, or the blocks held at
 // startup and restore. Group adjacent file ranges
 // and repack all the reads fitting in the staging buffer in a single command.
-void ExpertStore::Impl::fill(uint32_t layout, uint32_t only, uint32_t limit) {
+void ExpertStore::Impl::fill(uint32_t layout, uint32_t only, uint32_t limit, std::span<const uint8_t> selected) {
   const uint64_t load = ++serial;
   for (uint32_t index = 0; index < blocks.size(); ++index) {
     Block &block = blocks[index];
@@ -861,12 +862,13 @@ void ExpertStore::Impl::fill(uint32_t layout, uint32_t only, uint32_t limit) {
       now.pieces.clear();
       uint32_t count = 0;
       while (first < shape.experts && count < batchLimit) {
-        if (block.slot[first] != kNoSlot) {
+        if (block.slot[first] != kNoSlot || (!selected.empty() && !selected[first])) {
           ++first;
           continue;
         }
         const uint32_t start = first++;
-        while (first < shape.experts && count + first - start < batchLimit && block.slot[first] == kNoSlot) ++first;
+        while (first < shape.experts && count + first - start < batchLimit && block.slot[first] == kNoSlot &&
+               (selected.empty() || selected[first])) ++first;
         addGroup(now, index, start, first - start, count, batch, kLoadStepBytes);
         count += first - start;
       }
@@ -1409,27 +1411,55 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
 
 ExpertStore::~ExpertStore() = default;
 
-void ExpertStore::primeAfterWarmup() {
+void ExpertStore::primeAfterWarmup(std::span<const uint8_t> preferred, std::span<const uint8_t> frequent) {
   Impl &impl = *impl_;
   if (!impl.primeFreeSlots) return;
   std::lock_guard lock(impl.mutex);
   impl.retireAhead();
   impl.plan.block = kNoSlot;
-  // Keep the routes learned by warmup. Distribute only the unused slots of
-  // each layout across its remaining layers in proportion to missing experts.
+  // Preserve the number of slots per block assigned by ordinary warmup.
+  const size_t stride = (size_t{impl.shape.experts} + 7) / 8;
+  const size_t bytes = impl.blocks.size() * stride;
+  if ((!preferred.empty() && preferred.size() != bytes) || (!frequent.empty() && frequent.size() != bytes))
+    throw std::invalid_argument("expert warmup bitmap does not match model geometry");
+  const auto marked = [stride](std::span<const uint8_t> bits, uint32_t block, uint32_t expert) {
+    return bits[block * stride + expert / 8] & (1u << (expert % 8));
+  };
+  std::vector<uint8_t> selected;
+  if (!preferred.empty()) selected.resize(impl.shape.experts);
   std::vector<uint64_t> remaining(impl.sizes.size());
   for (uint32_t i = 0; i < impl.blocks.size(); ++i)
     if (impl.streams(i)) remaining[impl.blocks[i].size] += impl.shape.experts - impl.blocks[i].resident;
   for (uint32_t i = 0; i < impl.blocks.size(); ++i) {
-    const auto &block = impl.blocks[i];
+    auto &block = impl.blocks[i];
     const uint32_t missing = impl.shape.experts - block.resident;
     if (!missing || !impl.streams(i)) continue;
     auto &left = remaining[block.size];
     const size_t available = impl.sizes[block.size].recycling.freeSlots();
-    const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(missing, (available * missing + left - 1) / left));
+    uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(missing, (available * missing + left - 1) / left));
+    if (!preferred.empty()) {
+      uint32_t needed = block.resident + count;
+      std::ranges::fill(selected, 0);
+      // Prefer the calibrated experts. Ties keep live slots before loading new ones.
+      for (bool wantMarked : {true, false})
+        for (bool wantResident : {true, false})
+          for (uint32_t e = 0; e < impl.shape.experts && needed; ++e) {
+            if (bool(marked(preferred, i, e)) != wantMarked || (block.slot[e] != kNoSlot) != wantResident) continue;
+            selected[e] = 1;
+            --needed;
+          }
+      auto &size = impl.sizes[block.size];
+      for (uint32_t e = 0; e < impl.shape.experts; ++e) {
+        const uint32_t slot = block.slot[e];
+        if (slot == kNoSlot || selected[e]) continue;
+        size.recycling.free(slot - size.fixedSlots);
+        impl.evict(size, slot);
+        ++count;
+      }
+    }
     if (count) {
       try {
-        impl.fill(block.size, i, count);
+        impl.fill(block.size, i, count, selected);
       } catch (const std::exception &error) {
         impl.forgetRepack();
         logLine("Expert store will load the remaining experts on demand: ", error.what());
@@ -1437,6 +1467,19 @@ void ExpertStore::primeAfterWarmup() {
       }
     }
     left -= missing;
+  }
+  if (!frequent.empty()) {
+    const uint64_t warm = ++impl.serial;
+    for (uint32_t i = 0; i < impl.blocks.size(); ++i) {
+      if (!impl.streams(i)) continue;
+      const auto &block = impl.blocks[i];
+      auto &size = impl.sizes[block.size];
+      for (uint32_t e = 0; e < impl.shape.experts; ++e) {
+        const uint32_t slot = block.slot[e];
+        if (slot != kNoSlot && marked(frequent, i, e))
+          size.recycling.touch(slot - size.fixedSlots, warm, false);
+      }
+    }
   }
   impl.publish();
 }

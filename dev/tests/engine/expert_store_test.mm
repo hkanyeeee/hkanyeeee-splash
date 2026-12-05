@@ -549,6 +549,28 @@ int primeFreeSlots(MetalBackend &backend, const MoeShape &shape, const std::file
     if (table(bound[i]) != tables[i]) return 1;
   for (const auto &block : bound)
     if (runWeights(backend, block, b, row) != want) return 1;
+  // Prefer one previously absent expert of each block. A failed optional
+  // read can be retried with the same bitmap without taking more slots.
+  const size_t stride = (shape.experts + 7) / 8;
+  std::vector<uint8_t> preferred(bound.size() * stride);
+  std::vector<uint32_t> expected;
+  for (uint32_t i = 0; i < bound.size(); ++i) {
+    const auto slots = table(bound[i]);
+    const auto absent = std::ranges::find(slots, MOE_SLOT_ABSENT);
+    if (absent == slots.end()) return 1;
+    const uint32_t e = static_cast<uint32_t>(absent - slots.begin());
+    expected.push_back(e);
+    preferred[i * stride + e / 8] |= 1u << (e % 8);
+  }
+  failRead = true;
+  store.primeAfterWarmup(preferred, preferred);
+  failRead = false;
+  store.primeAfterWarmup(preferred, preferred);
+  if (store.stats().resident != filled.slots || store.stats().liveBytes != filled.liveBytes) return 1;
+  for (uint32_t i = 0; i < bound.size(); ++i)
+    if (table(bound[i])[expected[i]] == MOE_SLOT_ABSENT) return 1;
+  for (const auto &block : bound)
+    if (runWeights(backend, block, b, row) != want) return 1;
   printf("after-warmup expert priming preserves warm slots and resident outputs ok\n");
   return 0;
 }

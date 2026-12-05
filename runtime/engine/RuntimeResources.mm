@@ -9,6 +9,7 @@
 #include "metal/abi/PagedAttention.h"
 #include "model/ExpertStore.hpp"
 #include "model/ModelSizing.hpp"
+#include "model/Qwen4ExpertWarmup.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfnMeasurement.hpp"
@@ -1491,7 +1492,12 @@ bool RuntimeResources::lendIdleVisionToExperts() {
 }
 
 void RuntimeResources::beginServing() {
-  if (auto *experts = model_.expertStore()) experts->primeAfterWarmup();
+  if (auto *experts = model_.expertStore()) {
+    if (cacheIdentity_.targetModelSha256 == model::qwen4Warmup::kTarget)
+      experts->primeAfterWarmup(model::qwen4Warmup::kPreferred, model::qwen4Warmup::kFrequent);
+    else
+      experts->primeAfterWarmup();
+  }
   startScope_.reset();
   memoryGovernor_->ledger().close(startClaim_);
   CacheDirectory *directory = persistentCache_.directory.get();

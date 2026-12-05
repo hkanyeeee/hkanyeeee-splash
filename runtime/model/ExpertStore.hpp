@@ -109,6 +109,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace splash::model {
@@ -176,8 +177,9 @@ public:
   // growTowardCap takes the elastic chunks.
   ExpertStore(metal::MetalBackend &backend, StreamedBlocks blocks, ops::MoeShape shape, ExpertStoreOptions options);
   ~ExpertStore() override;
-  // May fill already allocated free slots after warmup and before the first request.
-  void primeAfterWarmup();
+  // Fill allocated slots before serving. Optional bitmaps rank the startup
+  // set and seed the recycler's frequent list, one bit per expert in each block.
+  void primeAfterWarmup(std::span<const uint8_t> preferred = {}, std::span<const uint8_t> frequent = {});
   ExpertStore(const ExpertStore &) = delete;
   ExpertStore &operator=(const ExpertStore &) = delete;
 
