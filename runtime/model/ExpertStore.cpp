@@ -479,6 +479,7 @@ struct ExpertStore::Impl {
   std::vector<std::span<const MoeTileDescriptor>> partTiles;
   // The load that last routed each expert of the block being loaded.
   std::vector<uint64_t> routedIn;
+  std::vector<uint32_t> promptRouteCounts;
   std::string failure;
   ExpertStoreStats counters;
   // The staging and tables (fixedBytes), which counters' bytes count.
@@ -520,6 +521,8 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
   Block &block = blocks[index];
   Size &size = sizes[block.size];
   const bool chunk = longChunk(rows);
+  const bool countPromptRoutes = chunk && rows <= ExecutionLimits::prefillTokenBudget && !promptRouteCounts.empty();
+  if (countPromptRoutes) std::ranges::fill(promptRouteCounts, 0u);
   ++serial;
   pendingBlock = index;
   // Every routed expert's slot, for the passes after the load.
@@ -528,7 +531,9 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
     for (const MoeTileDescriptor &tile : tiles) {
       // The shared expert's tiles (ids experts on) route nothing.
       const uint32_t expert = tile.expert;
-      if (expert >= shape.experts || routedIn[expert] == serial) continue;
+      if (expert >= shape.experts) continue;
+      if (countPromptRoutes) promptRouteCounts[expert] += tile.rows;
+      if (routedIn[expert] == serial) continue;
       routedIn[expert] = serial;
       ++use.routed;
       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
@@ -551,6 +556,14 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
     waiting[expert] = 1;
     ++block.resident;
     ++counters.resident;
+  }
+  // Preserve experts selected repeatedly by this prompt as a starting set
+  // for its continuation. The rest of a large prompt remains a scan.
+  if (countPromptRoutes) {
+    const uint64_t twiceMeanNumerator = 2ULL * rows * shape.expertsPerToken;
+    for (uint32_t expert = 0; expert < shape.experts; ++expert)
+      if (uint64_t{promptRouteCounts[expert]} * shape.experts >= twiceMeanNumerator)
+        size.recycling.touch(block.slot[expert] - size.fixedSlots, serial, false);
   }
   use.read += pending.size();
 }
@@ -994,7 +1007,7 @@ uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live) {
   const uint32_t boundary = size.chunkLayout.first(live);
   uint32_t evicted = 0, moved = 0;
   size.populated = false;
-  if (elasticWhole) protectBlocks(index, boundary, false);
+  if (elasticWhole && !primeFreeSlots) protectBlocks(index, boundary, false);
   size.recycling.compact(
       boundary - size.fixedSlots,
       [&](uint32_t slot) {
@@ -1042,7 +1055,7 @@ metal::AllocationResult ExpertStore::Impl::grow(uint32_t index, const metal::All
       if (liveSlots == uint64_t{size.blocks} * shape.experts) {
         fill(index);
         size.populated = true;
-      } else {
+      } else if (!primeFreeSlots) {
         protectBlocks(index, liveSlots, true);
       }
     } catch (const std::exception &error) {
@@ -1231,7 +1244,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                    std::move(options.readers))) {
   Impl &impl = *impl_;
   impl.elasticWhole = options.elasticWhole;
-  impl.primeFreeSlots = options.primeFreeSlots && !options.elasticWhole;
+  impl.primeFreeSlots = options.primeFreeSlots;
   impl.fullPrefillStaging = options.fullPrefillStaging;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
@@ -1289,11 +1302,18 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   };
   const double capShare = shareOf(options.memoryBytes);
   impl.counters.plannedBytes = fixed + bytesAt(capShare);
+  // On the 32 GiB M2 the idle Qwen4 vision tower lends about 860 MiB.
+  // Borrow up to 768 MiB for warmed routes so prefill and decode retain
+  // headroom. Every chunk still needs its own admission from the governor.
+  constexpr uint64_t warmLoanBytes = 768ULL << 20;
+  const double elasticCapShare = options.elasticWhole && options.primeFreeSlots
+                                     ? shareOf(saturatingAdd(options.memoryBytes, warmLoanBytes))
+                                     : 1.0;
   const double floorShare = options.floorBytes ? shareOf(options.floorBytes) : 0.0;
   for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
     Impl::Size &size = impl.sizes[index];
     const auto plannedSlots = static_cast<uint32_t>(slotsAt(index, capShare));
-    size.slots = options.elasticWhole ? static_cast<uint32_t>(slotsAt(index, 1.0)) : plannedSlots;
+    size.slots = options.elasticWhole ? static_cast<uint32_t>(slotsAt(index, elasticCapShare)) : plannedSlots;
     const uint32_t floorSlots = options.floorBytes ? static_cast<uint32_t>(slotsAt(index, floorShare))
                                 : options.elasticWhole ? static_cast<uint32_t>(options.floorShare * plannedSlots) : 0;
     for (size_t z = 0; z < 3; ++z) {
@@ -1357,7 +1377,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     // Whole blocks in the floor need no host step even after a shrink.
     // A streamed block may route every expert in a single prompt group.
     uint32_t fixedBlocks = size.streams ? 0 : 1;
-    if (size.streams && options.elasticWhole) fixedBlocks = floorCapacity / shape.experts - 1;
+    if (size.streams && options.elasticWhole && !options.primeFreeSlots) fixedBlocks = floorCapacity / shape.experts - 1;
     for (Impl::Block &block : impl.blocks)
       if (block.size == index && fixedBlocks) {
         block.fixedBase = size.fixedSlots;
@@ -1426,7 +1446,10 @@ void ExpertStore::primeAfterWarmup(std::span<const uint8_t> preferred, std::span
     return bits[block * stride + expert / 8] & (1u << (expert % 8));
   };
   std::vector<uint8_t> selected;
-  if (!preferred.empty()) selected.resize(impl.shape.experts);
+  if (!preferred.empty()) {
+    selected.resize(impl.shape.experts);
+    if (impl.elasticWhole) impl.promptRouteCounts.resize(impl.shape.experts);
+  }
   std::vector<uint64_t> remaining(impl.sizes.size());
   for (uint32_t i = 0; i < impl.blocks.size(); ++i)
     if (impl.streams(i)) remaining[impl.blocks[i].size] += impl.shape.experts - impl.blocks[i].resident;

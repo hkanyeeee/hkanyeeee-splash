@@ -929,14 +929,18 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   // The stores the plan gives the parts: the routed experts' store at its
   // cap, which starts at its floor.
+  const bool lendQwen4Vision = device.gpuCoreCount == 30 && device.physicalMemoryBytes == (32ULL << 30) &&
+                               hardBudgetBytes == (26ULL << 30) && config.model.hasVision() &&
+                               config.model.sourceIdentity == model::qwen4Warmup::kVisionAssembly;
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
                                    .expertMemoryBytes = plan.expertBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .elasticWholeExperts = device.appleGpuFamily == 8 && plan.expertBytes &&
-                                       config.model.family() == model::Qwen3_6MoeLayout{}.family &&
-                                       config.expertMemory.mode == StreamedSetting::Mode::Auto && !plan.spill.enabled &&
+                                       config.expertMemory.mode == StreamedSetting::Mode::Auto &&
+                                       ((config.model.family() == model::Qwen3_6MoeLayout{}.family && !plan.spill.enabled) ||
+                                        lendQwen4Vision) &&
                                        streamable.expertBytes < saturatingSubtract(hardBudgetBytes, streamable.loadedBytes),
                                    .readers = readers,
                                    .lanes = lanes,
@@ -1493,10 +1497,13 @@ bool RuntimeResources::lendIdleVisionToExperts() {
 
 void RuntimeResources::beginServing() {
   if (auto *experts = model_.expertStore()) {
-    if (cacheIdentity_.targetModelSha256 == model::qwen4Warmup::kTarget)
-      experts->primeAfterWarmup(model::qwen4Warmup::kPreferred, model::qwen4Warmup::kFrequent);
-    else
+    if (cacheIdentity_.targetModelSha256 == model::qwen4Warmup::kTarget) {
+      const bool hasLoan = model_.vision.lendToText && experts->stats().slots == model::qwen4Warmup::kLoanSlots;
+      experts->primeAfterWarmup(hasLoan ? model::qwen4Warmup::kLoanPreferred : model::qwen4Warmup::kPreferred,
+                                model::qwen4Warmup::kFrequent);
+    } else {
       experts->primeAfterWarmup();
+    }
   }
   startScope_.reset();
   memoryGovernor_->ledger().close(startClaim_);

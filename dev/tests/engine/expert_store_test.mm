@@ -1422,7 +1422,8 @@ int streamedElastic(MetalBackend &backend, const MoeShape &shape, const std::fil
 
 // An automatically sized store may borrow unused KV capacity. Bind before
 // growth, then use the same weights through both sides of a residency change.
-int elasticWholeLayout(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+int elasticWholeLayout(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory,
+                       bool prime = false) {
   const Model m = makeModel(backend, shape, Q5K, true);
   ExpertFile file(m, directory / "experts.bin");
   file.blocks.blocks.resize(4, file.blocks.blocks.front());
@@ -1433,6 +1434,7 @@ int elasticWholeLayout(MetalBackend &backend, const MoeShape &shape, const std::
   const auto planned = 3 * shape.experts;
   auto options = storeOptions(arenaBytes(m, planned) + kSpareBytes, file.blocks, shape);
   options.elasticWhole = true;
+  options.primeFreeSlots = prime;
   options.floorBytes = ExpertStore::fixedBytes(file.blocks, shape) + arenaBytes(m, 2 * shape.experts);
   options.elasticChunkBytes = arenaBytes(m, shape.experts);
   ExpertStore store(backend, file.blocks, shape, options);
@@ -1450,24 +1452,29 @@ int elasticWholeLayout(MetalBackend &backend, const MoeShape &shape, const std::
     }
     return true;
   };
+  const uint32_t fixed = prime ? 0 : 1;
+  std::vector<uint8_t> preferred;
+  if (prime) preferred.assign(file.blocks.blocks.size() * ((shape.experts + 7) / 8), 0x55);
+  store.primeAfterWarmup(preferred, preferred);
   const auto start = store.stats();
-  if (start.plannedBytes > options.memoryBytes || start.plannedBytes >= start.capBytes || !check(1)) return 1;
+  if (prime && start.resident != start.slots) return 1;
+  if (start.plannedBytes > options.memoryBytes || start.plannedBytes >= start.capBytes || !check(fixed)) return 1;
   growToCap(store);
   const uint64_t reads = store.readBytes();
   if (!check(4) || store.readBytes() != reads || store.stats().resident != store.stats().experts) return 1;
   // With three blocks of capacity for four blocks, the single fixed block
   // stays whole and the other two blocks' slots serve all three dynamic blocks.
-  if (!store.releaseAboveFloor() || !check(1)) return 1;
-  if (!store.releaseToFloor() || store.stats().liveBytes != start.floorBytes || !check(1)) return 1;
+  if (!store.releaseAboveFloor() || !check(fixed)) return 1;
+  if (!store.releaseToFloor() || store.stats().liveBytes != start.floorBytes || !check(fixed)) return 1;
   growToCap(store);
   if (!check(4)) return 1;
   store.release();
   if (!store.restore(splash::test::admitAll)) return 1;
-  if (!check(1)) return 1;
+  if (!check(fixed)) return 1;
   failPromotion = true;
   growToCap(store);
   failPromotion = false;
-  if (!check(1)) return 1;
+  if (!check(fixed)) return 1;
   if (!store.releaseToFloor()) return 1;
   growToCap(store);
   if (!check(4)) return 1;
@@ -2059,6 +2066,7 @@ int main(int argc, const char *argv[]) {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = elasticWholeLayout(backend, kShapes[0], directory.path());
+      failures += elasticWholeLayout(backend, kShapes[0], directory.path(), true);
       failures += primeFreeSlots(backend, kShapes[0], directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
