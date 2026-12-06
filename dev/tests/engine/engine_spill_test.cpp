@@ -369,7 +369,15 @@ void testALaneFreeToRunKeepsNoRetryTime() {
     const std::optional<double> wakeup = spill.engine.nextWakeupMilliseconds();
     const bool nothing = !progressed && !spill.engine.commandInFlight();
     idleTicks += walled && nothing;
-    past += nothing && wakeup && *wakeup <= spill.now;
+    if (nothing && wakeup && *wakeup == 0.0) {
+      // An epoch advance during planning asks for one immediate resource
+      // retry. Exercise it at the same clock; another idle past wake spins.
+      const bool retried = spill.engine.tick(spill.now);
+      const auto next = spill.engine.nextWakeupMilliseconds();
+      past += !retried && !spill.engine.commandInFlight() && next && *next <= spill.now;
+    } else {
+      past += nothing && wakeup && *wakeup <= spill.now;
+    }
     spill.now += 1.0;
   }
   require(walled && idleTicks > 50 && processed(3) == 2048,
