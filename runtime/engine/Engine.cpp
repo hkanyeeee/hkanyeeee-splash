@@ -386,11 +386,15 @@ bool Engine::tick(double now) {
   // whose lanes all wait adds them, and each plan prepare sends back adds
   // those it refused or held back, so each attempt plans without at least
   // one more lane, or with a lane's rows cut at a state boundary, or after a
-  // lane's one conversion.
+  // lane's one conversion. A lane free to run keeps no retry time, which once
+  // past would wake the loop at once though no plan takes the lane: what lets
+  // one take it wakes the loop through a completion or nextWakeupMilliseconds.
   std::vector<uint64_t> excluded, refused;
-  for (const auto &[id, active] : requests_)
+  for (auto &[id, active] : requests_)
     if (active.lane && active.resourceWait.pending && !resourceRetryReady(active, now))
       excluded.push_back(id);
+    else if (active.lane)
+      active.resourceWait.retryMilliseconds = 0.0;
   // However the tick ends, the states plans sent back kept for their lanes
   // go back, and the lanes' row caps clear: the next tick's admission plans
   // each lane's command uncut, as its planning does.
@@ -613,8 +617,9 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
   }
   // Admission retries run only between commands, and only for the requests
   // admission tries; those held behind one refused memory have no retry time
-  // (admitQueued). Other retry times would wake the loop with nothing to do;
-  // the command completion or resumption wakes it instead.
+  // (admitQueued), nor have lanes free to run (tick). Other retry times would
+  // wake the loop with nothing to do; the command completion or resumption
+  // wakes it instead.
   const std::optional<RequestPriority> tier = suspendedTier();
   for (const auto &[_, active] : requests_) {
     if (active.finalized || active.pendingEnd)
@@ -1287,13 +1292,9 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
     throw std::logic_error("request already has a composite-state plan");
   }
   const uint32_t latestReplayBoundary = replayStateBoundary(active);
-  // Plan draft windows before prefill; arbitrary chunk ends do not carry a
-  // complete draft state, the point the lane resumes from does. Progress
-  // points remain disposable after restoration.
+  // Plan complete draft windows at resumable boundaries before prefill.
   auto checkpoints = plannedCheckpoints(stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens);
-  // Move the last progress point to the final message's prefix when that
-  // saves more replay on an edit. Keep the rolling checkpoint lifecycle and
-  // its memory policy: this adds no second retained checkpoint per lane.
+  // Prefer the final message's prefix if it improves the single rolling checkpoint.
   const uint32_t message = active.request.messagePrefixTokens / KvCache::pageTokens * KvCache::pageTokens;
   if (config_.prefillCheckpointTokens && message < latestReplayBoundary &&
       message >= uint64_t{stateBoundary} + kMinimumJunctionGain &&
@@ -1306,15 +1307,12 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   }
   if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)
     addStateBoundary(active, stateBoundary, junctionBoundary, false, true);
-  // The head's end, so that the next conversation sharing the head resumes there on first use. An ordinary state,
-  // which a reclaim writes to the SSD as any other; it keeps the lane's last checkpoint cached (keepsCheckpoint) for
-  // a head differing inside its last page. Its gain is the whole head, so a head under the 2048-token window keeps one.
+  // Publish even a short shared head; retain the lane checkpoint when the head differs inside its last page.
   if (const uint32_t head = headBoundary(active); head > stateBoundary)
     addStateBoundary(active, stateBoundary, head, false, true);
   addStateBoundary(active, stateBoundary, latestReplayBoundary,
                    latestReplayBoundary != promptReplayBoundary(active), true);
-  // A resumed lane below its prompt's replay point lost that state; it
-  // rebuilds the one its conversation's next turn resumes from on the way.
+  // Rebuild a missing replay point for the next turn.
   addStateBoundary(active, stateBoundary, promptReplayBoundary(active), false, true);
 
   static_cast<void>(addSharedPrefillBoundaries(active, stateBoundary, true));
@@ -1323,8 +1321,7 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
 
 bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
                               bool disposable, bool completeAfter) {
-  // A state past the replay boundary would lie inside the generation prompt,
-  // which a later request may not share.
+  // A later request may not share the generation prompt.
   if (tokens <= after || tokens > replayStateBoundary(active))
     return false;
   const auto remaining = active.stateBoundaries.begin() + active.stateBoundaryCursor;
@@ -1468,10 +1465,7 @@ void Engine::publishReachedStateBoundaries(
   }
   if (captured != captures.size())
     throw std::logic_error("prefill captured a state boundary it did not reach");
-  // Late siblings extend the remaining plan after a command that reached a
-  // boundary, which bounds how often the peers are compared, and only with a
-  // boundary whose whole draft window can still be captured
-  // (addStateBoundary).
+  // Compare late siblings at materialization; extend only for capturable draft windows.
   if (materialized && addSharedPrefillBoundaries(active, promptProcessed, endedAtBoundary))
     model_.setDraftContextPlan(
         active.request.id, pendingDraftStatePlan(active, promptProcessed));
@@ -1485,9 +1479,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
                                   std::shared_ptr<const CompositeState> state, bool recycled,
                                   bool fromLane, double now) {
   const bool checkpoint = objective.disposable;
-  // The conversation's next turn resumes from the prompt's replay point. A
-  // rebuilt replay point counts as a replay-state publication, not a
-  // junction.
+  // Rebuilt replay points are not junction publications.
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
   // It and the head's state keep the lane's checkpoint cached.
   const bool keeps = keepsCheckpoint(active, objective);
@@ -1498,27 +1490,20 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
                            : replay   ? counters_.replayStatePublications
                                       : counters_.junctionMaterializations;
   const uint64_t block = cache_.blockAt(active.request.id, objective.tokens);
-  // A windowed layout's state restores only through its tail's window
-  // units, which the lane that computed them, or holds them in its window,
-  // gives the blocks that hold none.
+  // Restoring windowed state requires the tail's window units.
   if (!cache_.stateTailPresent(block, active.request.id)) {
     ++failures;
     return false;
   }
-  // The state is in use before any of the ways below keeps it, so each of
-  // them makes room as work in use.
+  // Claim the replay state as in-use before making room for it.
   if (replay)
     active.replayPoint = cache_.useState(block);
   if (cache_.reuseCompositeState(block, checkpoint)) {
     // The captured state goes back to the model's pool.
     ++counters_.deduplicatedStatePublications;
   } else {
-    // Retire a resident recovery point before publishing a checkpoint or
-    // junction so its buffers can hold the new state. A disk-only point or
-    // one left by a reused state retires after publication. A restore lease
-    // pinning the previous point prevents publication. The
-    // prompt's replay point and the head's state keep the lane's checkpoint
-    // (below).
+    // Recycle resident checkpoint buffers before publication if unpinned; retire disk-only points afterward.
+    // Replay and head keep the lane checkpoint where possible.
     if (checkpoint && checkpointPinned(active)) {
       ++failures;
       return false;
@@ -1526,11 +1511,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
     if (!keeps && resident)
       static_cast<void>(retireCheckpoint(active));
-    // The command has completed, so the state it ended at for its lane's
-    // checkpoint is taken from the lane now. The replay point and the
-    // head's state keep that checkpoint only beside buffers of their own;
-    // refused them, each takes the checkpoint's unless a peer still holds
-    // it. Then what the ledger frees for the state's claim (stateClaim).
+    // Snapshot the completed lane: replay and head fall back to unshared checkpoint buffers on refusal.
     if (fromLane) {
       bool first = true;
       recycled = allocate(

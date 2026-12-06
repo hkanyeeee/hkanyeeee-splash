@@ -755,8 +755,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // A synchronous command wait gives up when the process shuts down, also
   // after startup.
   backend->setWaitInterrupt(config.cancelled);
-  // Price the disk staging and elastic continuation using the selected
-  // snapshot layout before planning weights, KV spill and the ANE split.
+  // Price staging and continuation state before planning weights, KV spill and ANE.
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
@@ -900,8 +899,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     diskOff(reason);
     return without;
   };
-  // One plan owner is used both before allocation and during encoding. The
-  // engine lends it to model execution without inspecting its plans.
+  // Planning and encoding share the same operator plans.
   ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()), config.aneFfn.enabled);
   // The arenas by what streams of the model, from the geometry its target's
   // files give: whatever streams, its projections are those of its formats.
@@ -927,8 +925,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
   };
-  // The stores the plan gives the parts: the routed experts' store at its
-  // cap, which starts at its floor.
+  // The routed store starts at its floor and grows toward the cap.
   const bool lendQwen4Vision = device.gpuCoreCount == 30 && device.physicalMemoryBytes == (32ULL << 30) &&
                                hardBudgetBytes == (26ULL << 30) && config.model.hasVision() &&
                                config.model.sourceIdentity == model::qwen4Warmup::kVisionAssembly;
@@ -1009,8 +1006,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     modelMemoryPlan.continuationStatePlannedAllocatedBytes = stateBytes;
     spillModelMemoryPlan.continuationStatePlannedAllocatedBytes = stateBytes;
   };
-  // Loads the model as loadOptions says, `again` where a store the plan sized
-  // is laid out again (below), and plans its runtime memory as it loaded.
+  // Load (or reload with a revised store layout) and plan the loaded runtime.
   const auto load = [&](bool again) {
     try {
       const auto started = AwakeClock::now();
@@ -1044,8 +1040,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           RuntimeResourceStage::MemoryPlanning,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
-    // Reject a divergence between the pre-load store plan and the loaded
-    // model's arenas, both for resident KV and for spill.
+    // Reject pre-load and loaded arena size divergence for both resident KV and spill.
     const auto requirePlanned = [&](uint64_t planned, const model::ModelMemoryPlan &as, const char *runtime) {
       const uint64_t loadedBytes = as.sharedPrefillPlannedAllocatedBytes + as.sharedDecodePlannedAllocatedBytes;
       if (planned != loadedBytes)
@@ -1115,9 +1110,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
   // The model's side of the split (startAneFfn).
   AneFfnModel splitModel;
-  // Reserve the planned expert slots above the live floor alongside KV.
-  // Additional elastic slots use the governor's ordinary admission. Commit
-  // the PLE row cache before startup and subsequent growth check host memory.
+  // Charge planned slots and commit the PLE cache before checking host memory; elastic growth uses admission.
   const auto ready = [&] {
     if (const model::ExpertStore *store = loaded.expertStore()) {
       const model::ExpertStoreStats stats = store->stats();
@@ -1458,9 +1451,7 @@ void RuntimeResources::adoptPersistentCache() {
                         },
                         part});
   }
-  // The restore points the state file's records describe, those past the
-  // end of a file cut short included, as it opened: finishAdoption() lets
-  // go of its records.
+  // Count cut-short records before finishAdoption discards the record list.
   const std::optional<model::SlotFile::CutShort> &statesCut = persistentCache_.states->cutShort();
   const size_t points = persistentCache_.states->records().size() + (statesCut ? statesCut->cut : 0);
   std::vector<PersistedState> states;
@@ -1476,8 +1467,7 @@ void RuntimeResources::adoptPersistentCache() {
           " restore points over ", adoption.blocks, " KV blocks (", adoption.bytes / kMiB,
           " MiB); left ", adoption.dropped, " copies behind.",
           directory.uncleanExit() ? " The last process did not stop cleanly." : "");
-  // A file cut short, one line each: what was wrong, and what the start
-  // took back of the restore points the state file's records describe.
+  // Report each truncated file and the state recovery outcome.
   std::vector<const model::SlotFile *> files{persistentCache_.states.get()};
   for (const auto &file : persistentCache_.kv)
     files.push_back(file.get());
