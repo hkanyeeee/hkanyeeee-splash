@@ -98,8 +98,16 @@ inline constexpr std::array<uint8_t, 1280> kPreferred{
 // The same ranking with 385 additional slots while the idle vision tower lends
 // its memory to text. Keep the original selection when the smaller pool is live.
 inline constexpr uint32_t kLoanSlots = 8952;
-inline constexpr std::string_view kVisionAssembly =
-    "c2cfea01e113939c4205d65f5ffb0509b365b0373bd7e59f401faa06022d4990";
+inline constexpr std::string_view kVisionAssembly = "c2cfea01e113939c4205d65f5ffb0509b365b0373bd7e59f401faa06022d4990";
+// The same 98 checkpoint and projector in the isolated 1.7.7 release: only
+// paths and ctimes of byte-identical generated metadata differ in model.json.
+inline constexpr std::string_view kIsolatedVisionAssembly =
+    "84697e54dd2fa5a716255344feca387d2293344708c760eba177a38b5f03546a";
+[[nodiscard]] inline constexpr bool qualifiesVisionAssembly(std::string_view identity) noexcept {
+  return identity == kVisionAssembly || identity == kIsolatedVisionAssembly;
+}
+static_assert(qualifiesVisionAssembly(kVisionAssembly) && qualifiesVisionAssembly(kIsolatedVisionAssembly));
+static_assert(!qualifiesVisionAssembly("") && !qualifiesVisionAssembly(kTarget));
 inline constexpr auto kLoanPreferred = [] {
   auto selected = kPreferred;
   constexpr std::array<uint16_t, 385> extra{

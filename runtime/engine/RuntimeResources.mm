@@ -928,7 +928,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // The routed store starts at its floor and grows toward the cap.
   const bool lendQwen4Vision = device.gpuCoreCount == 30 && device.physicalMemoryBytes == (32ULL << 30) &&
                                hardBudgetBytes == (26ULL << 30) && config.model.hasVision() &&
-                               config.model.sourceIdentity == model::qwen4Warmup::kVisionAssembly;
+                               model::qwen4Warmup::qualifiesVisionAssembly(config.model.sourceIdentity);
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
                                    .expertMemoryBytes = plan.expertBytes,
