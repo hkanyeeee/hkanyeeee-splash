@@ -12,6 +12,18 @@ namespace splash::model::qwen4Warmup {
 // rows. Each block retained its allocation on the 26 GiB two-lane M2 Max plan.
 inline constexpr std::string_view kTarget =
     "3a612437d89468133f5193620feffe1455c30328c0aa38dee9b637bdd354d106";
+// Target-manifest fingerprint of the separately sealed 98 assembly. Its
+// target shard bytes and layout match kTarget; do not use its assembly digest
+// here (vision loan uses that separately), or widen the gate to the family.
+inline constexpr std::string_view kIsolatedTarget =
+    "ed0b5434aafe2554de0ed4e3837e97228f3c648df6ad6dd073ce1e21ba7489b1";
+[[nodiscard]] inline constexpr bool qualifiesRankedTarget(std::string_view target) noexcept {
+  return target == kTarget || target == kIsolatedTarget;
+}
+static_assert(qualifiesRankedTarget(kTarget) && qualifiesRankedTarget(kIsolatedTarget));
+static_assert(!qualifiesRankedTarget("") &&
+              !qualifiesRankedTarget("ed0b5434aafe2554de0ed4e3837e97228f3c648df6ad6dd073ce1e21ba7489b2"));
+
 inline constexpr std::array<uint8_t, 1280> kPreferred{
     0xbf, 0xbb, 0xff, 0xf7, 0xff, 0xff, 0xbf, 0xff, 0xff, 0xff, 0x7b, 0xff, 0xff, 0xfb, 0xfe, 0xff,
     0xff, 0xff, 0xff, 0xfc, 0xf6, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xdf, 0xef, 0xef, 0x7f, 0xbf, 0xff,
