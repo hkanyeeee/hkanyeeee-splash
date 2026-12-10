@@ -88,19 +88,21 @@ struct RuntimeGeometry final {
   }
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
-                                            uint32_t lanes = ExecutionLimits::defaultLanes, bool m2Moe = false) {
+                                            uint32_t lanes = ExecutionLimits::defaultLanes,
+                                            bool shardedSelection = true, bool m2Moe = false) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
                            model.target),
-                kvFormat, stateFormat, parts, lanes, m2Moe);
+                kvFormat, stateFormat, parts, lanes, shardedSelection, m2Moe);
   }
   // The same with a cached state's form as `states`, a runtime's state
   // storage's, holds it (GdnStateLayout::cachedCodes).
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             const GdnStateLayout &states, StreamedParts parts,
-                                            uint32_t lanes = ExecutionLimits::defaultLanes, bool m2Moe = false) {
-    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, m2Moe);
+                                            uint32_t lanes = ExecutionLimits::defaultLanes,
+                                            bool shardedSelection = true, bool m2Moe = false) {
+    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, shardedSelection, m2Moe);
     result.target.stateLayout.cachedCodes = states.cachedCodes;
     return result;
   }
@@ -108,15 +110,20 @@ struct RuntimeGeometry final {
   // whose target's weights give `target` (qwenTargetGeometry, as they loaded
   // or as their files plan them, plannedTargetGeometry), with `parts`
   // streaming, of a runtime of `lanes` lanes, one to
-  // ExecutionLimits::maximumBatchWidth.
+  // ExecutionLimits::maximumBatchWidth, whose context may reach sharded
+  // selection where `shardedSelection` (QwenTargetGeometry::shardedSelection).
   [[nodiscard]] static RuntimeGeometry from(const ModelDescriptor &descriptor, const DFlashDraftLayout &draft,
                                             QwenTargetGeometry target, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
-                                            uint32_t lanes = ExecutionLimits::defaultLanes, bool m2Moe = false) {
+                                            uint32_t lanes = ExecutionLimits::defaultLanes,
+                                            bool shardedSelection = true, bool m2Moe = false) {
     if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid model runtime lanes");
+    if (const std::optional<std::string> refusal = kvFormatRefusal(descriptor, kvFormat))
+      throw std::invalid_argument(*refusal);
     RuntimeGeometry result;
     target.lanes = lanes;
+    target.shardedSelection = shardedSelection;
     result.draft = draft;
     result.target = std::move(target);
     result.target.kvLayout = descriptor.targetKvLayout;
