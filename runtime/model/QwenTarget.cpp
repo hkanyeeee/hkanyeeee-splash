@@ -429,7 +429,11 @@ bool QwenTarget::addAneProjection(PrefillStep &step, const ops::Projection &proj
       return false;
     }
   }
-  return aneQ8_[kind]->add(step.graph, linear(step), input, output, projection, residual);
+  auto *staged = step.stagedMixerWeights;
+  const bool reuse = staged && (*staged)[kind] == &projection;
+  if (!aneQ8_[kind]->add(step.graph, linear(step), input, output, projection, residual, reuse)) return false;
+  if (staged) (*staged)[kind] = &projection;
+  return true;
 }
 
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,

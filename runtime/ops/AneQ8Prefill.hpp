@@ -13,7 +13,7 @@ public:
   static uint64_t plannedBytes(uint32_t inputs, uint32_t columns);
   [[nodiscard]] uint64_t allocatedBytes() const;
   bool add(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer input, metal::MetalBuffer output,
-           const Projection &projection, metal::MetalBuffer residual = {});
+           const Projection &projection, metal::MetalBuffer residual = {}, bool reuseWeights = false);
 
 private:
   void evaluate();

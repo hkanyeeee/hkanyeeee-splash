@@ -88,7 +88,7 @@ void AneQ8Prefill::evaluate() {
 
 bool AneQ8Prefill::add(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer input,
                        metal::MetalBuffer output, const Projection &p,
-                       metal::MetalBuffer residual) {
+                       metal::MetalBuffer residual, bool reuseWeights) {
   if (p.blocks().segments.empty())
     return false;
   const auto &first = p.blocks().segments.front();
@@ -102,8 +102,9 @@ bool AneQ8Prefill::add(metal::CommandGraph &graph, const Linear &linear, metal::
   const auto remaining =
       firstTensor.rows(backend_, {{columns, first.outputSize - columns}}).blocks().segments.front();
   const std::array dims{rows, inputs, columns, stride};
-  graph.add("ane_q8_weights", {first.plane0, first.meta, weights_.buffer}, dims,
-            {columns * inputs / (4 * 256), 1, 1}, {256, 1, 1});
+  if (!reuseWeights)
+    graph.add("ane_q8_weights", {first.plane0, first.meta, weights_.buffer}, dims,
+              {columns * inputs / (4 * 256), 1, 1}, {256, 1, 1});
   graph.add("ane_q8_input", {input, input_.buffer}, dims, {inputs / 32, rows / 32, 1}, {256, 1, 1});
   graph.host([this] { evaluate(); }, {}, metal::HostStepGpu::Idle, {},
              [&] {

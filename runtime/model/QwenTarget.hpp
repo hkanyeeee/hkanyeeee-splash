@@ -681,6 +681,8 @@ protected:
     // layer's load and its routed work (addPrefillExperts) share.
     ops::MoeBuffers ffn{};
     bool grouped = false;
+    // One entry per ANE surface, shared only within a multi-chunk graph.
+    std::array<const ops::Projection *, 3> *stagedMixerWeights = nullptr;
     ops::AneFfn *aneFfn = nullptr;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;

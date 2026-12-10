@@ -134,11 +134,13 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
   const std::vector<uint32_t> offsets = indexOffsets(kv, geometry_.kvLayout.attentionLayers);
   // The inputs of the chunks' rows are written once, for their first layer.
   const bool begins = !layers.first;
+  std::array<const ops::Projection *, 3> stagedWeights{};
   for (uint32_t index = 0; index < steps.size(); ++index) {
     PrefillStep &step = steps[index];
     planAttention(step);
     step.indexOffsets = offsets;
     step.singleStep = steps.size() == 1;
+    if (!step.singleStep) step.stagedMixerWeights = &stagedWeights;
     step.rangeFirst = layers.first;
     step.rangeEnd = layers.end;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
