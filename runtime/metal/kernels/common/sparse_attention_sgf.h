@@ -52,6 +52,115 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
   }
 }
 
+// One simdgroup per query token. Its eight heads share every selected key.
+// Compact the union list for that token and form Q K^T and P V directly
+// from token-major KV. The other query tokens can select different blocks.
+struct SelectedBlock {
+  device const bfloat *keys;
+  device const bfloat *values;
+  uint tokens;
+};
+
+template <bool Located>
+inline void compact_bf16_row(device const bfloat *queries, device const SplashKvPage *table,
+                             SplashKvLayer kv, uint head, uint first, uint rows, device const uint *list,
+                             uint begin, uint end, device const uint *locations, device const SplashKvPage *pages,
+                             device float *partials, device float *statistics, ulong slot,
+                             threadgroup SelectedBlock *blocks, uint sg, uint lane) {
+  constexpr uint D = 256, Block = SPLASH_ATTENTION_BLOCK_TOKENS, BlocksPerPage = SplashKvPageTokens / Block;
+  static_assert(Block == 4);
+  const Lane l = lane_map(lane);
+  const uint query = min(sg, rows - 1), causal = first + query + 1;
+  const uint headRow = sg * 8 + l.fm;
+  const SplashKvAddressing<2, D, bfloat> address(kv, head);
+  uint packedQuery[D / 8];
+  float2 output[D / 8];
+#pragma unroll
+  for (uint d = 0; d < D / 8; ++d) {
+    packedQuery[d] = *reinterpret_cast<device const uint *>(queries + headRow * D + 8 * d + l.fn);
+    output[d] = 0;
+  }
+  float rowMax = -INFINITY, rowSum = 0;
+  for (uint start = begin; start < end; start += 32) {
+    const uint entry = start + lane < end ? list[start + lane] : 0u;
+    const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
+    const bool take = ((entry >> query) & 1u) && block * Block < causal;
+    const uint rank = simd_prefix_exclusive_sum(uint(take)), count = simd_sum(uint(take));
+    if (take) {
+      uint place = block % BlocksPerPage;
+      SplashKvPage page;
+      if constexpr (Located) {
+        const uint location = locations[start + lane];
+        if (location == SPLASH_ATTENTION_PAGED) page = table[block / BlocksPerPage];
+        else {
+          page = pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
+          place = location % BlocksPerPage;
+        }
+      } else page = table[block / BlocksPerPage];
+      const auto tensors = address.page(page);
+      blocks[rank] = {tensors.keys + place * Block * D, tensors.values + place * Block * D,
+                      min(Block, causal - block * Block)};
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint at = 0; at < count; at += 8) {
+      float2 scores[4];
+      bool2 allowed[4];
+      device const bfloat *values[4];
+      float peak = rowMax;
+#pragma unroll
+      for (uint j = 0; j < 4; ++j) {
+        const uint keyBlock = at + 2 * j + l.fn / Block;
+        const uint valueBlock = at + 2 * j + l.fm / Block;
+        const auto keys = blocks[min(keyBlock, count - 1)];
+        const auto vals = blocks[min(valueBlock, count - 1)];
+        const uint pos = l.fn % Block;
+        allowed[j] = bool2(keyBlock < count && pos < keys.tokens, keyBlock < count && pos + 1 < keys.tokens);
+        values[j] = valueBlock < count && l.fm % Block < vals.tokens ? vals.values + (l.fm % Block) * D : nullptr;
+        float2 score = 0;
+        if (at + 2 * j < count) {
+          device const bfloat *k = keys.keys + pos * D + l.fm;
+#pragma unroll
+          for (uint d = 0; d < D / 8; ++d)
+            mma(score, bfloat_pair(packedQuery[d]), float2(float(k[8*d]), float(k[8*d + D])));
+        }
+        scores[j] = select(float2(-INFINITY), score * 0.0625f, allowed[j]);
+        peak = max(peak, max(scores[j].x, scores[j].y));
+      }
+      peak = max(peak, simd_shuffle_xor(peak, 1));
+      peak = max(peak, simd_shuffle_xor(peak, 8));
+      const float scale = peak == rowMax ? 1.0f : fast::exp(rowMax - peak);
+      float sum = 0;
+      float2 weights[4];
+#pragma unroll
+      for (uint j = 0; j < 4; ++j) {
+        const float2 p = select(float2(0), fast::exp(scores[j] - peak), allowed[j]);
+        weights[j] = float2(bfloat2(p));
+        sum += p.x + p.y;
+      }
+      sum += simd_shuffle_xor(sum, 1);
+      sum += simd_shuffle_xor(sum, 8);
+      rowSum = rowSum * scale + sum;
+      rowMax = peak;
+#pragma unroll
+      for (uint d = 0; d < D / 8; ++d) {
+        output[d] *= scale;
+#pragma unroll
+        for (uint j = 0; j < 4; ++j)
+          if (at + 2 * j < count) {
+            const float2 v = values[j] ? float2(*reinterpret_cast<device const bfloat2 *>(values[j] + 8*d + l.fn)) : float2(0);
+            mma(output[d], weights[j], v);
+          }
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  device float *out = partials + (slot * 64 + headRow) * D;
+#pragma unroll
+  for (uint d = 0; d < D / 8; ++d)
+    *reinterpret_cast<device float2 *>(out + 8 * d + l.fn) = output[d];
+  if (!l.fn) *reinterpret_cast<device float2 *>(statistics + (slot * 64 + headRow) * 2) = float2(rowMax, rowSum);
+}
+
 // One tile of eight query rows x G heads over its split's run of its block
 // list (`list`, `count` entries), or with a null list over its history's
 // blocks, as splash_sparse_attention_tile. Takes 32 x G threads; every thread
@@ -79,6 +188,15 @@ __attribute__((always_inline)) inline void sparse_tile(
   if (begin >= count)
     return;
   const uint end = min(count, begin + per_split);
+  if constexpr (G == 8 && KVHeads == 2 && is_same<CacheElement, bfloat>::value) {
+    if (!tree.rows && list && first_position >= 4096) {
+      static_assert(sizeof(scratch.values) >= 8 * 32 * sizeof(SelectedBlock));
+      auto blocks = reinterpret_cast<threadgroup SelectedBlock *>(scratch.values) + 32 * sg;
+      compact_bf16_row<Located>(tile_queries, page_table, kv, kv_head, first_position, active_rows,
+                                list, begin, end, locations, location_pages, partials, statistics, slot, blocks, sg, lane);
+      return;
+    }
+  }
   const uint history = splash_sparse_history_blocks(first_position, active_rows);
   const uint thread_index = sg * 32 + lane;
   const Lane l = lane_map(lane);
