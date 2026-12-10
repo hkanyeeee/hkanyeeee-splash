@@ -1018,7 +1018,7 @@ struct QsaCase final {
   bool yarn = false;
 };
 
-void qsaTest(MetalBackend &backend, QsaCase c) {
+void qsaTest(MetalBackend &backend, QsaCase c, bool registerTile = false) {
   std::mt19937 rng(13);
   constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, page = kQsaPage;
   const uint32_t rows = c.rows, top = c.top, lanes = c.lanes, laneRows = lanes * rows;
@@ -1117,7 +1117,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
                                 rowsOfLane(keys, D * 2), lane[l].pending[0]},
                                keyNorm, invFreqBuffer, ropeScale, sequence);
     ops::BlockIndexer::addSelect(graph, rowsOfLane(queries, H * D * 2), scores, scoreRows,
-                                 rowsOfLane(mask, uint64_t{words} * 4), sequence);
+                                 rowsOfLane(mask, uint64_t{words} * 4), sequence, registerTile);
   }
   run(backend, graph);
 
@@ -2916,6 +2916,7 @@ int main(int argc, const char *argv[]) {
         plePackedLanes(backend);
         plePackedCommit(backend);
         qsaTest(backend, {150, 20, 16, 0, 1, 7});
+        qsaTest(backend, {4096, 8, 512, 0, 1, 2048}, true);
         // A threshold inside a run of equal scores: fewer other blocks than
         // the budget.
         qsaTest(backend, {4100, 20, 600, 700, 1, 2048});

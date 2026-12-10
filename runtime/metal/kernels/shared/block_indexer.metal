@@ -383,6 +383,8 @@ inline void indexer_tile_products(threadgroup IndexerScoreTile &tile, uint tid) 
       sgmatrix::mma_acc<float>(c0, a_pair, float2(indexer_widen(b0 + d0), indexer_widen(b0 + D + d0)));
       sgmatrix::mma_acc<float>(c1, a_pair, float2(indexer_widen(b1 + d0), indexer_widen(b1 + D + d0)));
     }
+    // Products reuse the keys read by every simdgroup.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float *row = tile.products + (m0 + l.fm) * N + n0 + l.fn;
     row[0] = c0.x;
     row[1] = c0.y;
