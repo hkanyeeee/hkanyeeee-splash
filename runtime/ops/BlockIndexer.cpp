@@ -200,7 +200,6 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
   requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride * sizeof(float), "indexer score");
   const auto tables = laneBindings(rows.index.tables);
   // The history's tiles, then each row of tiles' last, the step's own blocks.
-  graph.specialize(std::array<uint32_t, 1>{static_cast<uint32_t>(registerTile)});
   graph.add("block_indexer_score_tree",
             {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows,
              tables[0], tables[1], tables[2], tables[3], tables[4], tables[5], tables[6], tables[7], scores},
@@ -208,6 +207,7 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
             {(history + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS + 1,
              (rows.laneCap + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, params.lanes},
             {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+  graph.specialize(std::array<uint32_t, 1>{static_cast<uint32_t>(registerTile)});
   addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch));
 }
 

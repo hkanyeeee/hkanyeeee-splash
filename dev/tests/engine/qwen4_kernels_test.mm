@@ -1323,6 +1323,53 @@ QsaWeights qsaWeights(MetalBackend &backend, std::mt19937 &rng) {
 // A row of the step's bitmap past the words of a lane's history, poison.
 constexpr uint32_t kQsaPoison = 0xA5A5A5A5u;
 
+// The warmup backend compiles each dispatch with its own function constants.
+// Check the real verify graph without submitting a command or loading a model.
+void checkQsaTreeScoreDispatch(MetalBackend &backend) {
+  for (const bool sharded : {false, true}) {
+    const uint32_t blocks = sharded ? 32768 + 1024 : 1024;
+    const uint32_t stride = blocks + 2, words = (stride + 31) / 32;
+    const std::array anchors{blocks * BLOCK_INDEXER_BLOCK};
+    const std::array tables{scratch(backend, 64)};
+    const ops::IndexerTreeRows rows{scratch(backend, 64), scratch(backend, 64), 1, 8, anchors,
+                                   {tables, 0}, 512, words, stride};
+    const auto queries = scratch(backend, BLOCK_INDEXER_DIMENSION * BLOCK_INDEXER_HEADS * sizeof(uint16_t));
+    const auto keys = scratch(backend, BLOCK_INDEXER_DIMENSION * sizeof(uint16_t));
+    const auto scores = scratch(backend, stride * sizeof(float));
+    const auto mask = scratch(backend, words * sizeof(uint32_t));
+    const auto rowMasks = scratch(backend, sizeof(uint32_t));
+    const auto selection = sharded ? scratch(backend, ops::BlockIndexer::selectScratchRowBytes()) : MetalBuffer{};
+    for (const bool registerTile : {false, true}) {
+      CommandGraph graph;
+      graph.add("block_indexer_pool_tree", {}, {1, 1, 1});
+      ops::BlockIndexer::addTreeSelect(graph, queries, keys, scores, mask, rowMasks, rows, selection, registerTile);
+      const auto dispatches = graph.dispatches();
+      const std::string where = " (register=" + std::to_string(registerTile) +
+                                ", sharded=" + std::to_string(sharded) + ")";
+      const std::vector<std::string_view> expected = sharded
+          ? std::vector<std::string_view>{"block_indexer_pool_tree", "block_indexer_score_tree",
+              "block_indexer_select_hist_tree", "block_indexer_select_thresh_tree",
+              "block_indexer_select_gather_tree", "block_indexer_select_tree"}
+          : std::vector<std::string_view>{"block_indexer_pool_tree", "block_indexer_score_tree",
+              "block_indexer_select_tree"};
+      splash::test::require(dispatches.size() == expected.size(), "QSA verify graph has the wrong dispatch count" + where);
+      for (size_t i = 0; i < expected.size(); ++i)
+        splash::test::require(dispatches[i].pipelineName == expected[i], "QSA verify dispatch order changed" + where);
+      splash::test::require(dispatches[1].constants == std::vector<uint32_t>{static_cast<uint32_t>(registerTile)},
+              "block_indexer_score_tree lacks its register function constant" + where);
+      for (size_t i = 0; i < expected.size(); ++i)
+        if (i != 1) splash::test::require(dispatches[i].constants.empty(), "QSA verify put a constant on a neighboring dispatch" + where);
+      // Shader instrumentation reduces the unrelated ranking pipeline's
+      // threadgroup limit on Apple8. Always compile the score under the
+      // chosen validation mode; prepare the whole graph at normal limits.
+      const bool shaderValidation = std::getenv("MTL_SHADER_VALIDATION") != nullptr;
+      backend.preparePipelines(shaderValidation ? dispatches.subspan(1, 1) : dispatches);
+      std::cout << "QSA tree score specialization and " << (shaderValidation ? "score" : "whole graph")
+                << " pipeline preparation PASS" << where << '\n';
+    }
+  }
+}
+
 // A verify step of the tree kernels over `lanes`, packed one after another
 // from row 0, lane l over histories[l] (its index and pending keys), whose
 // rows attend sparsely past `top` blocks, with bitmaps of `words` words and
@@ -2824,8 +2871,12 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     try {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
-      if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
+      const bool treeDispatch = argc == 3 && std::string_view(argv[2]) == "--qsa-tree-dispatch";
+      if (argc != 2 && !bitwise && !treeDispatch)
+        throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|--qsa-tree-dispatch]");
       MetalBackend backend(argv[1]);
+      if (!bitwise) checkQsaTreeScoreDispatch(backend);
+      if (treeDispatch) return 0;
       if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
