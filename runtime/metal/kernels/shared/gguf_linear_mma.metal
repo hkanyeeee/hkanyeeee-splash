@@ -4,6 +4,7 @@
 // tiles of four simdgroups over a shared stage.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/gguf_mma_tile.h"
+#include "metal/kernels/common/gguf_segments.h"
 
 using namespace gguf_mma;
 
@@ -117,6 +118,32 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
 #define GGUF_PREFILL_MMA_THREAD                                                                                    \
   uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],                      \
       uint simd_group [[simdgroup_index_in_threadgroup]]
+// Consume the four bf16 gates in stream order in the registers holding
+// this lane's rows. Only the final mixed hidden rows go to device memory.
+kernel void gguf_prefill_mma_u(GGUF_PREFILL_MMA_BUFFERS, device const bfloat *normalized [[buffer(5)]],
+                               constant GgufColumnParams &p [[buffer(6)]], GGUF_PREFILL_MMA_THREAD) {
+  static_assert(FN == HYPER_CONNECTION_MAXIMUM_STREAMS);
+  threadgroup half stage[2 * kPrefillStage];
+  threadgroup half2 tl[kQuantPairTableEntries];
+  const uint hidden = p.out_stride / FN, first = group.x * kPrefillRows, origin = group.y * 16;
+  const uint rows = min(p.rows - first, kPrefillRows);
+  fused_formats()(p.format, [&](auto format) {
+    using F = decltype(format);
+    quant_pair_table<F>(tl, simd_group * 32 + simd_lane, kPrefillThreads);
+    float sums[kPrefillSimdgroupRows / 8][2] = {};
+    prefill_tile<F, true>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, stage, tl,
+                          simd_lane, simd_group, [&](uint row, uint column, float v) {
+      if (row >= rows) return;
+      const uint stream = (column % 32) / 8;
+      const uint h = origin + (column / 32) * 8 + column % 8;
+      const ulong base = ulong(first + row) * hidden;
+      thread float &sum = sums[(row % kPrefillSimdgroupRows) / 8][row & 1];
+      sum = hyper_mix_accum(sum, float(normalized[base * FN + stream * hidden + h]), float(bfloat(v)));
+      if (stream + 1 == FN) output[base + h] = hyper_mix_finish(sum);
+    }, hidden);
+  });
+}
+
 #define GGUF_PREFILL_MMA_TABLES(F)                                                                                 \
   threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                                     \
   threadgroup half stage[2 * kPrefillStage]

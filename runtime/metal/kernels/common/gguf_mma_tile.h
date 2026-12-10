@@ -179,10 +179,10 @@ inline void store_sums(thread float2 (&acc)[FN][FM], sgmatrix::Lane l, uint spli
 // The prefill tile of chunk rows [first, first + 64) and columns [origin, origin + 64) of one segment: threads 0-63
 // stage one column's group per step into a double-buffered stage, and each simdgroup that holds chunk rows runs its
 // 32 columns by 32 rows. `rows` counts the chunk's rows from the tile's first: a simdgroup past them only stages.
-template <class F, class Store>
+template <class F, bool MixStreams = false, class Store>
 inline void prefill_tile(device const bfloat *x, device uchar *w0, device uchar *w1, device uchar *meta,
                          uint input_size, uint origin, uint rows, threadgroup half *stage, threadgroup half2 *tl,
-                         uint lane, uint simd_group, Store store) {
+                         uint lane, uint simd_group, Store store, uint hidden = 0) {
   constexpr uint FM = kPrefillSimdgroupRows / 8;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint thread_index = simd_group * 32 + lane, column = thread_index % GGUF_TILE_COLUMNS;
@@ -190,7 +190,11 @@ inline void prefill_tile(device const bfloat *x, device uchar *w0, device uchar 
   const bool stages = thread_index < GGUF_TILE_COLUMNS;
   const bool owns = half_m * kPrefillSimdgroupRows < rows;  // uniform per simdgroup
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
-  const uint plane_tile = origin / QUANT_TILE_ROWS, plane_row = origin % QUANT_TILE_ROWS + column;
+  // The mixed tile covers eight neighboring hidden columns of all four streams
+  // per simdgroup. A lane then owns every gate for its hidden column.
+  const uint weightColumn = MixStreams ? origin + (column / 32) * 8 + (column % 32) / 8 * hidden + column % 8
+                                       : origin + column;
+  const uint plane_tile = weightColumn / QUANT_TILE_ROWS, plane_row = weightColumn % QUANT_TILE_ROWS;
   device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;

@@ -504,7 +504,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
       throw std::invalid_argument("hyper-connection mix takes a single quantized segment of whole rows");
     const QuantizedSegment &s = segments.front();
     // A threadgroup's 64 columns are 16 hidden columns of each stream.
-    graph.add("gguf_prefill_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
+    graph.add(mma ? "gguf_prefill_mma_u" : "gguf_prefill_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
               GgufColumnParams{w.rows, k, n, s.columnOffset, s.formatId, 1}, {rowTiles, n / GGUF_TILE_COLUMNS, 1},
               {GGUF_PREFILL_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
