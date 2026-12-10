@@ -78,3 +78,21 @@ kernel void ane_q8_residual(device const half *x [[buffer(0)]], device const bfl
     out[offset] = bfloat(float(residual[offset]) + tile[tx * 33 + t + ty]);
   }
 }
+
+kernel void cpu_q8_input(device const bfloat4 *source [[buffer(0)]], device half4 *dest [[buffer(1)]],
+                         uint id [[thread_position_in_grid]]) {
+  dest[id] = half4(float4(source[id]));
+}
+
+struct CpuQ8Output {
+  uint rows, width, stride, offset;
+};
+kernel void cpu_q8_output(device const half4 *source [[buffer(0)]], device bfloat4 *dest [[buffer(1)]],
+                          device atomic_uint *grid [[buffer(2)]], constant CpuQ8Output &p [[buffer(3)]],
+                          uint2 id [[thread_position_in_grid]]) {
+  if (!atomic_load_explicit(grid + 3, memory_order_relaxed)) return;
+  const half4 value = source[id.y * (p.width / 4) + id.x];
+  const bool finite = all((as_type<ushort4>(value) & 0x7c00u) != 0x7c00u);
+  if (!simd_all(finite) && simd_is_first()) atomic_store_explicit(grid, p.rows / 64, memory_order_relaxed);
+  dest[id.y * (p.stride / 4) + p.offset / 4 + id.x] = bfloat4(float4(value));
+}

@@ -1,6 +1,7 @@
 #pragma once
 #include "ane/Program.hpp"
 #include "ops/Linear.hpp"
+#include "ops/CpuQ8Projection.hpp"
 #include <atomic>
 #include <memory>
 
@@ -18,7 +19,8 @@ public:
 private:
   void evaluate();
   metal::MetalBackend &backend_;
-  const uint32_t inputs, stride, columns;
+  const uint32_t inputs, stride, offloaded, columns;
+  std::unique_ptr<CpuQ8Projection> cpu_;
   ane::Surface weights_, input_, output_;
   metal::MetalBuffer fallbackGrid_;
   metal::SharedEvent event_;

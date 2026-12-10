@@ -18,8 +18,10 @@ std::string tensor(uint32_t height, uint32_t width) {
 }
 } // namespace
 
-AneQ8Prefill::AneQ8Prefill(metal::MetalBackend &backend, uint32_t inputWidth, uint32_t outputWidth, uint32_t aneColumns)
-    : backend_(backend), inputs(inputWidth), stride(outputWidth), columns(aneColumns),
+AneQ8Prefill::AneQ8Prefill(metal::MetalBackend &backend, uint32_t inputWidth, uint32_t outputWidth, uint32_t offloadColumns)
+    : backend_(backend), inputs(inputWidth), stride(outputWidth), offloaded(offloadColumns),
+      columns(CpuQ8Projection::supported(inputs, offloaded) ? offloaded - CpuQ8Projection::columns : offloaded),
+      cpu_(columns != offloaded ? std::make_unique<CpuQ8Projection>(backend) : nullptr),
       weights_(ane::Surface::create(backend, columns, inputs, ane::Surface::Element::Float16)),
       input_(ane::Surface::create(backend, inputs, rows, ane::Surface::Element::Float16)),
       output_(ane::Surface::create(backend, columns, rows, ane::Surface::Element::Float16)),
@@ -45,18 +47,20 @@ AneQ8Prefill::AneQ8Prefill(metal::MetalBackend &backend, uint32_t inputWidth, ui
   binding_ = std::make_unique<ane::Program::Binding>(program_->bind(proc, args, output_));
 }
 
-uint64_t AneQ8Prefill::plannedBytes(uint32_t inputs, uint32_t columns) {
+uint64_t AneQ8Prefill::plannedBytes(uint32_t inputs, uint32_t offloaded) {
+  const bool cpu = CpuQ8Projection::supported(inputs, offloaded);
+  const auto columns = cpu ? offloaded - CpuQ8Projection::columns : offloaded;
   using Element = ane::Surface::Element;
   const uint64_t surfaces = ane::Surface::bytes(columns, inputs, Element::Float16) +
                             ane::Surface::bytes(inputs, rows, Element::Float16) +
                             ane::Surface::bytes(columns, rows, Element::Float16);
   // Reserve another set of operands and a result for the service's matmul intermediates.
-  return 2 * surfaces + alignUp(4 * sizeof(uint32_t));
+  return 2 * surfaces + alignUp(4 * sizeof(uint32_t)) + (cpu ? CpuQ8Projection::plannedBytes() : 0);
 }
 
 uint64_t AneQ8Prefill::allocatedBytes() const {
   return weights_.buffer.allocatedBytes() + input_.buffer.allocatedBytes() +
-         output_.buffer.allocatedBytes() + fallbackGrid_.allocatedBytes();
+         output_.buffer.allocatedBytes() + fallbackGrid_.allocatedBytes() + (cpu_ ? cpu_->allocatedBytes() : 0);
 }
 
 void AneQ8Prefill::evaluate() {
@@ -69,8 +73,9 @@ void AneQ8Prefill::evaluate() {
       event_.signal(ready);
       program_->enqueue(*binding_, event_, ready, done,
                              [result](bool success) { result->set_value(success); });
+      const bool cpuReady = !cpu_ || cpu_->evaluate();
       ok = finished.wait_until(AwakeClock::now() + std::chrono::seconds(5)) == std::future_status::ready &&
-           finished.get();
+           finished.get() && cpuReady;
     } catch (const std::exception &error) {
       logLine("Q8 prefill split evaluation failed: ", error.what());
     }
@@ -81,7 +86,7 @@ void AneQ8Prefill::evaluate() {
   }
   auto *grid = static_cast<uint32_t *>(fallbackGrid_.contents());
   grid[0] = ok ? 0 : rows / 64;
-  grid[1] = columns / 64;
+  grid[1] = offloaded / 64;
   grid[2] = 1;
   grid[3] = ok;
 }
@@ -93,19 +98,31 @@ bool AneQ8Prefill::add(metal::CommandGraph &graph, const Linear &linear, metal::
     return false;
   const auto &first = p.blocks().segments.front();
   if (retired_ || p.rotation || p.planeInputs() || p.inputSize != inputs || p.outputSize != stride ||
-      first.formatId != GGUF_FMT_Q80 || first.isFloat() || first.outputSize <= columns || first.columnOffset)
+      first.formatId != GGUF_FMT_Q80 || first.isFloat() || first.outputSize <= offloaded || first.columnOffset)
     return false;
-  if (residual && p.blocks().segments.size() != 1)
+  if (residual && (cpu_ || p.blocks().segments.size() != 1))
     return false;
   const auto &segments = p.blocks().segments;
   Projection firstTensor(first.outputSize, inputs, {{first}});
   const auto remaining =
-      firstTensor.rows(backend_, {{columns, first.outputSize - columns}}).blocks().segments.front();
+      firstTensor.rows(backend_, {{offloaded, first.outputSize - offloaded}}).blocks().segments.front();
   const std::array dims{rows, inputs, columns, stride};
   if (!reuseWeights)
     graph.add("ane_q8_weights", {first.plane0, first.meta, weights_.buffer}, dims,
               {columns * inputs / (4 * 256), 1, 1}, {256, 1, 1});
   graph.add("ane_q8_input", {input, input_.buffer}, dims, {inputs / 32, rows / 32, 1}, {256, 1, 1});
+  std::vector<metal::MetalBuffer> writes{fallbackGrid_, output_.buffer};
+  if (cpu_) {
+    constexpr uint32_t width = CpuQ8Projection::columns;
+    if (!reuseWeights) {
+      const auto middle = firstTensor.rows(backend_, {{columns, width}}).blocks().segments.front();
+      graph.add("ane_q8_weights", {middle.plane0, middle.meta, cpu_->weights}, std::array{rows, inputs, width, stride},
+                {width * inputs / 1024, 1, 1}, {256, 1, 1});
+    }
+    graph.add("cpu_q8_input", {input, cpu_->input}, {rows * inputs / 1024, 1, 1}, {256, 1, 1});
+    writes.push_back(cpu_->output);
+    writes.push_back(cpu_->workspace);
+  }
   graph.host([this] { evaluate(); }, {}, metal::HostStepGpu::Idle, {},
              [&] {
                const auto gpuColumns = [&](const QuantizedSegment &segment, uint32_t offset) {
@@ -120,11 +137,16 @@ bool AneQ8Prefill::add(metal::CommandGraph &graph, const Linear &linear, metal::
                  graph.add(kernel, std::move(bindings), GgufPrefillParams{inputs, rows, stride, offset},
                            {rows / 64, segment.outputSize / GGUF_TILE_COLUMNS, 1}, {128, 1, 1});
                };
-               gpuColumns(remaining, columns);
+               gpuColumns(remaining, offloaded);
                for (const auto &segment : std::span(segments).subspan(1))
                  gpuColumns(segment, segment.columnOffset);
              },
-             {fallbackGrid_, output_.buffer});
+             std::move(writes));
+  if (cpu_) {
+    constexpr uint32_t width = CpuQ8Projection::columns;
+    graph.add("cpu_q8_output", {cpu_->output, output, fallbackGrid_}, std::array{rows, width, stride, columns},
+              {width / 128, rows / 8, 1}, {32, 8, 1});
+  }
   metal::BufferList fallback{input, first.plane0, first.plane1Slot(), first.meta, output};
   if (residual) {
     graph.add("ane_q8_validate", {output_.buffer, fallbackGrid_}, dims, {rows * columns / (256 * 4), 1, 1}, {256, 1, 1});
@@ -136,7 +158,7 @@ bool AneQ8Prefill::add(metal::CommandGraph &graph, const Linear &linear, metal::
               {256, 1, 1});
   }
   graph.add(residual ? "gguf_prefill_mma_q80_r" : "gguf_prefill_mma_q80_a", std::move(fallback),
-            GgufPrefillParams{inputs, rows, stride, 0}, {rows / 64, columns / 64, 1},
+            GgufPrefillParams{inputs, rows, stride, 0}, {rows / 64, offloaded / 64, 1},
             metal::IndirectGrid{fallbackGrid_, 0}, {128, 1, 1});
   return true;
 }
