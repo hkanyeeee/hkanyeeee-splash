@@ -39,6 +39,8 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   if (target.mixersAddToHidden()) {
     put(TargetTensor::GdnOutput, bytesFor<uint16_t>(gdnRows * target.hiddenSize));
     put(TargetTensor::AttentionOutput, bytesFor<uint16_t>(rows * target.hiddenSize));
+  } else if (shape.groupMoe) {
+    put(TargetTensor::GdnOutput, bytesFor<uint16_t>(rows * target.hiddenSize));
   }
   put(TargetTensor::RopeCos, bytesFor<float>(rows * target.rotaryPairs));
   put(TargetTensor::RopeSin, bytesFor<float>(rows * target.rotaryPairs));

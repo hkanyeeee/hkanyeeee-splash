@@ -139,9 +139,12 @@ struct RuntimeGeometry final {
     if (parts.experts) result.target.moeInt8Experts = false;
     if (const auto *layout = std::get_if<Qwen3_6MoeLayout>(&descriptor.target))
       result.groupMoe = parts.experts && layout->family == Qwen3_6MoeLayout{}.family;
+    const bool qwen4Group = m2Moe && kPrefillRows == 2048 && parts.experts &&
+                            descriptor.family() == kQwen4_35BLayout.family;
+    result.groupMoe |= qwen4Group;
     if (parts.experts || parts.kv) {
       const bool wideGroup = (kPrefillRows == 512 || kPrefillRows == 1024) && m2Moe && result.groupMoe && !parts.kv;
-      result.prefillChunks = wideGroup ? 4096 / kPrefillRows : kPrefillGroupChunks;
+      result.prefillChunks = (qwen4Group || wideGroup) ? 4096 / kPrefillRows : kPrefillGroupChunks;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;
@@ -462,6 +465,11 @@ public:
       group_.emplace(QwenPrefillMoeGroup{whole(TargetTensor::Normalized), whole(TargetTensor::GdnOutput),
                                          whole(TargetTensor::AttentionOutput),
                                          {whole(TargetTensor::Hidden0), whole(TargetTensor::Hidden1)}, {}});
+      if (!target.mixersAddToHidden()) {
+        // The hyper-connection applies the residual after all routed rows are combined.
+        group_->attentionResidual = group_->gdnResidual;
+        std::memset(group_->gdnResidual.contents(), 0, group_->gdnResidual.sizeBytes());
+      }
       for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
         group_->scratch.*ops::kMoeScratchFields[field].buffer = whole(moeScratchTensor<TargetTensor>(field));
       group_->scratch.expertOutput = group_->scratch.groupedInput;
