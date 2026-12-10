@@ -30,7 +30,8 @@ ssize_t workspaceBytes() {
 } // namespace
 
 bool CpuQ8Projection::supported(uint32_t inputs, uint32_t offloaded) {
-  return (rows == 2048 || rows == 1024) && inputs == width && offloaded == 6144 && workspaceBytes() >= 0;
+  const bool split = (rows == 1024 && offloaded == 6144) || (rows == 2048 && offloaded == 7168);
+  return split && inputs == width && workspaceBytes() >= 0;
 }
 
 uint64_t CpuQ8Projection::plannedBytes() {

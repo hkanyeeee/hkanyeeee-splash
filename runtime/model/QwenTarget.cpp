@@ -196,6 +196,12 @@ struct MixerProjection {
   uint32_t inputs, width, columns;
 };
 constexpr std::array<MixerProjection, 3> mixerProjections{{{2048, 12544, 6144}, {2048, 9216, 4096}, {4096, 2048, 1024}}};
+uint32_t offloadColumns(const MixerProjection &shape, const QwenTargetGeometry &geometry) {
+  // The 2048-row Qwen4 GDN input overlaps 5120 ANE and 2048 CPU columns with the GPU.
+  if (SPLASH_PREFILL_TOKEN_BUDGET == 2048 && geometry.hyperConnections == 4 && shape.width == 12544)
+    return 7168;
+  return shape.columns;
+}
 bool usesAneProjections(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans) {
   return plans.m2AneProjections() && geometry.hiddenSize == 2048 && geometry.packedGdnWidth == 12544 &&
          geometry.gdnValueHeads == 32 && SPLASH_PREFILL_TOKEN_BUDGET % 64 == 0;
@@ -212,7 +218,7 @@ uint64_t QwenTarget::aneProjectionBytes(const QwenTargetGeometry &geometry, cons
   uint64_t bytes = 0;
   if (usesAneProjections(geometry, plans))
     for (const auto &shape : mixerProjections)
-      bytes += ops::AneQ8Prefill::plannedBytes(shape.inputs, shape.columns);
+      bytes += ops::AneQ8Prefill::plannedBytes(shape.inputs, offloadColumns(shape, geometry));
   if (usesAneAttention(geometry, plans)) bytes += ops::AnePagedPrefill::plannedBytes();
   return bytes;
 }
@@ -422,7 +428,7 @@ bool QwenTarget::addAneProjection(PrefillStep &step, const ops::Projection &proj
   if (aneQ8Unavailable_[kind]) return false;
   if (!aneQ8_[kind]) {
     try {
-      aneQ8_[kind] = std::make_unique<ops::AneQ8Prefill>(backend_, shape->inputs, shape->width, shape->columns);
+      aneQ8_[kind] = std::make_unique<ops::AneQ8Prefill>(backend_, shape->inputs, shape->width, offloadColumns(*shape, geometry_));
     } catch (const std::exception &error) {
       aneQ8Unavailable_[kind] = true;
       logLine("Q8 prefill split unavailable: ", error.what());
