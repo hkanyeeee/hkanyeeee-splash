@@ -822,7 +822,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         original = app._apply_chat_template
 
         def changed_prefix(msgs, source, options):
-            return "unrelated prefix" if len(msgs) == 2 else original(msgs, source, options)
+            return ("unrelated prefix", None) if len(msgs) == 2 else original(msgs, source, options)
 
         with mock.patch.object(app, "_apply_chat_template", side_effect=changed_prefix):
             self.assertEqual(

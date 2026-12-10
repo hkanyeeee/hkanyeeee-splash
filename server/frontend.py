@@ -943,7 +943,7 @@ class Frontend:
             # prefix is a useful hint. Verify token identity too: BPE can merge
             # the final prefix token with the following message's first bytes.
             try:
-                prefix = self._apply_chat_template(
+                prefix, _ = self._apply_chat_template(
                     messages[:-1], source, {**options, "add_generation_prompt": False}
                 )
                 if prefix and marked_rendered.startswith(prefix):
