@@ -1497,7 +1497,9 @@ bool RuntimeResources::lendIdleVisionToExperts() {
 void RuntimeResources::beginServing() {
   if (auto *experts = model_.expertStore()) {
     if (model::qwen4Warmup::qualifiesRankedTarget(cacheIdentity_.targetModelSha256)) {
-      const bool hasLoan = model_.vision.lendToText && experts->stats().slots == model::qwen4Warmup::kLoanSlots;
+      // The ranked set also fits a larger loan pool. Priming fills any extra
+      // slots from the experts already resident in each block.
+      const bool hasLoan = model_.vision.lendToText && experts->stats().slots >= model::qwen4Warmup::kLoanSlots;
       experts->primeAfterWarmup(hasLoan ? model::qwen4Warmup::kLoanPreferred : model::qwen4Warmup::kPreferred,
                                 model::qwen4Warmup::kFrequent, hasLoan ? model::qwen4Warmup::promptReads : nullptr);
     } else {
