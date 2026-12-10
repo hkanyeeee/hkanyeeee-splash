@@ -77,7 +77,9 @@ inline void compact_bf16_row(device const bfloat *queries, device const SplashKv
   float2 output[D / 8];
 #pragma unroll
   for (uint d = 0; d < D / 8; ++d) {
-    packedQuery[d] = *reinterpret_cast<device const uint *>(queries + headRow * D + 8 * d + l.fn);
+    const uint base = headRow * D + (d / 8) * 64 + (d % 8);
+    packedQuery[d] = uint(as_type<ushort>(queries[base + 8 * l.fn])) |
+                     (uint(as_type<ushort>(queries[base + 8 * (l.fn + 1)])) << 16);
     output[d] = 0;
   }
   float rowMax = -INFINITY, rowSum = 0;
@@ -118,10 +120,15 @@ inline void compact_bf16_row(device const bfloat *queries, device const SplashKv
         values[j] = valueBlock < count && l.fm % Block < vals.tokens ? vals.values + (l.fm % Block) * D : nullptr;
         float2 score = 0;
         if (at + 2 * j < count) {
-          device const bfloat *k = keys.keys + pos * D + l.fm;
+          device const bfloat *k = keys.keys + pos * D + 8 * l.fm;
 #pragma unroll
-          for (uint d = 0; d < D / 8; ++d)
-            mma(score, bfloat_pair(packedQuery[d]), float2(float(k[8*d]), float(k[8*d + D])));
+          for (uint part = 0; part < D / 64; ++part) {
+            const uint4 left = *reinterpret_cast<device const uint4 *>(k + 64 * part);
+            const uint4 right = *reinterpret_cast<device const uint4 *>(k + 64 * part + D);
+#pragma unroll
+            for (uint t = 0; t < 8; ++t)
+              mma(score, bfloat_pair(packedQuery[8 * part + t]), bfloat_halves(left[t / 2], right[t / 2], t & 1));
+          }
         }
         scores[j] = select(float2(-INFINITY), score * 0.0625f, allowed[j]);
         peak = max(peak, max(scores[j].x, scores[j].y));
@@ -142,13 +149,17 @@ inline void compact_bf16_row(device const bfloat *queries, device const SplashKv
       rowSum = rowSum * scale + sum;
       rowMax = peak;
 #pragma unroll
-      for (uint d = 0; d < D / 8; ++d) {
-        output[d] *= scale;
+      for (uint part = 0; part < D / 64; ++part) {
+#pragma unroll
+        for (uint t = 0; t < 8; ++t) output[8 * part + t] *= scale;
 #pragma unroll
         for (uint j = 0; j < 4; ++j)
           if (at + 2 * j < count) {
-            const float2 v = values[j] ? float2(*reinterpret_cast<device const bfloat2 *>(values[j] + 8*d + l.fn)) : float2(0);
-            mma(output[d], weights[j], v);
+            const uint4 lo = values[j] ? *reinterpret_cast<device const uint4 *>(values[j] + 64 * part + 8 * l.fn) : uint4(0);
+            const uint4 hi = values[j] ? *reinterpret_cast<device const uint4 *>(values[j] + 64 * part + 8 * (l.fn + 1)) : uint4(0);
+#pragma unroll
+            for (uint t = 0; t < 8; ++t)
+              mma(output[8 * part + t], weights[j], bfloat_halves(lo[t / 2], hi[t / 2], t & 1));
           }
       }
     }
@@ -156,8 +167,11 @@ inline void compact_bf16_row(device const bfloat *queries, device const SplashKv
   }
   device float *out = partials + (slot * 64 + headRow) * D;
 #pragma unroll
-  for (uint d = 0; d < D / 8; ++d)
-    *reinterpret_cast<device float2 *>(out + 8 * d + l.fn) = output[d];
+  for (uint d = 0; d < D / 8; ++d) {
+    const uint offset = (d / 8) * 64 + (d % 8) + 8 * l.fn;
+    out[offset] = output[d].x;
+    out[offset + 8] = output[d].y;
+  }
   if (!l.fn) *reinterpret_cast<device float2 *>(statistics + (slot * 64 + headRow) * 2) = float2(rowMax, rowSum);
 }
 
