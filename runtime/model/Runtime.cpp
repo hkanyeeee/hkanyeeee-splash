@@ -3322,7 +3322,7 @@ struct Runtime::Impl {
   std::vector<ModelStepResult> finalizeDecode(
       std::span<DecodeLaneResult> lanes, std::span<const ModelBatchItem> items,
       CommandTiming timing, SpilledKvReads &reads, const ops::StepRows &step,
-      std::optional<AwakeClock::time_point> planned, bool constrained) {
+      std::optional<AwakeClock::time_point> planned, bool constrained, bool lookupOnly = false) {
     reads.end();
     std::array<std::vector<uint64_t>, kLaneCount> unreadable = unreadableBlocks(reads);
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
@@ -3364,7 +3364,9 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       commits = commits && lanes[lane].failure.empty() && unreadable[lane].empty();
     const auto learning = AwakeClock::now();
-    for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep; ++lane) {
+    // A host lookup bypasses the selector. Its draft statistics are from a previous cycle.
+    const bool learnDraft = commits && verifyBudget && !forcedStep && !lookupOnly;
+    for (uint32_t lane = 0; lane < items.size() && learnDraft; ++lane) {
       const DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
       if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
@@ -3385,7 +3387,7 @@ struct Runtime::Impl {
       if (!outcome.verified.empty())
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
-    if (verifyBudget && commits && !forcedStep) {
+    if (learnDraft) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];
@@ -4327,8 +4329,10 @@ Runtime::decodeAsync(const BatchPlan &plan,
   ops::StepRows step = choice.step;
   // A long, matching prompt suffix supplies proposals past the draft's
   // seven positions. Verify them in the same expert round on a single lane.
-  const bool lookupOnly = width == 1 && !constrained && !impl_->verifyBudget && !impl_->forcedStep &&
-      impl_->backend.capabilities().appleGpuFamily == 8 && impl_->model.descriptor.family() == "Qwen3.6-35B-A3B" &&
+  const auto family = impl_->model.descriptor.family();
+  const bool lookupFamily = (family == "Qwen3.6-35B-A3B" && !impl_->verifyBudget) || family == "Qwen4-35B-A3B";
+  const bool lookupOnly = width == 1 && !constrained && !impl_->forcedStep && lookupFamily &&
+      impl_->backend.capabilities().appleGpuFamily == 8 &&
       !Impl::samplingEnabled(*requests[0]) &&
       requests[0]->lookupLength >= kDraftRows && proposals[0].chain >= kDraftRows + 3 &&
       !proposals[0].forced && impl_->mostStepRows >= kDecodeRows;
@@ -4446,11 +4450,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // A cycle the costs chose, with no constrained lane, gives the cost of
   // passes over history a sample, and one a streamed-expert target's line
   // sized its line, constrained or not (finalizeDecode).
-  const bool samples = !impl_->forcedStep && (impl_->costLine || (impl_->stepCosts && !constrained));
+  const bool samples = !lookupOnly && !impl_->forcedStep && (impl_->costLine || (impl_->stepCosts && !constrained));
   auto finish = [impl, lanes = std::move(lanes), reads, items = std::move(copiedItems), step,
                  planned = samples ? std::optional(planned) : std::nullopt,
-                 constrained](CommandTiming timing) mutable {
-    return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained);
+                 constrained, lookupOnly](CommandTiming timing) mutable {
+    return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained, lookupOnly);
   };
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // A plain step has no draft part: its command is the target's alone.
