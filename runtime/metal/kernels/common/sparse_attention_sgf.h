@@ -55,6 +55,7 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
 // One simdgroup per query token. Its eight heads share every selected key.
 // Compact the union list for that token and form Q K^T and P V directly
 // from token-major KV. The other query tokens can select different blocks.
+constant constexpr uint kCompactEntries = 64;
 struct SelectedBlock {
   device const bfloat *keys;
   device const bfloat *values;
@@ -83,25 +84,29 @@ inline void compact_bf16_row(device const bfloat *queries, device const SplashKv
     output[d] = 0;
   }
   float rowMax = -INFINITY, rowSum = 0;
-  for (uint start = begin; start < end; start += 32) {
-    const uint entry = start + lane < end ? list[start + lane] : 0u;
-    const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
-    const bool take = ((entry >> query) & 1u) && block * Block < causal;
-    const uint rank = simd_prefix_exclusive_sum(uint(take)), count = simd_sum(uint(take));
-    if (take) {
-      uint place = block % BlocksPerPage;
-      SplashKvPage page;
-      if constexpr (Located) {
-        const uint location = locations[start + lane];
-        if (location == SPLASH_ATTENTION_PAGED) page = table[block / BlocksPerPage];
-        else {
-          page = pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
-          place = location % BlocksPerPage;
-        }
-      } else page = table[block / BlocksPerPage];
-      const auto tensors = address.page(page);
-      blocks[rank] = {tensors.keys + place * Block * D, tensors.values + place * Block * D,
-                      min(Block, causal - block * Block)};
+  for (uint start = begin; start < end; start += kCompactEntries) {
+    uint count = 0;
+    for (uint offset = 0; offset < kCompactEntries && start + offset < end; offset += 32) {
+      const uint entry = start + offset + lane < end ? list[start + offset + lane] : 0u;
+      const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
+      const bool take = ((entry >> query) & 1u) && block * Block < causal;
+      const uint rank = count + simd_prefix_exclusive_sum(uint(take));
+      count += simd_sum(uint(take));
+      if (take) {
+        uint place = block % BlocksPerPage;
+        SplashKvPage page;
+        if constexpr (Located) {
+          const uint location = locations[start + offset + lane];
+          if (location == SPLASH_ATTENTION_PAGED) page = table[block / BlocksPerPage];
+          else {
+            page = pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
+            place = location % BlocksPerPage;
+          }
+        } else page = table[block / BlocksPerPage];
+        const auto tensors = address.page(page);
+        blocks[rank] = {tensors.keys + place * Block * D, tensors.values + place * Block * D,
+                        min(Block, causal - block * Block)};
+      }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint at = 0; at < count; at += 8) {
@@ -117,7 +122,8 @@ inline void compact_bf16_row(device const bfloat *queries, device const SplashKv
         const auto vals = blocks[min(valueBlock, count - 1)];
         const uint pos = l.fn % Block;
         allowed[j] = bool2(keyBlock < count && pos < keys.tokens, keyBlock < count && pos + 1 < keys.tokens);
-        values[j] = valueBlock < count && l.fm % Block < vals.tokens ? vals.values + (l.fm % Block) * D : nullptr;
+        // Masked lanes have zero weight. Point their loads at the block's first valid value.
+        values[j] = vals.values + (valueBlock < count && l.fm % Block < vals.tokens ? l.fm % Block : 0) * D;
         float2 score = 0;
         if (at + 2 * j < count) {
           device const bfloat *k = keys.keys + pos * D + 8 * l.fm;
@@ -155,8 +161,8 @@ inline void compact_bf16_row(device const bfloat *queries, device const SplashKv
 #pragma unroll
         for (uint j = 0; j < 4; ++j)
           if (at + 2 * j < count) {
-            const uint4 lo = values[j] ? *reinterpret_cast<device const uint4 *>(values[j] + 64 * part + 8 * l.fn) : uint4(0);
-            const uint4 hi = values[j] ? *reinterpret_cast<device const uint4 *>(values[j] + 64 * part + 8 * (l.fn + 1)) : uint4(0);
+            const uint4 lo = *reinterpret_cast<device const uint4 *>(values[j] + 64 * part + 8 * l.fn);
+            const uint4 hi = *reinterpret_cast<device const uint4 *>(values[j] + 64 * part + 8 * (l.fn + 1));
 #pragma unroll
             for (uint t = 0; t < 8; ++t)
               mma(output[8 * part + t], weights[j], bfloat_halves(lo[t / 2], hi[t / 2], t & 1));
@@ -204,8 +210,8 @@ __attribute__((always_inline)) inline void sparse_tile(
   const uint end = min(count, begin + per_split);
   if constexpr (G == 8 && KVHeads == 2 && is_same<CacheElement, bfloat>::value) {
     if (!tree.rows && list && first_position >= 4096) {
-      static_assert(sizeof(scratch.values) >= 8 * 32 * sizeof(SelectedBlock));
-      auto blocks = reinterpret_cast<threadgroup SelectedBlock *>(scratch.values) + 32 * sg;
+      static_assert(sizeof(scratch.values) >= 8 * kCompactEntries * sizeof(SelectedBlock));
+      auto blocks = reinterpret_cast<threadgroup SelectedBlock *>(scratch.values) + kCompactEntries * sg;
       compact_bf16_row<Located>(tile_queries, page_table, kv, kv_head, first_position, active_rows,
                                 list, begin, end, locations, location_pages, partials, statistics, slot, blocks, sg, lane);
       return;
