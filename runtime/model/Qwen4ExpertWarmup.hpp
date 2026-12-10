@@ -17,10 +17,13 @@ inline constexpr std::string_view kTarget =
 // here (vision loan uses that separately), or widen the gate to the family.
 inline constexpr std::string_view kIsolatedTarget =
     "ed0b5434aafe2554de0ed4e3837e97228f3c648df6ad6dd073ce1e21ba7489b1";
+// The same target shards in the sealed Inco DFlash2 assembly on 98.
+inline constexpr std::string_view kIncoTarget =
+    "a0119e1de34aeff50ea74c00cfcd1d2764d1979ab31e75655fa882ceb8289cab";
 [[nodiscard]] inline constexpr bool qualifiesRankedTarget(std::string_view target) noexcept {
-  return target == kTarget || target == kIsolatedTarget;
+  return target == kTarget || target == kIsolatedTarget || target == kIncoTarget;
 }
-static_assert(qualifiesRankedTarget(kTarget) && qualifiesRankedTarget(kIsolatedTarget));
+static_assert(qualifiesRankedTarget(kTarget) && qualifiesRankedTarget(kIsolatedTarget) && qualifiesRankedTarget(kIncoTarget));
 static_assert(!qualifiesRankedTarget("") &&
               !qualifiesRankedTarget("ed0b5434aafe2554de0ed4e3837e97228f3c648df6ad6dd073ce1e21ba7489b2"));
 
@@ -115,10 +118,14 @@ inline constexpr std::string_view kVisionAssembly = "c2cfea01e113939c4205d65f5ff
 // paths and ctimes of byte-identical generated metadata differ in model.json.
 inline constexpr std::string_view kIsolatedVisionAssembly =
     "84697e54dd2fa5a716255344feca387d2293344708c760eba177a38b5f03546a";
+// The same target and projector, paired with the Inco DFlash2 BF16 draft.
+inline constexpr std::string_view kIncoVisionAssembly =
+    "d2b545514e94492b9fd06a0be18951ebd7ee1f7968934945d3c0cd22acc7045c";
 [[nodiscard]] inline constexpr bool qualifiesVisionAssembly(std::string_view identity) noexcept {
-  return identity == kVisionAssembly || identity == kIsolatedVisionAssembly;
+  return identity == kVisionAssembly || identity == kIsolatedVisionAssembly || identity == kIncoVisionAssembly;
 }
-static_assert(qualifiesVisionAssembly(kVisionAssembly) && qualifiesVisionAssembly(kIsolatedVisionAssembly));
+static_assert(qualifiesVisionAssembly(kVisionAssembly) && qualifiesVisionAssembly(kIsolatedVisionAssembly) &&
+              qualifiesVisionAssembly(kIncoVisionAssembly));
 static_assert(!qualifiesVisionAssembly("") && !qualifiesVisionAssembly(kTarget));
 inline constexpr auto kLoanPreferred = [] {
   auto selected = kPreferred;
