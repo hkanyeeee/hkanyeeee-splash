@@ -4466,7 +4466,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // A cycle that continues the last one's tail finds its draft layers run
   // (encodeDraftAhead); any other waits for that tail before it writes what
   // the tail reads.
-  const Impl::DraftLayers layers =
+  Impl::DraftLayers layers =
       impl_->continuesDraftAhead(items) ? Impl::DraftLayers::RanAhead : Impl::DraftLayers::Run;
   if (layers == Impl::DraftLayers::Run)
     impl_->backend.settleTail();
@@ -4541,8 +4541,15 @@ Runtime::decodeAsync(const BatchPlan &plan,
       !Impl::samplingEnabled(*requests[0]) &&
       requests[0]->lookupLength >= kDraftRows && proposals[0].chain >= kDraftRows + 3 &&
       !proposals[0].forced && impl_->mostStepRows >= kDecodeRows;
-  if (lookupOnly)
+  if (lookupOnly) {
+    // The host chain overwrites LaneLayout, which the previous tail reads.
+    // Drain it before laying out rows and emit RoPE as the draft command.
+    if (layers == Impl::DraftLayers::RanAhead) {
+      impl_->backend.settleTail();
+      layers = Impl::DraftLayers::Run;
+    }
     step = StepCosts::forced(1, 1 + proposals[0].chain, kDecodeRows);
+  }
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep) {
     uint32_t chances = 0;
