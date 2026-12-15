@@ -235,12 +235,13 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
 
 PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                              GdnShape shape, uint32_t layer,
-                             GdnStateStrides state, GdnHeadOrder order, LinearInput input, bool m2Moe) {
+                             GdnStateStrides state, GdnHeadOrder order, LinearInput input,
+                             uint32_t simdgroups, bool m2Moe) {
   const uint32_t lanes = static_cast<uint32_t>(buffers.tapes.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
       buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes || buffers.currentStates.size() < lanes ||
-      buffers.nextStates.size() < lanes)
+      buffers.nextStates.size() < lanes || (simdgroups != 8 && simdgroups != 16))
     throw std::invalid_argument("invalid GDN decode geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
   GDNDecodeBatchParams params{headFlags(shape, order),
@@ -302,17 +303,22 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
                                    buffers.hidden, buffers.tree, buffers.laneRows});
   if (prepare)
     bindings.insert(bindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
-  const bool wideState = m2Moe && lanes == 1 && most > SPLASH_GDN_NARROW_ROWS &&
+  const bool wideState = m2Moe && simdgroups == 8 && lanes == 1 && most > SPLASH_GDN_NARROW_ROWS &&
                          input == LinearInput::Table16F && buffers.mixerNorm.float32 &&
                          shape.valueHeads == 32 && shape.packedWidth == 12544 && state.format == GdnStateFormat::BFloat16;
   const auto name = std::string(wideState ? "verify_gdn_m2" : "verify_gdn_fused") + tableSuffix(input) +
                     std::string(kernel.suffix);
-  graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension), state.format) +
+  graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension) + (simdgroups == 16 ? "_sg16" : ""),
+                        state.format) +
                 (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
-            std::move(bindings), params, {shape.valueHeads, lanes, 1},
-            {wideState ? 128u : metal::CommandGraph::kDefaultThreads, 1, 1});
+            std::move(bindings), params, {shape.valueHeads, lanes, 1}, {wideState ? 128u : 32 * simdgroups, 1, 1});
   if (!prepare) return {};
   return {buffers.hidden, input};
+}
+
+uint32_t GDN::decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
+                               uint32_t ownCoreSimdgroups) noexcept {
+  return uint64_t{shape.valueHeads} * lanes <= cores ? ownCoreSimdgroups : 8;
 }
 
 void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,

@@ -25,6 +25,33 @@ BudgetValidationStatus failure(BudgetErrorCode code, std::string message,
   return {false, code, std::move(message), std::move(breakdown)};
 }
 
+// The bytes one request's KV capacity is planned in: the budget less a
+// lane's state and continuation, the cached states' room and a spill-capable target's hold.
+uint64_t oneRequestKvBytes(const EngineMemoryBreakdown &budget, const KvSpillPlan &spill) noexcept {
+  const uint64_t state = budget.laneStateBytes + budget.continuationStateBytes;
+  const uint64_t room = saturatingSubtract(budget.dynamicBudgetBytes, state);
+  return saturatingSubtract(saturatingSubtract(room, budget.cachedStatesBytes), spill.heldBytes());
+}
+
+// The pages `roomBytes` hold one request in whole extents of the pool a plan
+// of `budgetBytes` takes, and no more than the pool of any larger budget, of
+// extents that may leave more of the room over, holds with as many bytes
+// more: each page more of budget at its fewest bytes, until the room passes
+// the fewest held by the largest extent. The plan's pool holds an extent.
+uint64_t kvPagesHeld(const kv::Layout &layout, uint64_t budgetBytes, uint64_t roomBytes,
+                     uint32_t floorBlocks) noexcept {
+  constexpr uint64_t most = std::numeric_limits<uint32_t>::max();
+  const auto pagesIn = [&](uint64_t bytes) { return std::min(kvPagesWithin(layout, bytes, floorBlocks, 1), most); };
+  uint64_t held = std::numeric_limits<uint64_t>::max();
+  for (uint64_t budget = pagesIn(budgetBytes);; ++budget) {
+    const uint64_t more = saturatingSubtract(kvPagesCost(layout, budget, floorBlocks), budgetBytes);
+    const uint64_t pages = pagesIn(roomBytes + more);
+    held = std::min(held, layout.capacityPages(pages, layout.extentPagesFor(budget)));
+    if (!held || budget == most || pages >= held + layout.maximumExtentPages())
+      return held;
+  }
+}
+
 std::string_view budgetErrorCodeName(BudgetErrorCode code) {
   switch (code) {
   case BudgetErrorCode::None: return "none";
@@ -182,20 +209,7 @@ std::optional<uint64_t> minimumRequiredBytes(uint64_t fixedBytes,
 }
 
 uint64_t kvCapacityPagesFor(const kv::Layout &layout, uint64_t pages) noexcept {
-  const uint32_t extentPages = layout.extentPagesFor(pages);
-  return extentPages ? pages - pages % extentPages : 0;
-}
-
-uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) noexcept {
-  if (!layout.windowUnitPages())
-    return 0;
-  const uint32_t command =
-      commandPages ? commandPages : model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
-  return layout.windowPages() + command + 1;
-}
-
-uint64_t kvBlockPages(const kv::Layout &layout, uint64_t blocks, uint32_t floorBlocks) noexcept {
-  return blocks + uint64_t{layout.windowUnitPages()} * std::min<uint64_t>(blocks, floorBlocks);
+  return layout.capacityPages(pages);
 }
 
 uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept {
@@ -370,15 +384,24 @@ SpillGeometry EngineMemoryPlan::spillGeometry() const noexcept {
           .groupPages = spill.groupPages};
 }
 
-uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes) const noexcept {
+uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone) const noexcept {
   const kv::Layout &layout = model_.targetKvLayout;
-  const uint64_t beside = breakdown_.laneStateBytes + (model_.spill.enabled ? model_.spill.heldBytes() : 0);
+  const uint64_t beside = breakdown_.laneStateBytes + breakdown_.continuationStateBytes + model_.spill.heldBytes();
   const uint32_t floorBlocks = kvWindowFloorBlocks(layout, model_.commandPages);
-  const uint64_t pages = std::min<uint64_t>(
-      kvPagesWithin(layout, saturatingSubtract(breakdown_.dynamicBudgetBytes, beside + besideBytes), floorBlocks, 1),
-      std::numeric_limits<uint32_t>::max());
-  return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, kvCapacityPagesFor(layout, pages), floorBlocks),
+  const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes + (lone ? breakdown_.hostHeldBackBytes : 0),
+                                           beside + besideBytes);
+  const uint64_t held = kvPagesHeld(layout, oneRequestKvBytes(breakdown_, model_.spill), room, floorBlocks);
+  return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, held, floorBlocks),
                             model::ExecutionLimits::speculativeScratchTokens);
+}
+
+EngineMemoryPlan::Warmup EngineMemoryPlan::warmup(uint32_t runwayPages) const noexcept {
+  const uint64_t lane = breakdown_.laneStateBytes, restore = model_.footprint.restoreStateBytes;
+  const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes,
+                                           uint64_t{runwayPages} * breakdown_.kvPageBytes + model_.spill.heldBytes());
+  const bool restores = room >= lane + restore;
+  const uint64_t widths = (room - (restores ? restore : 0)) / lane;
+  return {static_cast<uint32_t>(std::min<uint64_t>(breakdown_.maximumBatchWidth, widths)), restores};
 }
 
 uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcept {
@@ -396,8 +419,7 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     const uint64_t resident = residentTokensBeside(besideBytes);
     if (!spill.enabled || servedTokens <= budget.contextBounds.resident)
       return resident;
-    const uint64_t room = saturatingSubtract(budget.dynamicBudgetBytes, budget.laneStateBytes + budget.cachedStatesBytes +
-                                                                            spill.heldBytes() + besideBytes);
+    const uint64_t room = saturatingSubtract(oneRequestKvBytes(budget, spill), besideBytes);
     uint64_t low = 0, high = std::min(model_.maximumContextTokens, spill.diskTokens);
     while (low < high) {
       const uint64_t middle = high - (high - low) / 2;
@@ -528,11 +550,20 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.kvIndexPageBytes = model.targetKvLayout.indexBytesPerModelPage();
   breakdown.kvSpill = model.spill;
   const kv::Layout &kvLayout = model.targetKvLayout;
-  // Match a lone start's admission, holding one continuation, streamed
-  // cached states and the spill runway beside the live lane.
-  const uint64_t availableForOneRequestKv = saturatingSubtract(
-      saturatingSubtract(breakdown.dynamicBudgetBytes, requestStateBytes),
-      breakdown.cachedStatesBytes + (model.spill.enabled ? model.spill.heldBytes() : 0));
+  // Page ids stay 32-bit. One request's KV capacity is the whole extents of
+  // the size that leaves the fewest of the budget's pages, priced one by one,
+  // unused (kvPagesWithin). They are what the budget leaves beside its lane's
+  // state and what a spill-capable target holds from its start
+  // (KvSpillPlan::heldBytes), as a lone start's claim counts them
+  // (Engine::residentRoom), so that the context advertised is one a lone
+  // start takes. Beside the state alone, a Qwen3.8-Flash-Next start that can
+  // spill advertised an extent more than a lone start could take wherever
+  // the room past its last extent was less than its 6,881,280 bytes of Index
+  // runway and tables. The room a streamed plan sets aside for cached states
+  // stays theirs: the K/V reaches its capacity with them held.
+  const uint64_t availableForOneRequestKv = oneRequestKvBytes(breakdown, model.spill);
+  // A windowed layout's request holds whole only its lane's window and the
+  // blocks its command writes; past them its blocks' base pages.
   const uint32_t floorBlocks = kvWindowFloorBlocks(kvLayout, model.commandPages);
   breakdown.kvWindowFloorPages = floorBlocks * kvLayout.windowUnitPages();
   const uint64_t budgetPages = std::min<uint64_t>(kvPagesWithin(kvLayout, availableForOneRequestKv, floorBlocks, 1),
@@ -551,12 +582,14 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
                                   std::move(breakdown))};
   }
   const KvSpillPlan &spill = model.spill;
+  // Arenas that gave sharded selection's scratch back serve 128K: memory bounds it (ContextBounds), not the window.
+  const uint32_t cap = model.footprint.runtime.contextCapTokens;
   breakdown.contextBounds = {
       .window = model.maximumContextTokens,
       .resident = static_cast<uint32_t>(std::min<uint64_t>(
-          model.maximumContextTokens,
+          std::min(model.maximumContextTokens, cap),
           saturatingSubtract(breakdown.kvCapacityTokens, model::ExecutionLimits::speculativeScratchTokens))),
-      .spilled = spill.memoryTokens,
+      .spilled = std::min(spill.memoryTokens, cap),
       .disk = spill.diskTokens};
   if (!breakdown.kvExtentPages ||
       breakdown.dynamicBudgetBytes < breakdown.minimumDynamicBytes) {

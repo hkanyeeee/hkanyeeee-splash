@@ -138,6 +138,14 @@ void checkMoe(splash::ops::MoeWorkspace workspace, splash::ops::MoeShape shape, 
 
 void moe() {
   using namespace splash::ops;
+  // Apple7/8 have separate 8- and 32-row MMA passes, no chained or 16-row MMA kernel.
+  MoeShape mixed{2048, 256, 8, 512};
+  const auto mma = MoE::plan(mixed, 8, {.expertTile = MoeExpertTile::M8, .simdgroupMma = true, .chainedPasses = true});
+  require(!mma.narrow() && !mma.configuration().chainedPasses && mma.workspace().tileCountBytes == sizeof(MoeTileCount),
+          "MMA passes planned a chained dispatch or narrow input");
+  mixed.trellisExperts = true;
+  const auto trellis = MoE::plan(mixed, 8, {.expertTile = MoeExpertTile::M16, .simdgroupMma = true, .narrowRows = 0});
+  require(trellis.tileRows() == 32, "mixed trellis plan selected an unavailable affine MMA tile");
   // Flint's: two ungated shared slices behind a sigmoid router.
   constexpr MoeShape kSlices{.hiddenSize = 2048,
                              .experts = 256,
@@ -171,6 +179,23 @@ void moe() {
     }
     rejects([&] { (void)MoE::plan(shape, 8, {.expertTile = MoeExpertTile::M8, .narrowRows = MOE_NARROW_ROWS + 1}); },
             "invalid MoE narrow rows", "a narrow step past the in-place matmul's rows was planned");
+    // Chained passes' counters follow the tile count: a word for each tile's
+    // gate/up arrivals and one for each of its down column tiles; their
+    // kernels run the decode tiles alone, both passes in one K partition count.
+    for (const MoeExpertTile tile : {MoeExpertTile::M8, MoeExpertTile::M16, MoeExpertTile::M32}) {
+      const MoePlan plan = MoE::plan(shape, 64, {.expertTile = tile, .chainedPasses = true});
+      require(plan.workspace().tileCountBytes ==
+                  sizeof(MoeTileCount) + uint64_t{plan.maximumTiles()} * (1 + shape.hiddenSize / 64) * sizeof(uint32_t),
+              "chained MoE passes' counters changed from baseline");
+    }
+    rejects([&] {
+      (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .int8Passes = true, .chainedPasses = true});
+    }, "invalid MoE chained passes", "chained int8 passes were planned");
+    rejects([&] {
+      (void)MoE::plan(shape, 8,
+                      {.expertTile = MoeExpertTile::M8, .gateUpPartitions = 2, .downPartitions = 1,
+                       .chainedPasses = true});
+    }, "invalid MoE chained passes", "chained passes of two K partition counts were planned");
     for (const uint32_t rows : {0U, SPLASH_PREFILL_TOKEN_BUDGET + 1})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");
