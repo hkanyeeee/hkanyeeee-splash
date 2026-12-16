@@ -98,9 +98,10 @@ struct DFlashDraftLayout final {
   // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
+  DraftWindowFormat windowFormat = DraftWindowFormat::Q4;
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
-    return {layers, kvHeads, attentionHeadDimension, hiddenSize};
+    return {layers, kvHeads, attentionHeadDimension, hiddenSize, windowFormat};
   }
   [[nodiscard]] constexpr std::span<const uint32_t> targetLayerIds() const noexcept {
     return {targetLayers.data(), targetLayerCount};
@@ -262,13 +263,13 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, DraftCheckpointLoader &file
                        DFlashDraftLayout layout);
 
 // A draft decode step (DFlashDraft::step): each lane's cache length and its
-// tree, which grows from its anchor, and the one vocabulary the step proposes
-// from, whose columns its head writes (DFlashDraft::addHead) and its
-// selection reads (addSelection).
+// tree, which grows from its anchor. The head writes one vocabulary for
+// the batch. Each lane selects from the columns it would have used alone.
 struct DFlashDraftStep final {
   std::span<const uint32_t> cacheLengths;
   std::span<const ops::DraftTreeLane> lanes;
   ops::DraftVocabulary vocabulary;
+  std::array<ops::DraftVocabulary, ExecutionLimits::maximumBatchWidth> laneVocabularies{};
 };
 
 // Builds the draft layer graph and its proposal selection

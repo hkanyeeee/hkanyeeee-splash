@@ -506,8 +506,7 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
   if (fullBlocks < active.cachedBlocks.size())
     throw std::logic_error("committed KV history moved backwards");
   uint32_t swappedTokens = 0;
-  // One window buffer for the whole publish: insert() copies it, and the
-  // replacePage branch below reads it, both before the next refill.
+  // Reuse the window buffer after insert and any page replacement.
   std::vector<uint32_t> writerWindow;
   while (active.cachedBlocks.size() < fullBlocks) {
     const uint32_t logical = static_cast<uint32_t>(active.cachedBlocks.size());
@@ -519,7 +518,8 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
         kv_.insert(parent, exactTokens.subspan(begin, KvCache::pageTokens), active.pages[logical],
                    blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt), writerWindow);
     const uint32_t writerPage = active.pages[logical];
-    const bool replacePage = inserted.physicalPage != writerPage;
+    const bool replacePage = inserted.physicalPage != writerPage &&
+        (active.mode == KvMode::Spill || !samePage_ || samePage_(writerPage, inserted.physicalPage));
     if (replacePage)
       holdBlock(active, logical, inserted.id);
     kv_.retainActive(inserted.id);

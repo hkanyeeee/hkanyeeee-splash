@@ -76,7 +76,9 @@ private:
     Qwen4LaneBlocks laneBlocks{};
     std::span<const uint32_t> indexOffsets{};
     bool singleStep = false;
-    uint32_t rangeFirst = 0;
+    // The previous FFN's actual output view. The last layer runs ungrouped
+    // even when the FFN feeding it wrote grouped hidden rows.
+    metal::MetalBuffer pendingBranch{};
     uint32_t rangeEnd = 0;
   };
   // The family's prefill layers. The streams start as the embedding's rows;
@@ -96,23 +98,18 @@ private:
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
   // A step's mix of the streams through `hyper` into `output` and, when it
-  // injects, the injection weights into the step's scratch; with `combines`,
-  // its norm first adds the block output before it (the step's branch, by the
+  // injects, the injection weights into the step's scratch; with `branch`,
+  // its norm first adds the block output before it (by the
   // injection weights before it) into the streams. Its projections read the
   // tables its norm and low step write as their plans take them, its down
   // projection applying the low step itself where it can, and with `next`,
   // the projection that reads `output` first takes the table the mix writes
   // (the returned input).
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
-                            bool combines, const ops::Projection *next = nullptr) const;
-  // Whether layer application `index`'s FFN output joins the streams in the
-  // norm of the mix after it (addMix's `combines`), as a mixer's always does,
-  // rather than in a combine of its own: in a decode step or a single-chunk
-  // prefill within the same layer range (or ending at the last layer), unless
-  // something reads the streams before that mix (the next application's PLE
-  // gate or loop steps, the draft's capture of the layer's stream mean). A
-  // multi-chunk prefill group's chunks share the branch (Qwen4Steps), which
-  // the next chunk's experts overwrite before the layer after reads it.
+                            metal::MetalBuffer branch, const ops::Projection *next = nullptr) const;
+  // Defer only within this layer range, with no intervening stream reader.
+  // In a multi-chunk command only grouped MoE keeps a distinct output per
+  // chunk. The ordinary branch is shared and the next chunk overwrites it.
   [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
   // The QSA of the attention layer the step reaches next: the indexer's
   // projections of the step's rows; a prompt sequence's blocks its rows

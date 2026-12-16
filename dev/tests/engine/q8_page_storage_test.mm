@@ -283,6 +283,13 @@ void indexPagesHoldOnlyTheirIndex(metal::MetalBackend &backend, MemoryGovernor &
         };
         fill(storage.spans(2), std::byte{0x11});
         fill(storage.spans(3), std::byte{0x33});
+        require(!storage.sameFullPage(2, 3) && !storage.sameFullPage(2, extent + 2),
+                "different pages or an index alone matched");
+        storage.copyPages(std::array{kv::PageCopy{2, 3}});
+        require(storage.sameFullPage(2, 3), "an exact copy did not match");
+        storage.indexSpans(3).back().back() ^= std::byte{1};
+        require(!storage.sameFullPage(2, 3), "a changed pooled key matched");
+        fill(storage.spans(3), std::byte{0x33});
         fill(storage.spans(extent + 3), std::byte{0x44});
         storage.copyPages(std::array{kv::PageCopy{2, extent + 2}});
         storage.copyPages(std::array{kv::PageCopy{extent + 2, 3}});

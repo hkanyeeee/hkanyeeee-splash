@@ -43,6 +43,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/NgramEmbedding.h"
+#include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
 
@@ -505,6 +506,49 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
                       std::to_string(hidden));
   check(countersZero(norms), "hyper norm combining the block output: counters at zero at hidden " +
                                  std::to_string(hidden));
+}
+
+// Exercise the M2 staged kernel with the previous weights in the same buffer
+// as the new weights. Repeat so that a late read of an overwritten weight is
+// visible in the next mix as well.
+void stagedCombineTest(MetalBackend &backend, bool exact) {
+  using Mode = ops::HyperNormMode;
+  const auto mode = [](uint32_t family, uint32_t cores, uint32_t hidden, uint32_t rows) {
+    return ops::HyperConnection::normMode(hidden, rows, ops::KernelCalibration::of(
+        {.appleGpuFamily = family, .gpuCoreCount = cores}));
+  };
+  check(mode(7, 32, 2048, 16) == Mode::Staged && mode(8, 38, 2048, 16) == Mode::Staged &&
+            mode(8, 30, 2560, 16) == Mode::Staged && mode(9, 30, 2048, 16) == Mode::Standard &&
+            mode(8, 30, 2048, 23) == Mode::Standard,
+        "hyper staged combine: other devices, widths and larger rows keep their plans");
+  const auto &device = backend.capabilities();
+  if (device.appleGpuFamily != 8 || device.gpuCoreCount != 30) return;
+  constexpr ops::HyperShape shape{2048, kStreams, 256};
+  constexpr uint32_t width = shape.width();
+  std::mt19937 rng(42);
+  const NormWeights norm{upload(backend, randoms(rng, width, 0.8f)), true};
+  const auto inject = upload(backend, randoms(rng, kStreams * width, 0.02f));
+  const auto branch = upload(backend, bf16s(randoms(rng, 22 * shape.hidden, 0.3f)));
+  bool ok = true;
+  for (uint32_t rows = 1; rows <= 22; ++rows) {
+    const auto selected = mode(8, 30, shape.hidden, rows);
+    const bool fused = rows < 8 || rows > 10;
+    const auto x = randoms(rng, rows * width, 1.5f), w = randoms(rng, rows * kStreams, 1.0f);
+    const MetalBuffer state[]{upload(backend, x), upload(backend, x)};
+    const MetalBuffer weights[]{upload(backend, w), upload(backend, w)};
+    const MetalBuffer out[]{scratch(backend, rows * width * 2), scratch(backend, rows * width * 2)};
+    CommandGraph graph;
+    for (uint32_t repeat = 0; repeat < 4; ++repeat)
+      for (uint32_t path : {0u, 1u})
+        ops::HyperConnection::addNorm(graph, state[path], norm, inject, out[path], weights[path], shape, rows,
+                                      branch, {}, 1, path ? selected : Mode::Staged);
+    run(backend, graph);
+    ok &= graph.dispatches().size() == 4 * (fused ? 3 : 4) &&
+          sameValues(exact, state[0], state[1], rows * width * 4, true) &&
+          sameValues(exact, out[0], out[1], rows * width * 2) &&
+          sameValues(exact, weights[0], weights[1], rows * kStreams * 4, true);
+  }
+  check(ok, "hyper staged combine: M2 dispatches, streams, rows and weights at 1 through 22 rows");
 }
 
 // A mix's down projection that applies the low step as its epilogue
@@ -2447,6 +2491,71 @@ void qsaSelectRefusesNarrowScratch(MetalBackend &backend) {
         "QSA select refuses scores or bitmaps narrower than its rows' history");
 }
 
+// Compare every written word to a CPU ranking, including the causal tail.
+// Poison later scores, bitmap padding and the rows outside the batch.
+void qsaTiledRankTest(MetalBackend &backend) {
+  constexpr uint32_t top = 512, offset = 5;
+  std::mt19937 rng(111);
+  for (const uint32_t blocks : {573u, 1024u, 8193u, 32768u}) {
+    const uint32_t rows = blocks == 32768 ? 24 : 256;
+    const uint32_t first = 4 * blocks - rows - offset, stride = blocks + 1, words = blocks / 32 + 3;
+    const BlockIndexerSequenceParams params{.first_position = first, .rows = rows, .row_offset = offset,
+                                            .top_blocks = top, .mask_words = words, .score_stride = stride};
+    std::vector<float> scores(uint64_t{rows} * stride + 1, 1e30f);
+    std::vector<uint32_t> poison((offset + rows + 1) * words, kQsaPoison), expected = poison;
+    for (uint32_t row = 0; row < rows; ++row) {
+      const uint32_t complete = (first + offset + row + 1) / 4;
+      float *s = scores.data() + 1 + row * stride;
+      for (uint32_t block = 0; block < complete; ++block) {
+        switch (row % 5) {
+        case 0: s[block] = 0; break;
+        case 1: s[block] = float(rng() % 16); break;
+        case 2: s[block] = 1.0f + float(rng() % 128) * 0x1p-23f; break;
+        case 3: s[block] = block + top >= complete ? 2.0f : 0.0f; break;
+        default: s[block] = std::uniform_real_distribution<float>(0, 5)(rng); break;
+        }
+      }
+      std::vector<uint32_t> order(complete);
+      std::iota(order.begin(), order.end(), 0u);
+      const uint32_t take = std::min(complete, top);
+      std::partial_sort(order.begin(), order.begin() + take, order.end(), [&](uint32_t a, uint32_t b) {
+        return s[a] == s[b] ? a < b : s[a] > s[b];
+      });
+      auto *bits = expected.data() + (offset + row) * words;
+      std::fill_n(bits, (complete + BLOCK_INDEXER_TILE_SLACK) / 32 + 1, 0u);
+      for (uint32_t i = 0; i < take; ++i) bits[order[i] / 32] |= 1u << (order[i] % 32);
+      bits[complete / 32] |= 1u << (complete % 32);
+    }
+    const auto data = backend.view(upload(backend, scores), 4, uint64_t{rows} * stride * 4);
+    const auto mask = upload(backend, poison);
+    CommandGraph graph;
+    graph.add("block_indexer_select_tiled", {data, mask}, params, {rows, 1, 1},
+              {BLOCK_INDEXER_SELECT_TILE_THREADS, 1, 1});
+    run(backend, graph);
+    check(download<uint32_t>(mask, poison.size()) == expected,
+          "tiled QSA bitmap matches CPU top 512 at " + std::to_string(blocks) + " blocks");
+  }
+
+  // Only inspect the graph here. One full score batch, then a short one.
+  const auto buffer = scratch(backend, 256ULL * 32769 * 4);
+  const auto select = [&](uint32_t blocks, uint32_t budget, bool tiled, bool warm) {
+    CommandGraph graph;
+    if (warm) graph.prepareAlternates();
+    ops::BlockIndexer::addSelect(graph, buffer, buffer, 256, buffer,
+                                 {257, 4 * blocks - 257, buffer, 0, budget, 1026, blocks}, true, tiled);
+    std::vector<std::string> names;
+    for (const auto &dispatch : graph.dispatches()) names.push_back(dispatch.pipelineName);
+    return names;
+  };
+  const std::string score = "block_indexer_score", plain = "block_indexer_select", fast = plain + "_tiled";
+  const std::vector<std::string> original{score, plain, score, plain};
+  check(select(32768, top, true, false) == std::vector<std::string>{score, fast, score, plain} &&
+            select(32769, top, true, false) == original && select(1024, 256, true, false) == original &&
+            select(1024, top, false, false) == original &&
+            select(32769, top, true, true) == std::vector<std::string>{score, fast, plain, score, plain},
+        "tiled QSA dispatch boundaries and both warmup pipelines");
+}
+
 // Sharded tree selection (past ops::BlockIndexer::kShardedSelectBlocks
 // blocks of history) against the one-threadgroup-a-row selection over the
 // same scores, bitmap word for bitmap word and row mask for row mask, and
@@ -2936,18 +3045,24 @@ int main(int argc, const char *argv[]) {
     try {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
       const bool treeDispatch = argc == 3 && std::string_view(argv[2]) == "--qsa-tree-dispatch";
-      if (argc != 2 && !bitwise && !treeDispatch)
-        throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|--qsa-tree-dispatch]");
+      const bool normsOnly = argc == 3 && std::string_view(argv[2]) == "--hyper-norm";
+      const bool tiledOnly = argc == 3 && std::string_view(argv[2]) == "--qsa-tiled";
+      if (argc != 2 && !bitwise && !treeDispatch && !normsOnly && !tiledOnly)
+        throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|--qsa-tree-dispatch|--hyper-norm|--qsa-tiled]");
       MetalBackend backend(argv[1]);
-      if (!bitwise) checkQsaTreeScoreDispatch(backend);
+      if (tiledOnly || (!bitwise && !normsOnly && !treeDispatch)) qsaTiledRankTest(backend);
+      if (tiledOnly) return failures ? 1 : 0;
+      if (!bitwise && !normsOnly) checkQsaTreeScoreDispatch(backend);
       if (treeDispatch) return 0;
+      const bool exact = !std::getenv("MTL_SHADER_VALIDATION");
+      if (bitwise && !exact) throw std::runtime_error("bitwise runs without shader validation");
+      stagedCombineTest(backend, exact);
+      for (const uint32_t hidden : kNormWidths) {
+        hyperNormKernelsTest(backend, exact, hidden);
+        hyperCombineNormTest(backend, exact, hidden);
+      }
+      if (normsOnly) return failures ? 1 : 0;
       if (bitwise) {
-        // Uninstrumented: the norm's kernels alone, exact.
-        if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
-        for (const uint32_t hidden : kNormWidths) {
-          hyperNormKernelsTest(backend, true, hidden);
-          hyperCombineNormTest(backend, true, hidden);
-        }
         hyperLowTest(backend, true);
         hyperMixUpTest(backend, true);
         moeCombineVecTest(backend, true);
@@ -2955,11 +3070,7 @@ int main(int argc, const char *argv[]) {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
         hyperTableTest(backend);
-        for (const uint32_t hidden : kNormWidths) {
-          hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
-          hyperCombineNormTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
-          loopAdapterTest(backend, hidden);
-        }
+        for (const uint32_t hidden : kNormWidths) loopAdapterTest(backend, hidden);
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         hyperMixUpTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         moeCombineVecTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));

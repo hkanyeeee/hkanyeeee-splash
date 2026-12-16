@@ -117,7 +117,8 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
 }
 
 void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                             uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence, bool registerTile) {
+                             uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
+                             bool registerTile, bool tiledSelect) {
   BlockIndexerSequenceParams params = sequenceParams(sequence);
   if (!scoreRows || !sequence.topBlocks || !sequence.maskWords) throw std::invalid_argument("invalid indexer selection");
   const auto blocks = static_cast<uint32_t>(completeBlocks(sequence.firstPosition, sequence.rows));
@@ -139,8 +140,17 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
                (params.rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
               {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
     graph.specialize(std::array<uint32_t, 1>{static_cast<uint32_t>(registerTile)});
-    graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
-              {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
+    // A short batch has too few independent rows to hide the four scans.
+    // The longest-history warmup also prepares the other batch shape.
+    const bool eligible = tiledSelect && sequence.topBlocks == 512;
+    const bool tiled = eligible && params.rows >= 256 && blocks <= 32768;
+    const bool both = eligible && graph.preparesAlternates() && !offset;
+    if (tiled || both)
+      graph.add("block_indexer_select_tiled", {scores, mask}, params, {params.rows, 1, 1},
+                {BLOCK_INDEXER_SELECT_TILE_THREADS, 1, 1});
+    if (!tiled || both)
+      graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
+                {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
   }
 }
 

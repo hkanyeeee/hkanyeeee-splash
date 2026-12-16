@@ -340,20 +340,23 @@ inline void hyper_norm_stream_rows(device float *streams, device const float *no
   HYPER_NORM_KERNEL_PAIR(hyper_connection_norm, hidden, false)                                                  \
   HYPER_NORM_KERNEL_PAIR(hyper_connection_combine_norm, hidden, true)
 
-#define HYPER_NORM_STAGED(hidden)                                                                             \
+#define HYPER_STAGED_KERNEL(name, hidden, combines)                                                           \
   [[max_total_threads_per_threadgroup(HYPER_CONNECTION_NORM_QUARTER_THREADS)]]                                  \
-  kernel void hyper_connection_norm_staged_##hidden(                                                           \
+  kernel void name##_##hidden(                                                                                 \
       HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                   \
       uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],               \
       uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {             \
     threadgroup float scratch[kStreams * kSimdgroups];                                                        \
     threadgroup float scales[kStreams];                                                                      \
     threadgroup float staged[kStagedStreams * hidden];                                                        \
-    hyper_norm_quarter_row<hidden, false, true>(streams, norm, inject, normalized, weights, branch, p, row, thread_id,         \
-                                        lane, simdgroup, scratch, scales, staged);                            \
+    hyper_norm_quarter_row<hidden, combines, true>(streams, norm, inject, normalized, weights, branch, p, row, \
+                                                   thread_id, lane, simdgroup, scratch, scales, staged);       \
   }
+#define HYPER_NORM_STAGED(hidden) HYPER_STAGED_KERNEL(hyper_connection_norm_staged, hidden, false)
 HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_STAGED)
+HYPER_STAGED_KERNEL(hyper_connection_combine_norm_staged, 2048, true)
 #undef HYPER_NORM_STAGED
+#undef HYPER_STAGED_KERNEL
 HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_KERNELS)
 
 #undef HYPER_NORM_KERNELS

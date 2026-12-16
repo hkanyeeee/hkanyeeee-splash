@@ -6,6 +6,7 @@
 #include <cstring>
 #include <algorithm>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -143,6 +144,28 @@ GdnParityBuffers cellViews(metal::MetalBackend &backend, metal::MetalBuffer base
 }
 
 } // namespace
+
+std::string CompositeStateLayout::cacheFormatToken() const {
+  // Preserve existing cache keys. Only an exact recurrent snapshot depends
+  // on the running GDN format. The draft window has its own precision.
+  std::ostringstream out;
+  out << "gdn " << target.layers << ' ' << target.convolutionHistory << ' ' << target.convolutionChannels << ' '
+      << target.recurrentGroups << ' ' << target.recurrentRows << ' ' << target.recurrentColumns;
+  if (target.layers) {
+    if (target.cachedCodes)
+      out << " codes int8 block " << SPLASH_STATE_CODEC_BLOCK << " bf16";
+    else
+      out << " exact " << ops::formatName(target.format);
+  }
+  if (target.auxiliaryBytes) out << " auxiliary " << target.auxiliaryBytes;
+  out << "\ndraft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
+      << SPLASH_DRAFT_SLIDING_WINDOW << "\ncontext " << draft.contextWidth;
+  if (draft.windowFormat == DraftWindowFormat::BFloat16)
+    out << " bf16\n";
+  else
+    out << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
+  return out.str();
+}
 
 GdnParityBuffers gdnCellBuffers(metal::MetalBackend &backend, metal::MetalBuffer base, const GdnStateLayout &layout) {
   return cellViews(backend, std::move(base), layout, layout.recurrentLayerBytes());

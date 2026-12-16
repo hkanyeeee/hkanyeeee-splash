@@ -246,7 +246,7 @@ uint32_t LinearPlan::storageRows() const noexcept {
   if (config_.tile == LinearTile::GgufColumn) return workload_.rows;
   if (config_.tile == LinearTile::GgufMatrix) return matrixStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
-  if (config_.tile == LinearTile::GgufPrefill && config_.mmaPrefill) return (workload_.rows + 63) / 64 * 64;
+  if (config_.tile == LinearTile::GgufPrefill && config_.mmaPrefill) return mmaPrefillStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8)
     return (workload_.rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   return stagedStorageRows(workload_.rows, config_.sixteenRows, config_.decodeInt8);

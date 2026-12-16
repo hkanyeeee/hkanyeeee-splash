@@ -1132,6 +1132,37 @@ void recordPrefills(Executor &model, RanRows &commands) {
   };
 }
 
+void testPromptReplaySplit() {
+  for (const bool split : {false, true}) {
+    test::TestKvStorage storage(512, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache cache(pool, nullptr, nullptr);
+    Executor model;
+    RanRows commands;
+    recordPrefills(model, commands);
+    Events events;
+    engine::Engine engine(test::engineConfig({.splitPromptReplay = split}), cache, model, events);
+    guardReleases(storage, engine);
+    // The seven generation tokens push the replay point back past 128.
+    for (uint64_t id : {1, 2}) {
+      auto turn = request(id, std::vector<uint32_t>(130, 7));
+      turn.generationPromptTokens = 7;
+      engine.submit(std::move(turn));
+      runUntilIdle(engine);
+    }
+    const RanRows expected = split ? RanRows{{{1, 96}}, {{1, 34}}, {{2, 34}}}
+                                   : RanRows{{{1, 130}}, {{2, 34}}};
+    require(commands == expected && events.completedCount == 2,
+            "cold prefill or cache hit used the wrong replay boundary");
+    // No complete page precedes the generation prompt.
+    commands.clear();
+    engine.submit(request(3, std::vector<uint32_t>(32, 8)));
+    runUntilIdle(engine);
+    require(commands == RanRows{{{3, 32}}} && engine.snapshot().captureCuts == (split ? 1u : 0u),
+            "a replay split cut a prompt with no reusable page or cut the same boundary twice");
+  }
+}
+
 // A capture refused at a boundary inside a lane's command cuts the command there
 // (LaneShape::rowCap), and the next command goes on from the boundary: a group of
 // 7000 rows crosses its checkpoint at 4096, which the model refuses.
@@ -1634,6 +1665,7 @@ std::span<const test::TestCase> commandsTests() {
       {"testAnEndedLaneLeavesAStartResident", testAnEndedLaneLeavesAStartResident},
       {"testShortTurnsBetweenStreamedGroups", testShortTurnsBetweenStreamedGroups},
       {"testALaneJoinsWithTheRowsThatSpareItACommand", testALaneJoinsWithTheRowsThatSpareItACommand},
+      {"testPromptReplaySplit", testPromptReplaySplit},
       {"testACaptureCutReplansWithARowCap", testACaptureCutReplansWithARowCap},
       {"testARowCapEndsWithItsTick", testARowCapEndsWithItsTick},
       {"testAPartialAdmissionReplansWithoutTheDeniedLane", testAPartialAdmissionReplansWithoutTheDeniedLane},

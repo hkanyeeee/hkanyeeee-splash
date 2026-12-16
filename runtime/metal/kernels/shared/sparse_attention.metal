@@ -25,6 +25,70 @@ inline uint splash_history_word_bits(uint blocks, uint w) {
   return remaining >= 32 ? ~0u : (1u << remaining) - 1u;
 }
 
+constant uint kCompactTreeLists [[function_constant(0)]];
+constant constexpr uint kTreeListThreads = SPLASH_ATTENTION_TREE_LIST_THREADS;
+
+inline uint splash_list_word(device uint *list, uint stride, uint before, uint w, uint any,
+                             thread const uint *row_bits) {
+  while (any) {
+    const uint b = ctz(any);
+    any &= any - 1;
+    uint entry = (w * 32 + b) << SPLASH_ATTENTION_BLOCK_ROW_BITS;
+#pragma unroll
+    for (uint r = 0; r < SPLASH_ATTENTION_BLOCK_ROW_BITS; ++r)
+      entry |= (row_bits[r] >> b & 1u) << r;
+    if (before < stride)
+      list[before] = entry;
+    ++before;
+  }
+  return before;
+}
+
+// A verify step has few tiles. Scan consecutive words together, retaining
+// their row bits through the prefix sum. For short histories several
+// threads share a word, each listing a disjoint range of its bits.
+inline uint splash_tree_list(device const uint *bits, uint mask_words, uint rows, uint blocks, uint words,
+                             device uint *list, uint stride, threadgroup uint *simd_counts,
+                             uint tid, uint lane, uint sg) {
+  constexpr uint threads = kTreeListThreads, rowBits = SPLASH_ATTENTION_BLOCK_ROW_BITS;
+  static_assert(threads % 32 == 0 && threads <= 1024, "one SIMD lane per group total");
+  const uint shift = words <= threads / 8 ? 3u : words <= threads / 4 ? 2u : words <= threads / 2 ? 1u : 0u;
+  const uint slices = 1u << shift, width = 32u >> shift;
+  const uint slice_mask = (~0u >> (32 - width)) << ((tid & (slices - 1)) * width);
+  uint base = 0;
+  for (uint i = 0; i < words * slices; i += threads) {
+    const uint w = (i + tid) >> shift;
+    uint row_bits[rowBits];
+    uint any = 0;
+#pragma unroll
+    for (uint r = 0; r < rowBits; ++r) {
+      row_bits[r] = r < rows && w < words ? bits[ulong(r) * mask_words + w] : 0u;
+      any |= row_bits[r];
+    }
+    any &= slice_mask & splash_history_word_bits(blocks, w);
+    const uint attended = popcount(any);
+    const uint inclusive = simd_prefix_inclusive_sum(attended);
+    if (lane == 31) simd_counts[sg] = inclusive;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Every SIMD group scans the same totals, so it also knows the next
+    // round's starting offset without a device counter.
+    const uint count = lane < threads / 32 ? simd_counts[lane] : 0;
+    const uint scan = simd_prefix_exclusive_sum(count);
+    const uint before = base + simd_shuffle(scan, ushort(sg)) + inclusive - attended;
+    base += simd_sum(count);
+    if (rows == 1) {
+      // Every set bit belongs to the only row of this tile.
+      uint pos = before;
+      for (uint rest = any; rest; rest &= rest - 1, ++pos)
+        if (pos < stride) list[pos] = ((w * 32 + ctz(rest)) << rowBits) | 1u;
+    } else {
+      splash_list_word(list, stride, before, w, any, row_bits);
+    }
+    if (i + threads < words * slices) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  return min(base, stride);
+}
+
 kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
                                   device uint *lists [[buffer(1)]],
                                   device uint *counts [[buffer(2)]],
@@ -34,7 +98,7 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
                                   uint tid [[thread_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint simd_counts[kBlockListThreads / 32];
+  threadgroup uint simd_counts[kTreeListThreads / 32];
   if (group.y >= min(p.sequences, uint(SPLASH_MAXIMUM_BATCH_WIDTH)))
     return;
   const SplashAttentionBlockListSequence s = p.sequence[group.y];
@@ -53,9 +117,16 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
   const uint rows = min(p.tile_rows, sequence_rows - first_row);
   const uint blocks = splash_sparse_history_blocks(s.first_position + first_row, rows);
   const uint words = min((blocks + 31) / 32, p.mask_words);
+  device const uint *bits = mask + (ulong(entry.first) + first_row) * p.mask_words;
+  device uint *list = lists + ulong(s.list + tile) * p.stride;
+  if (is_function_constant_defined(kCompactTreeLists) && kCompactTreeLists) {
+    const uint count = splash_tree_list(bits, p.mask_words, rows, blocks, words, list, p.stride, simd_counts,
+                                        tid, lane, sg);
+    if (!tid) counts[s.list + tile] = count;
+    return;
+  }
   const uint per = (words + kBlockListThreads - 1) / kBlockListThreads;
   const uint w0 = min(tid * per, words), w1 = min(w0 + per, words);
-  device const uint *bits = mask + (ulong(entry.first) + first_row) * p.mask_words;
   // A tile's rows, unrolled over an entry's row bits, so that each row's word
   // stays in a register; a short last tile's missing rows read as zero.
   constexpr uint RowBits = SPLASH_ATTENTION_BLOCK_ROW_BITS;
@@ -74,7 +145,6 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
   uint before = inclusive - attended;
   for (uint g = 0; g < sg; ++g)
     before += simd_counts[g];
-  device uint *list = lists + ulong(s.list + tile) * p.stride;
   for (uint w = w0; w < w1; ++w) {
     uint row_bits[RowBits];
     uint any = 0;
@@ -84,17 +154,7 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
       any |= row_bits[r];
     }
     any &= splash_history_word_bits(blocks, w);
-    while (any) {
-      const uint b = ctz(any);
-      any &= any - 1;
-      uint entry = (w * 32 + b) << SPLASH_ATTENTION_BLOCK_ROW_BITS;
-#pragma unroll
-      for (uint r = 0; r < RowBits; ++r)
-        entry |= (row_bits[r] >> b & 1u) << r;
-      if (before < p.stride)
-        list[before] = entry;
-      ++before;
-    }
+    before = splash_list_word(list, p.stride, before, w, any, row_bits);
   }
   if (tid == kBlockListThreads - 1)
     counts[s.list + tile] = min(before, p.stride);

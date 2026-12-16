@@ -145,7 +145,8 @@ struct BlockIndexer final {
   // and, from them, their bitmaps, in batches of the score scratch's
   // scoreRows rows.
   static void addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence, bool registerTile = false);
+                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
+                        bool registerTile = false, bool tiledSelect = false);
   // A verify step's pool: each of its rows that completes a block pools it
   // from its path into its block key (bf16 rows of BLOCK_INDEXER_DIMENSION,
   // a row per row of the step); none goes into the index.

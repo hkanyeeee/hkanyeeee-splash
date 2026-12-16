@@ -134,19 +134,18 @@ MetalBuffer filled(MetalBackend &backend, uint64_t bytes, uint8_t value) {
   return buffer;
 }
 
-// The lane counts a batch's sections run at: every count up to the default's
-// four, as before, and the most. A lane's work is its own at every count, so
-// the counts between show nothing the most does not.
-constexpr std::array<uint32_t, SPLASH_DEFAULT_LANES + 1> kLaneCounts{1, 2, 3, 4, kLanes};
+// Cover one through four lanes and the compiled maximum independently
+// of the server's configured default.
+constexpr uint32_t kLaneCounts[]{1, 2, 3, 4, kLanes};
 
 // The masks of `lanes` lanes a property of each lane is checked on, whatever
-// the other lanes do: every mask up to the default's four lanes; past them no
+// the other lanes do: every mask up to four lanes; past them no
 // lane, every lane, each lane alone, and alternate lanes, which set lanes on
 // both sides of the fourth.
 std::vector<uint32_t> laneMasks(uint32_t lanes) {
   const uint32_t all = (1U << lanes) - 1;
   std::vector<uint32_t> masks;
-  if (lanes <= SPLASH_DEFAULT_LANES) {
+  if (lanes <= 4) {
     for (uint32_t mask = 0; mask <= all; ++mask) masks.push_back(mask);
     return masks;
   }
@@ -818,7 +817,7 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
 void strictThinkingEnds(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, lanes = 4, close = 900, alsoEnds = 901;
   static_assert(kRows >= 4, "the lanes end their thinking inside their rows");
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, lanes);
   std::array<SamplingPolicy, lanes> policies{};
@@ -1727,7 +1726,7 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
 // each selection's rows are filled again.
 void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   const uint32_t excluded = vocabulary - 7;
   const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 16); };

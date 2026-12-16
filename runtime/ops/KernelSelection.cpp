@@ -263,8 +263,11 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
+  // A decode step can hold only 48 or 96 rows at some widths. Keep the
+  // staged kernel when the MMA prefill tile would overrun those buffers.
   if (w.rows > decodeTileRows(p, step) ||
-      (calibration.simdgroupMma && w.rows > 32 && !unit.floatOutput && w.epilogue != LinearEpilogue::GateUp))
+      (calibration.simdgroupMma && w.rows > 32 && !unit.floatOutput && w.epilogue != LinearEpilogue::GateUp &&
+       (step == StepKind::Prefill || mmaPrefillStorageRows(w.rows) <= stagedTileRows(w.rows))))
     return {.tile = LinearTile::GgufPrefill, .mmaPrefill = calibration.simdgroupMma};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // A plan of at most GGUF_COLUMN_ROWS rows runs the column tile, which reads

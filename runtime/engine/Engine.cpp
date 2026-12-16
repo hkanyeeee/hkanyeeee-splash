@@ -1051,11 +1051,11 @@ uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) const {
   if (producer.stateBoundaryCursor == producer.stateBoundaries.size() ||
       producer.stateBoundaries[producer.stateBoundaryCursor].tokens > end)
     return end;
-  uint32_t awaited = end;
+  // During initial prefill the last planned state is the prompt replay point.
+  uint32_t awaited = config_.splitPromptReplay && producer.replayTokens == producer.promptTokens
+                         ? std::min(end, producer.stateBoundaries.back().tokens) : end;
   for (const auto &[id, waiter] : requests_) {
-    // An unstarted request of the producer's priority starts once the states
-    // it waits for are published, resuming where its probe last found; one
-    // of a lower priority waits for the producer's priority to be done.
+    // Only same-priority waiters can start as soon as the prefix is published.
     if (waiter.lane || waiter.finalized || scheduler_.suspended(id) ||
         waiter.request.priority != producer.request.priority)
       continue;

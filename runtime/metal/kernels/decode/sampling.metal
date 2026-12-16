@@ -1135,9 +1135,19 @@ kernel void draft_select_top16_sharded(
   uint position = local / shards;
   uint shard = local % shards;
   ulong row_start = (ulong(batch) * Rows + position + 1) * params.stride;
-  uint shard_tokens = (vocabulary + shards - 1) / shards;
-  uint begin = min(shard * shard_tokens, vocabulary);
-  uint end = min(begin + shard_tokens, vocabulary);
+  // A smaller lane vocabulary leaves a gap in the shared head. Give
+  // its short trailing range (320 tokens on Qwen) the last shard so
+  // every shard still loads a contiguous range of columns.
+  const bool subset = params.skip_begin[batch] < params.skip_end[batch];
+  const uint prefix = subset ? params.skip_begin[batch] : vocabulary;
+  const uint parts = shards - uint(subset);
+  uint shard_tokens = (prefix + parts - 1) / parts;
+  uint begin = min(shard * shard_tokens, prefix);
+  uint end = min(begin + shard_tokens, prefix);
+  if (shard == parts) {
+    begin = params.skip_end[batch];
+    end = vocabulary;
+  }
   // Vector loads require 16-byte alignment. Handle the shard's unaligned head
   // and tail with scalar inserts; the logits binding must also be aligned.
   uint head = uint((VectorTokens - (row_start + begin) % VectorTokens) %

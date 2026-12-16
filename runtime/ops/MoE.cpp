@@ -156,6 +156,12 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
   return formats;
 }
 
+bool kquantColumns(const MoePlan &plan, const BlockMoeWeights &weights) {
+  return plan.configuration().simdgroupMma && plan.configuration().kquantColumns && plan.tileRows() == 8 &&
+         weights.gate.routed.formatId == GGUF_FMT_Q4K && weights.up.routed.formatId == GGUF_FMT_Q4K &&
+         weights.gate.shared.formatId == weights.up.shared.formatId;
+}
+
 // The expert passes over the grouped tiles `range` names (MOE_TILES_*), each
 // on the grid of those live tiles that the grouping wrote (MoeTileCount),
 // within the column tiles of `group` and maximumTiles(), the routed experts in
@@ -175,9 +181,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const MoeShape shape = plan.shape();
   const uint32_t tiles = plan.maximumTiles();
   const bool mma = plan.configuration().simdgroupMma;
-  const bool columns = mma && plan.configuration().kquantColumns && plan.tileRows() == 8 &&
-                       weights.gate.routed.formatId == GGUF_FMT_Q4K && weights.up.routed.formatId == GGUF_FMT_Q4K &&
-                       weights.gate.shared.formatId == weights.up.shared.formatId;
+  const bool columns = kquantColumns(plan, weights);
   const auto kernel = [&](uint32_t partitions) {
     return std::string(mma ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") +
            std::to_string(plan.tileRows()) + (columns ? "_columns" : "") +
@@ -306,10 +310,14 @@ namespace {
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {
   const MoeShape shape = plan.shape();
   const bool trellis = weights.gate.routed.isTrellis();
+  // An extra short tile per expert fits the existing descriptor allocation
+  // when moeMaximumTiles reserves one tile per routed row.
+  const bool laneColumns = buffers.lanes == 2 && plan.rows() * shape.expertsPerToken <= shape.experts &&
+                           kquantColumns(plan, weights);
   MoeGroupParams group{plan.rows(), shape.expertsPerToken, plan.tileRows(), shape.experts,
                        shape.expertIntermediateSize / GGUF_STAGED_COLUMNS, shape.hiddenSize / GGUF_TILE_COLUMNS,
                        weights.streams() && !trellis, buffers.lanes,
-                       plan.configuration().chainedPasses && !weights.streams() && !trellis};
+                       plan.configuration().chainedPasses && !weights.streams() && !trellis, laneColumns};
   // The trellis passes' threadgroups each run an output block of a tile (moe_trellis_pass): the gate's and the
   // up's, then the down's.
   if (trellis) {

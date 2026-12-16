@@ -160,7 +160,6 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     step.indexOffsets = offsets;
     step.singleStep = steps.size() == 1;
     if (!step.singleStep) step.stagedMixerWeights = &stagedWeights;
-    step.rangeFirst = layers.first;
     step.rangeEnd = layers.end;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       // A decode step's inputs are its lanes' (prepareVerifyLane,
@@ -189,18 +188,16 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
 }
 
 ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
-                                          metal::MetalBuffer output, bool combines,
+                                          metal::MetalBuffer output, metal::MetalBuffer branch,
                                           const ops::Projection *next) const {
   const Qwen4Scratch &h = step.scratch;
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
+  const auto mode = ops::HyperConnection::normMode(hs.hidden, step.rows, operators_.calibration());
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, combines ? h.branch : metal::MetalBuffer{},
-                                {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows),
-
-                                operators_.calibration().simdgroupMma &&
-                                    step.rows * 4 <= operators_.calibration().cores * 3);
+                                step.rows, std::move(branch), {h.normPartials, h.normCounters},
+                                operators_.hyperNormGroupRows(step.rows), mode);
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
@@ -238,9 +235,10 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
-  if (!step.decode && (!step.singleStep || index < step.rangeFirst ||
-                       (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
-    return false;
+  if (!step.decode) {
+    if (!step.singleStep && (!step.grouped || step.rows <= HYPER_CONNECTION_NORM_STREAM_ROWS)) return false;
+    if (index + 1 == step.rangeEnd && step.rangeEnd != applications_.size()) return false;
+  }
   const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
   return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
@@ -295,7 +293,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   std::visit(
       [&](const auto &mixer) {
         const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized,
-                                                index && defersCombine(step, index - 1), &mixer.inputProjection);
+                                                std::move(step.pendingBranch), &mixer.inputProjection);
         // A family whose drafts read the next layer's mix (draftReadsNextMix)
         // captures the previous layer's id from the rows this mix wrote,
         // which its plain and table layouts both write.
@@ -307,7 +305,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
-  addMix(step, layer.ffnHyper, b.normalized, true);
+  addMix(step, layer.ffnHyper, b.normalized, h.branch);
   if (!step.grouped) ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 
@@ -386,10 +384,11 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
     }
     ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
   }
-  if (!defersCombine(step, index)) {
-    const auto &branch = step.grouped ? step.buffers.hidden[(index & 1) ^ 1] : h.branch;
+  const auto &branch = step.grouped ? step.buffers.hidden[(index & 1) ^ 1] : h.branch;
+  if (defersCombine(step, index))
+    step.pendingBranch = branch;
+  else
     ops::HyperConnection::addCombine(step.graph, h.streams, branch, h.weights, hyperShape(geometry_), step.rows);
-  }
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
@@ -408,14 +407,13 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
 // A decode step's head reads every row of the final mix, which takes the
 // table the head's plan reads where it runs in one pass (addHead).
 metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
-  const bool combines = defersCombine(step, geometry_.layers - 1);
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     const ops::Projection *head = step.rows <= ops::kMaximumDecodeTileRows ? &vocabularyProjection() : nullptr;
     addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
-            addMix(step, weights_.finalHyper, d->finalHidden, combines, head));
+            addMix(step, weights_.finalHyper, d->finalHidden, std::move(step.pendingBranch), head));
     return d->finalHidden;
   }
-  addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);
+  addMix(step, weights_.finalHyper, step.buffers.hidden[1], std::move(step.pendingBranch));
   return step.buffers.hidden[1];
 }
 
@@ -487,9 +485,10 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     selection.scoreStride = (complete + 31) / 32 * 32;
     const auto capacity = h.qsaScores.sizeBytes() / (sizeof(float) * selection.scoreStride);
     const uint32_t batchRows = static_cast<uint32_t>(std::min<uint64_t>(rows.rows, capacity));
+    const auto &calibration = operators_.calibration();
     ops::BlockIndexer::addSelect(step.graph, u16Rows(h.qsaQueries, sequence, queryWidth), h.qsaScores, batchRows,
                                  rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin, sequence.rows, h.maskWords), selection,
-                                 operators_.calibration().simdgroupMma);
+                                 calibration.simdgroupMma, calibration.m2Moe && calibration.cores == 30);
     blocks[index] = {h.qsaLists, h.qsaListCounts, h.listStride, lists};
     sparseRows.push_back({static_cast<uint32_t>(index), sequence.rows, rows.firstPosition, lists});
     lists += step.attention->sequences()[index].tiles();
@@ -595,8 +594,9 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
     blocks[lane].list = list;
     list += step.attention->sequences()[lane].tiles();
   }
+  const auto &calibration = operators_.calibration();
   ops::PagedAttention::addBlockLists(step.graph, h.qsaMask, h.maskWords, std::span(laneLists).first(lanes),
-                                     {b.laneRows, step.rows}, lists);
+                                     {b.laneRows, step.rows}, lists, calibration.m2Moe && calibration.cores == 30);
   return blocks;
 }
 

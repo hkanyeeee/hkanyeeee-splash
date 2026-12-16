@@ -147,6 +147,48 @@ void longestThenMostRecent() {
           "a sequence too short to repeat matched");
 }
 
+void repeatingSuffix() {
+  constexpr uint32_t window = 32;
+  for (const uint32_t period : {1U, 2U, 5U, 10U, 11U}) {
+    LookupIndex index;
+    std::vector<uint32_t> tokens;
+    for (uint32_t i = 0; i < window + period - 1; ++i)
+      tokens.push_back(i % period);
+    index.append(tokens);
+    require(index.repeatingSuffix(window).empty(), "extrapolated a short match");
+    for (uint32_t phase = 0; phase < period; ++phase) {
+      tokens.push_back(static_cast<uint32_t>(tokens.size() % period));
+      index.append(std::span(tokens).last(1));
+      const auto cycle = index.repeatingSuffix(window);
+      if (period > window / 3) {
+        require(cycle.empty(), "extrapolated fewer than three repeats");
+        continue;
+      }
+      require(cycle.size() == period, "missed the shortest period");
+      for (uint32_t i = 0; i < 15; ++i)
+        require(cycle[i % period] == (tokens.size() + i) % period, "period lost the anchor's phase");
+    }
+    index.append(std::array{999U});
+    require(index.repeatingSuffix(window).empty(), "continued a broken run");
+  }
+  // The longest match points into the prompt, before its separator.
+  std::vector<uint32_t> prompt;
+  for (uint32_t i = 0; i < 40; ++i)
+    prompt.push_back(i % 5);
+  LookupIndex copy;
+  copy.append(prompt);
+  copy.append(std::array{999U});
+  copy.append(prompt);
+  require(proposalsOf(copy, 1) == std::vector<uint32_t>{999} && copy.repeatingSuffix(window).size() == 5,
+          "the prompt boundary hid the repeated suffix");
+  prompt[22] = 777;
+  LookupIndex broken;
+  broken.append(prompt);
+  broken.append(prompt);
+  require(broken.match().length >= window && broken.repeatingSuffix(window).empty(),
+          "a long match masked a break inside the window");
+}
+
 void countedUpToTheLongest() {
   // A 100-token stretch after 5 6 (at 2-101), again after 7 (103-202).
   const auto stretch = [](std::vector<uint32_t> &tokens) {
@@ -456,6 +498,7 @@ int main(int argc, char **argv) {
       throw std::runtime_error("usage: lookup-proposals FIXTURE");
     searchedSequences();
     longestThenMostRecent();
+    repeatingSuffix();
     countedUpToTheLongest();
     acrossThePromptsEnd();
     appendsAtOnceOrApart();

@@ -455,18 +455,14 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
                                                              : "this Mac's memory") +
              " allow; omit it or pass at most " + std::to_string(planContext));
   }
-  if (resources->backend().capabilities().appleGpuFamily == 8 &&
-      config.resources.model.family() == model::kQwen4_35BLayout.family &&
+  const auto &descriptor = config.resources.model;
+  if (resources->backend().capabilities().appleGpuFamily == 8 && descriptor.family() == model::kQwen4_35BLayout.family &&
       resources->memoryPlan().breakdown().maximumBatchWidth > 1)
     config.nativeLoop.prefillBatchWaitMilliseconds = 12;
-  config.nativeLoop.engine.vocabularySize =
-      config.resources.model.capabilities.vocabularySize;
-  // Images are admitted up to the server's pixel cap; a model without vision
-  // admits none.
-  config.nativeLoop.engine.maxImagePatches =
-      config.resources.model.hasVision() ? config.resources.maximumImagePatches
-                                         : 0;
-  config.nativeLoop.engine.imagePatchPixels = config.resources.model.capabilities.imagePatchPixels;
+  config.nativeLoop.engine.splitPromptReplay = resources->cacheIdentity().splitPromptReplay;
+  config.nativeLoop.engine.vocabularySize = descriptor.capabilities.vocabularySize;
+  config.nativeLoop.engine.maxImagePatches = descriptor.hasVision() ? config.resources.maximumImagePatches : 0;
+  config.nativeLoop.engine.imagePatchPixels = descriptor.capabilities.imagePatchPixels;
   // An image start whose vision memory and prompt cannot fit together spills,
   // or else is refused before it takes any (Engine::imagesFit).
   if (config.nativeLoop.engine.maxImagePatches)

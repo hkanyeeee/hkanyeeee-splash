@@ -137,7 +137,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .primeFreeSlots = warmM2Qwen4,
                                    .fullPrefillStaging = warmM2Qwen4,
                                    .readers = options.readers,
-                                   .lanes = options.lanes};
+                                   .lanes = options.lanes,
+                                   .pauseDecodeReadAhead = warmM2Qwen4 && backend.capabilities().plannedGpuCores() == 30};
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";

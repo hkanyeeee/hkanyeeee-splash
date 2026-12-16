@@ -1456,6 +1456,49 @@ void sharedOutputScatter(MetalBackend &backend) {
   }
 }
 
+// Force every input row to select the same experts, then compare distinct
+// rows in each lane with those rows alone. Both small lanes, or just one,
+// need the column kernel even when their combined count exceeds two.
+void checkPairedColumns(MetalBackend &backend, const Model &m, const Buffers &source) {
+  auto weights = m.weights;
+  weights.router = floatSegment(backend, std::vector<float>(uint64_t{kExperts} * kHidden, 0), kExperts, kHidden);
+  const auto run = [&](uint32_t start, uint32_t a, uint32_t b) {
+    const uint32_t rows = a + b;
+    MoeConfig config{MoeExpertTile::M8};
+    config.simdgroupMma = config.kquantColumns = true;
+    const auto plan = MoE::plan(kShape, rows, config);
+    Buffers buffers;
+    allocate(backend, buffers, plan);
+    auto &io = buffers.moe;
+    const auto slice = [&](const std::vector<float> &values) {
+      const auto first = values.begin() + start * kHidden;
+      return bfloatBuffer(backend, std::vector<float>(first, first + rows * kHidden), "paired-rows");
+    };
+    io.input = slice(source.input);
+    io.residual = slice(source.residual);
+    io.output = zeros(backend, rows * kHidden * 2, "paired-output");
+    const SplashLaneRows layout[] = {{0, a}, {a, b}};
+    io.lanes = b ? 2 : 1;
+    io.laneRows = upload(backend, layout, sizeof(layout), "paired-lanes");
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, io, weights, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto column = columnRoutes(io.scratch, plan, "paired columns");
+    for (uint32_t row = 0; row < rows; ++row)
+      for (uint32_t rank = 0; rank < kTopK; ++rank)
+        require(column[row * kRoutes + rank] == ((row < a ? a : b) <= GGUF_COLUMN_ROWS),
+                "another lane changed the expert kernel");
+    const auto *output = static_cast<const uint16_t *>(io.output.contents());
+    return std::vector<uint16_t>(output, output + rows * kHidden);
+  };
+  for (uint32_t a : {1u, 2u, 3u}) {
+    auto expected = run(0, a, 0);
+    const auto second = run(a, 4 - a, 0);
+    expected.insert(expected.end(), second.begin(), second.end());
+    require(run(0, a, 4 - a) == expected, "paired K-quant output differs from the two serial lanes");
+  }
+}
+
 int moe(MetalBackend &backend, bool packedMma = false) {
   int failures = 0;
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
@@ -1476,6 +1519,7 @@ int moe(MetalBackend &backend, bool packedMma = false) {
       runPlan(backend, m, b, MoE::plan(kShape, rows, config), products, stats, "packed MMA rows=" + std::to_string(rows));
     }
     if constexpr (kSharedSlices == 1) {
+      checkPairedColumns(backend, m, b);
       for (const uint32_t rows : {1u, 2u, 8u}) {
         const SplashLaneRows lane{0, rows};
         b.moe.lanes = 1;

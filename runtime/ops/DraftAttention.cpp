@@ -66,8 +66,8 @@ void requireContextInputs(const metal::MetalBuffer &contextKv,
 // The threadgroups of a context window transfer, one simdgroup per row and
 // 64-value group, after checking its buffers.
 metal::DispatchSize windowGroups(const metal::MetalBuffer &context, const metal::MetalBuffer &window,
-                                 uint32_t rows, uint32_t width) {
-  const uint64_t windowBytes = DraftAttention::contextWindowBytes(width);
+                                 uint32_t rows, uint32_t width, DraftWindowFormat format) {
+  const uint64_t windowBytes = DraftAttention::contextWindowBytes(width, format);
   if (!rows || rows > kWindow)
     throw std::invalid_argument("a context window holds one ring's rows");
   requireBytes(context, uint64_t{rows} * width * 2, "draft context rows");
@@ -333,19 +333,19 @@ void DraftAttention::addContextCommit(
             {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
 }
 
-uint64_t DraftAttention::contextWindowBytes(uint32_t width) {
+uint64_t DraftAttention::contextWindowBytes(uint32_t width, DraftWindowFormat format) {
   if (!width || width % SPLASH_DRAFT_CONTEXT_GROUP)
     throw std::invalid_argument("draft context rows are whole 64-value groups");
-  return draft_context_window_bytes(width);
+  return draft_context_window_bytes(width, format);
 }
 
 void DraftAttention::addWindowStore(metal::CommandGraph &graph,
                                     metal::MetalBuffer context,
                                     metal::MetalBuffer window, uint32_t rows,
-                                    uint32_t startPosition, uint32_t width) {
-  const metal::DispatchSize groups = windowGroups(context, window, rows, width);
+                                    uint32_t startPosition, uint32_t width, DraftWindowFormat format) {
+  const metal::DispatchSize groups = windowGroups(context, window, rows, width, format);
   graph.add("prefill_draft_context_store", {std::move(context), std::move(window)},
-            DraftContextWindowParams{rows, startPosition, width}, groups, {kWindowThreads, 1, 1});
+            DraftContextWindowParams{rows, startPosition, width, format}, groups, {kWindowThreads, 1, 1});
 }
 
 void DraftAttention::addWindowCommit(metal::CommandGraph &graph,
@@ -354,26 +354,26 @@ void DraftAttention::addWindowCommit(metal::CommandGraph &graph,
                                      metal::MetalBuffer retained,
                                      metal::MetalBuffer laneRows,
                                      uint32_t contextRows, uint32_t rows,
-                                     uint32_t startPosition, uint32_t width) {
+                                     uint32_t startPosition, uint32_t width, DraftWindowFormat format) {
   // A grid of the rows it stores, of a lane's rows of the step.
   if (!rows || rows > SPLASH_TARGET_VERIFY_ROWS || rows > contextRows)
     throw std::invalid_argument("invalid draft context window commit");
   requireBytes(context, uint64_t{contextRows} * width * 2, "draft context rows");
-  const metal::DispatchSize groups = windowGroups(context, window, rows, width);
+  const metal::DispatchSize groups = windowGroups(context, window, rows, width, format);
   requireBytes(retained, sizeof(uint32_t), "draft retained rows");
   requireBytes(laneRows, sizeof(LaneRows), "draft lane rows");
   graph.add("draft_context_window_commit",
             {std::move(context), std::move(window), std::move(retained), std::move(laneRows)},
-            DraftContextWindowParams{rows, startPosition, width}, groups, {kWindowThreads, 1, 1});
+            DraftContextWindowParams{rows, startPosition, width, format}, groups, {kWindowThreads, 1, 1});
 }
 
 void DraftAttention::addWindowLoad(metal::CommandGraph &graph,
                                    metal::MetalBuffer window,
                                    metal::MetalBuffer context, uint32_t rows,
-                                   uint32_t startPosition, uint32_t width) {
-  const metal::DispatchSize groups = windowGroups(context, window, rows, width);
+                                   uint32_t startPosition, uint32_t width, DraftWindowFormat format) {
+  const metal::DispatchSize groups = windowGroups(context, window, rows, width, format);
   graph.add("prefill_draft_context_load", {std::move(window), std::move(context)},
-            DraftContextWindowParams{rows, startPosition, width}, groups, {kWindowThreads, 1, 1});
+            DraftContextWindowParams{rows, startPosition, width, format}, groups, {kWindowThreads, 1, 1});
 }
 
 } // namespace splash::ops

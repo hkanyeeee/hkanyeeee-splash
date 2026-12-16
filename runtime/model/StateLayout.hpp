@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <string>
 
 namespace splash::model {
 
@@ -104,7 +105,7 @@ struct GdnStateLayout final {
 // One ring of SPLASH_DRAFT_SLIDING_WINDOW slots per KV head for the keys and
 // one for the values of every draft layer, and the context window the rings
 // are computed from: the draft's context row (contextWidth values) of each
-// slot, in 4-bit codes (metal/abi/DraftAttention.h).
+// slot, in Q4 or BF16 (metal/abi/DraftAttention.h).
 struct DraftStateLayout final {
   static constexpr uint32_t bfloat16Bytes = 2;
 
@@ -112,6 +113,7 @@ struct DraftStateLayout final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
+  DraftWindowFormat windowFormat = DraftWindowFormat::Q4;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     return layers && kvHeads && headDimension && contextWidth &&
@@ -125,7 +127,7 @@ struct DraftStateLayout final {
     return uint64_t{layers} * 2 * tensorBytes();
   }
   [[nodiscard]] constexpr uint64_t windowBytes() const noexcept {
-    return draft_context_window_bytes(contextWidth);
+    return draft_context_window_bytes(contextWidth, windowFormat);
   }
 
   bool operator==(const DraftStateLayout &) const = default;
@@ -151,6 +153,9 @@ struct CompositeStateLayout final {
   [[nodiscard]] constexpr uint64_t cachedBytes() const noexcept {
     return target.cachedCellBytes() + draft.windowBytes();
   }
+
+  // Identifies the stored cell and draft window in a persistent cache.
+  [[nodiscard]] std::string cacheFormatToken() const;
 
   bool operator==(const CompositeStateLayout &) const = default;
 };

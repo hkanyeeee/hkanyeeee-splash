@@ -570,7 +570,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
 
 void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,
                                    std::span<const BlockListRows> sequences, const AttentionRows &rows,
-                                   const AttentionBlocks &blocks) {
+                                   const AttentionBlocks &blocks, bool compactTree) {
   // The sparse kernels read a list's rows as an attention tile's, each a bit
   // of an entry.
   constexpr uint32_t tileRows = kv::kAttentionTileRows;
@@ -581,7 +581,7 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
   SplashAttentionBlockListParams params{
       .tile_rows = tileRows, .mask_words = maskWords, .stride = blocks.stride,
       .sequences = static_cast<uint32_t>(sequences.size()), .rows = rows.rows, .sequence = {}};
-  uint64_t lists = 0;
+  uint64_t lists = 0, longest = 0;
   uint32_t tiles = 0, entries = 0;
   for (size_t index = 0; index < sequences.size(); ++index) {
     const BlockListRows &sequence = sequences[index];
@@ -589,6 +589,7 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
     const uint64_t historyBlocks =
         (uint64_t{sequence.firstPosition} + sequence.rows + SPLASH_ATTENTION_BLOCK_TOKENS - 1) /
         SPLASH_ATTENTION_BLOCK_TOKENS;
+    longest = std::max(longest, historyBlocks);
     if (uint64_t{maskWords} * 32 < historyBlocks)
       throw std::invalid_argument("attention block masks narrower than their rows' history");
     const uint32_t sequenceTiles = kv::attentionTiles(sequence.rows);
@@ -602,8 +603,18 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
   requireBytes(mask, uint64_t{rows.rows} * maskWords * sizeof(uint32_t), "attention block mask");
   requireBytes(blocks.lists, lists * blocks.stride * sizeof(uint32_t), "attention block lists");
   requireBytes(blocks.counts, lists * sizeof(uint32_t), "attention block list counts");
-  graph.add("attention_block_lists", {mask, blocks.lists, blocks.counts, rows.layout}, params,
-            {tiles, sequences.size(), 1}, {SPLASH_ATTENTION_BLOCK_LIST_THREADS, 1, 1});
+  // With two threads per word on the longest lane the scan saves little
+  // and cold 24K decode regressed. Warm both shapes for shorter histories.
+  const bool compact = compactTree && (longest <= 4096 || longest > 8192);
+  const bool both = compactTree && graph.preparesAlternates();
+  const auto add = [&](bool singlePass) {
+    const uint32_t threads = singlePass ? SPLASH_ATTENTION_TREE_LIST_THREADS : SPLASH_ATTENTION_BLOCK_LIST_THREADS;
+    graph.add("attention_block_lists", {mask, blocks.lists, blocks.counts, rows.layout}, params,
+              {tiles, sequences.size(), 1}, {threads, 1, 1});
+    graph.specialize(std::array<uint32_t, 1>{static_cast<uint32_t>(singlePass)});
+  };
+  if (compact || both) add(true);
+  if (!compact || both) add(false);
 }
 
 void PagedAttention::addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,

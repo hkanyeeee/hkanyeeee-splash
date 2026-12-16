@@ -204,6 +204,10 @@ struct StagedRowGroups final {
   const StagedRowGroups groups = stagedRowGroups(rows);
   return groups.rows * groups.groups;
 }
+// The MMA prefill kernel reads and writes whole 64-row tiles.
+[[nodiscard]] constexpr uint32_t mmaPrefillStorageRows(uint32_t rows) noexcept {
+  return (rows + 63) / 64 * 64;
+}
 // The rows a staged plan of `rows` rows stores: its tile's, or 16 for a plan
 // on the 16-row tile (LinearConfig::sixteenRows); on the int8 tiles
 // (LinearConfig::decodeInt8), whose shortest height is 16 and tallest 32, at

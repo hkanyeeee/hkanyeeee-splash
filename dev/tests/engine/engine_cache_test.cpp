@@ -522,6 +522,35 @@ void testProbeCannotCrossCaches() {
           "a probe from another cache was refreshed");
 }
 
+void testSharingRecomputedPages() {
+  test::TestKvStorage storage{8, 100, 1};
+  KvPool pool{storage, 8};
+  engine::Cache cache(pool, nullptr, nullptr);
+  cache.setPageComparison([&](uint32_t a, uint32_t b) { return storage.content[a] == storage.content[b]; });
+  constexpr uint32_t page = KvCache::pageTokens;
+  const std::vector<uint32_t> tokens(2 * page, 42);
+  for (uint64_t id : {1U, 2U}) {
+    cache.beginRequest(id);
+    require(admitTokens(cache, id, 2 * page).granted(), "recomputed pages were denied");
+    const auto pages = cache.cutPageTable(id).pages;
+    storage.content[pages[0]] = id;
+    storage.content[pages[1]] = 8;
+  }
+  const uint32_t own = cache.pageTable(2).pages[0];
+  require(cache.publishCommittedBlocks(1, tokens, 2 * page, {}) == 0 &&
+              cache.publishCommittedBlocks(2, tokens, 2 * page, {}) == page,
+          "only the equal page should count as shared");
+  const auto second = cache.cutPageTable(2);
+  require(second.firstChanged == 1 && second.pages[0] == own && storage.content[own] == 2 &&
+              second.pages[1] == cache.pageTable(1).pages[1] && storage.content[cache.pageTable(1).pages[0]] == 1,
+          "a writer lost its own KV or changed the other request's page");
+  cache.checkInvariants();
+  cache.endRequest(1);
+  cache.endRequest(2);
+  require(!pool.pageActive(own) && pool.freePageCount() == 6, "the writer's private page leaked");
+  cache.checkInvariants();
+}
+
 // A cut page table says from which page on it changed since the last cut (append, swap, restore);
 // an unchanged list keeps its revision.
 void testPageTableReportsWhatChanged() {
@@ -4474,6 +4503,29 @@ struct Spilling {
   std::shared_ptr<model::DiskBudget> budget;
   engine::Cache cache;
 };
+
+void testResidentWriterBesideSpilledPages() {
+  Spilling spill;
+  const auto prompt = Spilling::prompt(1000, 4);
+  spill.cache.setPageComparison([&](uint32_t, uint32_t cached) {
+    return spill.pool.form(cached) == kv::PageForm::Full;
+  });
+  spill.start(1, prompt, 4);
+  require(spill.cache.writeThrough() == 4, "the spill writer did not publish its pages");
+  spill.tier.complete();
+  require(spill.cache.pollTransfers() && spill.cache.spillWritten(SpilledExtents::KeepRunway).granted(),
+          "the written spill pages did not land");
+  const std::vector<bool> expected{false, true, true, false, false};
+  require(spill.spilled(1) == expected, "the middle pages did not spill");
+  spill.start(2, prompt, 4, KvMode::Resident);
+  require(spill.spilled(2) == std::vector<bool>(5, false), "a resident writer took an index without its KV");
+  spill.start(3, prompt, 4);
+  require(spill.spilled(3) == expected, "a spill writer lost the shared index pages");
+  spill.cache.checkInvariants();
+  for (uint64_t id : {1U, 3U, 2U})
+    spill.cache.endRequest(id);
+  spill.cache.checkInvariants();
+}
 
 // Spill pages past the dense history and window move to the Index form once their copies land; the
 // next cut names the copies.
@@ -10447,6 +10499,7 @@ int main() {
     testCacheSaltSeparatesPrompts();
     testProbeCannotCrossCaches();
     testPageTableReportsWhatChanged();
+    testSharingRecomputedPages();
     testNewPagesTheWorkDoesNotFillComeCleared();
     testCacheLookupAndOneTokenReplay();
     testLazyJunctionMaterialization();
@@ -10468,6 +10521,7 @@ int main() {
     testCompactionLeavesAPageBeingDemoted();
     testReplacementKeepsTheExtentItEmpties();
     testSpillMovesLandedPagesToTheIndexForm();
+    testResidentWriterBesideSpilledPages();
     testSpilledFullExtentsLeaveMemory();
     testSpillAtTheMemoryWall();
     testFullReclaimReachesAnIdleSpilledChain();

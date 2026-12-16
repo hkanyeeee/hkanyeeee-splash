@@ -561,6 +561,13 @@ void m2Plans() {
       require(plans.moe(routedShape, kRouterFormat, rows, StepKind::Prefill).configuration().simdgroupMma == legacy,
               "Qwen3.6 experts must use the device tile");
     }
+    for (uint32_t rows : {33u, 48u, 49u, 64u, 65u, 96u, 97u, 128u}) {
+      const auto decode = plans.decodeLinear().plan({{16640, 2048}, rows});
+      const bool wholeTiles = (rows > 48 && rows <= 64) || rows > 96;
+      require(decode.configuration().mmaPrefill == (legacy && wholeTiles) &&
+                  decode.storageRows() <= stagedTileRows(rows),
+              "decode projection exceeds its row group or missed a whole MMA tile");
+    }
     auto layout = attentionShapes[1].layout;
     layout.format = kv::Format::BFloat16;
     const auto attention = plans.attention(std::array{sequenceOf(4096, 32)}, 16, layout,

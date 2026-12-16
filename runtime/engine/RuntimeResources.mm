@@ -581,8 +581,6 @@ RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestS
 std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                      const model::CompositeStateLayout &states) {
   const kv::Layout &kv = identity.kvLayout;
-  const model::GdnStateLayout &gdn = states.target;
-  const model::DraftStateLayout &draft = states.draft;
   std::ostringstream canonical;
   canonical << "splash-persistent-cache-v" << kPersistentCacheFormat << '\n'
             << identity.modelLayoutSha256 << '\n'
@@ -591,9 +589,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
             // Dimension-major values add nothing, so dense layouts keep the
             // caches they wrote.
             << (kv.valuesTokenMajor ? " values-token-major" : "");
-  // A block index's pooled keys (kv::Layout::indexDimension), bf16, one a
-  // block of SPLASH_ATTENTION_BLOCK_TOKENS tokens. A change to how a block's
-  // key is pooled, normalized or rotated changes this line.
+  // Change this token if pooled keys use a different pooling, normalization or rotation.
   if (kv.indexDimension)
     canonical << " index " << kv.indexDimension << " bf16 block " << SPLASH_ATTENTION_BLOCK_TOKENS;
   // A sliding window (kv::Layout::windowTokens), which also orders a page's
@@ -601,34 +597,15 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   // page's form (KvSlotLabel). A layout without one keeps the line it had.
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
-  // How a slot holds a page; nothing for the spans' order, so the caches
-  // written before slots had another order stay valid.
-  canonical << KvPageTier::slotFormatToken(kv) << '\n'
-            << "gdn " << gdn.layers << ' ' << gdn.convolutionHistory << ' '
-            << gdn.convolutionChannels << ' ' << gdn.recurrentGroups << ' ' << gdn.recurrentRows
-            << ' ' << gdn.recurrentColumns
-            // A cached state stores its recurrent layers as the codes of
-            // ops::StateCodec, whatever the running format, or as that
-            // format holds them (--cached-states exact), named apart from
-            // 1.6.x's line for it; without GDN layers there are none.
-            << (!gdn.layers        ? ""
-                : gdn.cachedCodes ? " codes int8 block " + std::to_string(SPLASH_STATE_CODEC_BLOCK) + " bf16"
-                                  : " exact " + std::string(ops::formatName(gdn.format)));
-  // A family's state after the GDN layers' (Qwen3.8-Flash-Next's PLE history
-  // and QSA pending keys, model::QwenHybridLayout::gdnStateLayout).
-  if (gdn.auxiliaryBytes) canonical << " auxiliary " << gdn.auxiliaryBytes;
-  canonical << '\n'
-            << "draft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
-            << SPLASH_DRAFT_SLIDING_WINDOW << '\n'
-            << "context " << draft.contextWidth << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
-  // Without YaRN the line is left out, so the caches written before it
-  // existed stay valid. The factor takes the digits that read back as the
-  // same double, so no two factors share a namespace.
+  // Include the stored page and state formats independently of I/O span order.
+  canonical << KvPageTier::slotFormatToken(kv) << '\n' << states.cacheFormatToken();
+  // Preserve pre-YaRN namespaces and round-trip every distinct scaling factor.
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
               << ' ' << rope.originalContextTokens << '\n';
-  // So is auto's activations line: bf16 activations, asked for or a model's default, compute other pages and states.
+  // Only BF16 activations need a separate namespace from the original auto mode.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  if (identity.splitPromptReplay) canonical << "split prompt replay\n";
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -1192,12 +1169,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
   RuntimeCacheIdentity cacheIdentity;
   const model::CompositeStateLayout states = loaded.stateLayout(config.stateFormat, !config.exactCachedStates);
+  const bool comparePages = device.appleGpuFamily == 8 && config.exactCachedStates &&
+                            config.model.family() == model::kQwen4_35BLayout.family;
   try {
     cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
                                              config.buildId, loaded.targetKvLayout(config.kvFormat),
                                              loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    cacheIdentity.splitPromptReplay = comparePages && states.draft.windowFormat == DraftWindowFormat::BFloat16;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1355,6 +1335,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (kvLayout.windowedLayers)
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
+    if (comparePages)
+      cache->setPageComparison([pages = kvPages.get()](uint32_t a, uint32_t b) { return pages->sameFullPage(a, b); });
     cache->sparseHistory(config.cacheHistorySpacingTokens);
     if (disk.space)
       cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });

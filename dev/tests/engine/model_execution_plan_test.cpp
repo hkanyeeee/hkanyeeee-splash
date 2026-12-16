@@ -484,7 +484,7 @@ void checkDecodeStepMoe(const model::LoadedModel &loaded) {
 // projections, on every device family.
 void checkDecodeStepRows(const model::LoadedModel &loaded) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
     DeviceCapabilities device;
     device.appleGpuFamily = family;
     device.gpuCoreCount = 20;

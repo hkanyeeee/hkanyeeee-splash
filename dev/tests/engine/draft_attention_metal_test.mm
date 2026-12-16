@@ -948,14 +948,15 @@ WindowGroup referenceWindowGroup(const uint16_t *values) {
 
 // Stores 37 rows that wrap from the ring's last slots to its first, and every
 // slot of a second window, and loads them back, all rows and a run inside:
-// codes, scales and minimums match the reference byte for byte, the loaded
-// rows bit for bit, and slots no store reached keep their bytes. The rows
+// Q4 codes, scales and minimums match the reference byte for byte, BF16
+// keeps every input bit, and slots no store reached keep their bytes. The rows
 // hold a constant group (zero scale), a wide one and random ones.
-void contextWindow(MetalBackend &backend, uint32_t width) {
+void contextWindow(MetalBackend &backend, uint32_t width, DraftWindowFormat format) {
   constexpr uint8_t kUntouched = 0xA5;
   const uint32_t groups = width / 64;
-  const uint64_t windowBytes = DraftAttention::contextWindowBytes(width);
-  require(windowBytes == uint64_t{kWindow} * (width / 2 + groups * 4), "context window bytes");
+  const bool exact = format == DraftWindowFormat::BFloat16;
+  const uint64_t windowBytes = DraftAttention::contextWindowBytes(width, format);
+  require(windowBytes == uint64_t{kWindow} * (exact ? width * 2 : width / 2 + groups * 4), "context window bytes");
   Random random(0xc0de1000ULL + width);
   for (const auto [rows, start] : {std::pair{37U, 6130U}, std::pair{kWindow, 0U}}) {
     const MetalBuffer input = randomBfloat(backend, uint64_t{rows} * width, random, "draft context rows");
@@ -971,12 +972,22 @@ void contextWindow(MetalBackend &backend, uint32_t width) {
     MetalBuffer run = backend.allocateBuffer(uint64_t{kRunRows} * width * 2, BufferStorage::Shared,
                                              "draft context loaded run");
     CommandGraph graph;
-    DraftAttention::addWindowStore(graph, input, window, rows, start, width);
-    DraftAttention::addWindowLoad(graph, window, loaded, rows, start, width);
-    DraftAttention::addWindowLoad(graph, window, run, kRunRows, start + kRunBegin, width);
+    DraftAttention::addWindowStore(graph, input, window, rows, start, width, format);
+    DraftAttention::addWindowLoad(graph, window, loaded, rows, start, width, format);
+    DraftAttention::addWindowLoad(graph, window, run, kRunRows, start + kRunBegin, width, format);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
     const auto *bytes = static_cast<const uint8_t *>(window.contents());
+    if (exact) {
+      const uint64_t rowBytes = uint64_t{width} * 2;
+      std::vector<uint8_t> expected(windowBytes, kUntouched);
+      for (uint32_t row = 0; row < rows; ++row)
+        std::memcpy(expected.data() + (start + row) % kWindow * rowBytes, values + row * width, rowBytes);
+      require(std::memcmp(bytes, expected.data(), windowBytes) == 0, "BF16 window slots");
+      require(std::memcmp(loaded.contents(), values, rows * rowBytes) == 0, "BF16 window load");
+      require(std::memcmp(run.contents(), values + kRunBegin * width, kRunRows * rowBytes) == 0, "BF16 window run");
+      continue;
+    }
     const auto *scales = reinterpret_cast<const _Float16 *>(bytes + uint64_t{kWindow} * (width / 2));
     const auto *loadedValues = static_cast<const uint16_t *>(loaded.contents());
     const auto *runValues = static_cast<const uint16_t *>(run.contents());
@@ -1014,9 +1025,14 @@ void contextWindow(MetalBackend &backend, uint32_t width) {
   CommandGraph invalid;
   const MetalBuffer rows = backend.allocateBuffer(uint64_t{kWindow + 1} * width * 2, BufferStorage::Shared, "rows");
   const MetalBuffer window = backend.allocateBuffer(windowBytes, BufferStorage::Shared, "window");
-  rejects([&] { DraftAttention::addWindowStore(invalid, rows, window, 0, 0, width); },
+  const auto shortWindow = backend.view(window, 0, windowBytes - 1);
+  rejects([&] { DraftAttention::addWindowStore(invalid, rows, shortWindow, 1, 0, width, format); },
+          "draft context window buffer holds", "a short context window was accepted for store");
+  rejects([&] { DraftAttention::addWindowLoad(invalid, shortWindow, rows, 1, 0, width, format); },
+          "draft context window buffer holds", "a short context window was accepted for load");
+  rejects([&] { DraftAttention::addWindowStore(invalid, rows, window, 0, 0, width, format); },
           "a context window holds one ring's rows", "an empty context window store was accepted");
-  rejects([&] { DraftAttention::addWindowLoad(invalid, window, rows, kWindow + 1, 0, width); },
+  rejects([&] { DraftAttention::addWindowLoad(invalid, window, rows, kWindow + 1, 0, width, format); },
           "a context window holds one ring's rows", "a load of more rows than a ring was accepted");
   rejects([&] { static_cast<void>(DraftAttention::contextWindowBytes(width + 32)); },
           "draft context rows are whole 64-value groups", "a partial context group was accepted");
@@ -1030,9 +1046,9 @@ void contextWindow(MetalBackend &backend, uint32_t width) {
 // of every chain's first rows, and none, and of a tree's path, rows 0, 2, 5
 // and 6, for every k, the whole path (a cycle's commit) and fewer of its rows
 // (a capture whose page boundary falls inside the path).
-void contextWindowCommit(MetalBackend &backend, uint32_t width) {
+void contextWindowCommit(MetalBackend &backend, uint32_t width, DraftWindowFormat format) {
   constexpr uint32_t start = kWindow - 4, first = 2, stepRows = first + kRows;
-  const uint64_t windowBytes = DraftAttention::contextWindowBytes(width);
+  const uint64_t windowBytes = DraftAttention::contextWindowBytes(width, format);
   Random random(0xc0de3000ULL + width);
   const MetalBuffer rows = randomBfloat(backend, uint64_t{stepRows} * width, random, "draft context rows");
   const MetalBuffer retained = backend.allocateBuffer(4, BufferStorage::Shared, "draft retained rows");
@@ -1065,9 +1081,9 @@ void contextWindowCommit(MetalBackend &backend, uint32_t width) {
       std::memset(stored.contents(), 0xA5, windowBytes);
       const uint32_t kept = std::min(k, count);
       CommandGraph graph;
-      DraftAttention::addWindowCommit(graph, rows, committed, retained, laneRows, stepRows, k, start, width);
+      DraftAttention::addWindowCommit(graph, rows, committed, retained, laneRows, stepRows, k, start, width, format);
       if (kept)
-        DraftAttention::addWindowStore(graph, gathered, stored, kept, start, width);
+        DraftAttention::addWindowStore(graph, gathered, stored, kept, start, width, format);
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       require(std::memcmp(committed.contents(), stored.contents(), windowBytes) == 0,
               "a window commit of the first " + std::to_string(k) + " of retained rows " + std::to_string(path) +
@@ -1082,16 +1098,17 @@ void contextWindowCommit(MetalBackend &backend, uint32_t width) {
 // [s - 2048, s) are, byte for byte, those one store of those rows leaves,
 // while the lane's window, which goes on to rows [s, b), has lost the oldest
 // once b passes 2048. Before the window fills and once the ring wraps.
-void contextWindowCapturedInside(MetalBackend &backend, uint32_t width) {
-  const uint64_t windowBytes = DraftAttention::contextWindowBytes(width);
+void contextWindowCapturedInside(MetalBackend &backend, uint32_t width, DraftWindowFormat format) {
+  const uint64_t windowBytes = DraftAttention::contextWindowBytes(width, format);
   const uint64_t rowBytes = uint64_t{width} * 2;
-  const uint64_t codeBytes = width / 2, groupBytes = width / 64 * 4;
+  const bool exact = format == DraftWindowFormat::BFloat16;
+  const uint64_t codeBytes = exact ? rowBytes : width / 2, groupBytes = exact ? 0 : width / 64 * 4;
   Random random(0xc0de2000ULL + width);
   for (const auto [a, s, b] : {std::array{1000U, 1500U, 2900U}, std::array{5000U, 5500U, 6900U}}) {
     const MetalBuffer rows = randomBfloat(backend, uint64_t{b} * width, random, "draft context rows");
     const auto store = [&](CommandGraph &graph, uint32_t begin, uint32_t end, const MetalBuffer &window) {
       DraftAttention::addWindowStore(graph, backend.view(rows, begin * rowBytes, (end - begin) * rowBytes),
-                                     window, end - begin, begin, width);
+                                     window, end - begin, begin, width, format);
     };
     const auto allocate = [&](const char *label) {
       MetalBuffer window = backend.allocateBuffer(windowBytes, BufferStorage::Shared, label);
@@ -1120,6 +1137,7 @@ void contextWindowCapturedInside(MetalBackend &backend, uint32_t width) {
     for (uint64_t position = s - std::min(s, kWindow); position < s; ++position)
       for (const bool codes : {true, false}) {
         const uint64_t bytes = codes ? codeBytes : groupBytes;
+        if (!bytes) continue;
         require(std::memcmp(slot(captured.contents(), position, codes), slot(whole.contents(), position, codes),
                             bytes) == 0,
                 "a captured window's slot is not the one a store of its rows leaves");
@@ -1269,9 +1287,11 @@ int main(int argc, char **argv) {
         surroundingPhases(backend, shape, lanes);
       contextWriters(backend, shape);
       packedContextCommit(backend, shape);
-      contextWindow(backend, shape.hiddenSize);
-      contextWindowCapturedInside(backend, shape.hiddenSize);
-      contextWindowCommit(backend, shape.hiddenSize);
+      for (auto format : {DraftWindowFormat::Q4, DraftWindowFormat::BFloat16}) {
+        contextWindow(backend, shape.hiddenSize, format);
+        contextWindowCapturedInside(backend, shape.hiddenSize, format);
+        contextWindowCommit(backend, shape.hiddenSize, format);
+      }
       for (const uint32_t splits : kSplitCounts) {
         runCase(backend, 1, shape, {0, 0, 0, 0}, splits);
         runCase(backend, 2, shape, {2048, 2047, 0, 0}, splits);

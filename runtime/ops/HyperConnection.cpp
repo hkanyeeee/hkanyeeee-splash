@@ -2,6 +2,7 @@
 
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/KernelCalibration.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,15 @@ uint32_t HyperConnection::normGroupRows(uint32_t rows, uint32_t cores, uint32_t 
   return uint64_t{rows} * HYPER_CONNECTION_MAXIMUM_STREAMS <= uint64_t{rowThreadgroupsPerCore} * cores ? 1 : 2;
 }
 
+HyperNormMode HyperConnection::normMode(uint32_t hidden, uint32_t rows, const KernelCalibration &calibration) noexcept {
+  if (!calibration.simdgroupMma || rows * 4 > calibration.cores * 3) return HyperNormMode::Standard;
+  // The 30-core M2 Max sustains 1024 threads for this specialization. Keep
+  // the separate pass at 8-10 rows where its paired timings were steadier.
+  if (calibration.m2Moe && calibration.cores == 30 && hidden == 2048 && (rows < 8 || rows > 10))
+    return HyperNormMode::StagedCombine;
+  return HyperNormMode::Staged;
+}
+
 void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
                               HyperShape shape, uint32_t rows) {
   requireShape(shape);
@@ -61,7 +71,7 @@ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer emb
 void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                               metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                               HyperShape shape, uint32_t rows, metal::MetalBuffer branch,
-                              const HyperNormScratch &scratch, uint32_t groupRows, bool staged) {
+                              const HyperNormScratch &scratch, uint32_t groupRows, HyperNormMode mode) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
@@ -74,12 +84,9 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
     requireBytes(inject, uint64_t{shape.streams} * shape.width() * sizeof(float), "hyper-connection injection");
   if (injects || combines) requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
   if (combines) requireBytes(branch, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
-  // Apple7/8 use the proven low-register staged norm for narrow mixes.
-  // Keep combine as a separate dispatch there, retaining upstream fusion
-  // for the loaded and stream kernels.
-  const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_STREAM_ROWS;
-  if (quarters && staged && combines)
-    addCombine(graph, streams, branch, weights, shape, rows);
+  const bool staged = injects && rows <= HYPER_CONNECTION_NORM_STREAM_ROWS && mode != HyperNormMode::Standard;
+  const bool fused = combines && mode == HyperNormMode::StagedCombine && shape.hidden == 2048;
+  if (staged && combines && !fused) addCombine(graph, streams, branch, weights, shape, rows);
   // A mix binds its norm in the slots it does not use.
   std::vector<metal::MetalBuffer> bindings{std::move(streams),
                                            norm.buffer,
@@ -87,8 +94,9 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
                                            std::move(normalized),
                                            injects || combines ? weights : norm.buffer,
                                            combines ? branch : norm.buffer};
-  if (quarters && staged) {
-    graph.add("hyper_connection_norm_staged_" + std::to_string(shape.hidden), std::move(bindings),
+  if (staged) {
+    const char *name = fused ? "hyper_connection_combine_norm_staged_" : "hyper_connection_norm_staged_";
+    graph.add(name + std::to_string(shape.hidden), std::move(bindings),
               hyperParams(shape, rows, injects), {rows, 1, 1}, {HYPER_CONNECTION_NORM_QUARTER_THREADS, 1, 1});
     return;
   }

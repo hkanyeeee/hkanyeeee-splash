@@ -145,6 +145,17 @@ void PageStorage::copyPages(std::span<const PageCopy> copies) {
     }
 }
 
+bool PageStorage::sameFullPage(uint32_t a, uint32_t b) const {
+    if (form(a) != PageForm::Full || form(b) != PageForm::Full)
+        return false;
+    const auto left = spans(a);
+    const auto right = spans(b);
+    for (size_t i = 0; i < left.size(); ++i)
+        if (std::memcmp(left[i].data(), right[i].data(), left[i].size()) != 0)
+            return false;
+    return true;
+}
+
 void PageStorage::clearPages(std::span<const uint32_t> pages) {
     for (const uint32_t page : pages) {
         if (!isAllocated(page)) {

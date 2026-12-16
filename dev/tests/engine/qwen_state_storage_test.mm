@@ -400,13 +400,17 @@ void testExactCachedStatesRestoreEveryByte(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
   const test::ClaimScope start(governor, ClaimClass::Floor);
-  for (const ops::GdnStateFormat format : {ops::GdnStateFormat::Float32, ops::GdnStateFormat::BFloat16}) {
-    const std::string label = std::string(ops::formatName(format)) + " exact cached state: ";
+  for (const auto [format, window] : {std::pair{ops::GdnStateFormat::Float32, DraftWindowFormat::Q4},
+                                      std::pair{ops::GdnStateFormat::BFloat16, DraftWindowFormat::Q4},
+                                      std::pair{ops::GdnStateFormat::BFloat16, DraftWindowFormat::BFloat16}}) {
+    const std::string label = std::string(ops::formatName(format)) +
+                              (window == DraftWindowFormat::Q4 ? " Q4 window: " : " BF16 window: ");
     model::CompositeStateLayout layout = kStateLayout;
+    layout.draft.windowFormat = window;
     layout.target.format = format;
     layout.target.cachedCodes = false;
     require(layout.target.cachedCellBytes() == layout.target.cellBytes() &&
-                layout.cachedBytes() == layout.target.cellBytes() + kDraftState.windowBytes(),
+                layout.cachedBytes() == layout.target.cellBytes() + layout.draft.windowBytes(),
             label + "it is not a lane's cell and window");
     const uint64_t slotBytes = model::SlotFile::slotBytesFor(layout.cachedBytes());
     model::QwenStateStorage storage(
@@ -420,6 +424,7 @@ void testExactCachedStatesRestoreEveryByte(metal::MetalBackend &backend) {
     auto resident = storage.snapshot(0);
     require(resident && resident->residentBytes() == layout.cachedBytes(), label + "the RAM copy is not its size");
     fill(storage.current(0).stateBase, 13);
+    fill(storage.window(0), 15);
     require(!storage.beginRestore(0, *resident, true, {}, [] {}) && stateImage(storage, 0) == image,
             label + "a restore from RAM did not reproduce every byte");
     auto write = resident->offload({});
@@ -429,6 +434,7 @@ void testExactCachedStatesRestoreEveryByte(metal::MetalBackend &backend) {
     require(finishWhenReady(*write), label + "the disk write failed");
     write.reset();
     fill(storage.current(0).stateBase, 14);
+    fill(storage.window(0), 16);
     auto read = storage.beginRestore(0, *disk, true, {}, [] {});
     require(read && finishWhenReady(*read) && stateImage(storage, 0) == image,
             label + "a restore from the disk did not reproduce every byte");

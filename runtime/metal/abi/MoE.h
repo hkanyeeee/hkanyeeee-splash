@@ -72,14 +72,12 @@ inline uint32_t moe_matmul_rows(uint32_t rows, uint32_t tile_rows) {
 // the staged tile's matmuls (moe_column_tile): a route's output depends on its
 // expert's rows in the step.
 
-// Whether the staged expert passes run tile t of `tiles`, the grouping's
-// MoeTileDescriptors (on the GPU in device memory), on the column tile: at
-// most GGUF_COLUMN_ROWS live rows, its expert's only tile. The kernels,
-// the MoE test's expected tile kinds and the MoE benchmark's share of column
-// tiles all ask this.
+// A short tail after a full tile belongs to a matmul. The two-lane grouping
+// can also emit two adjacent column tiles for one expert, one per lane.
 template <typename Tiles>
 inline bool moe_column_tile(Tiles tiles, uint32_t t) {
-  return tiles[t].rows <= GGUF_COLUMN_ROWS && (t == 0 || tiles[t - 1].expert != tiles[t].expert);
+  return tiles[t].rows <= GGUF_COLUMN_ROWS &&
+         (t == 0 || tiles[t - 1].expert != tiles[t].expert || tiles[t - 1].rows <= GGUF_COLUMN_ROWS);
 }
 
 // The column tiles of the gate/up and down passes, whose grids the grouping
@@ -105,10 +103,12 @@ struct MoeGroupParams {
   uint32_t streamed;
   uint32_t lanes;
   uint32_t chained;
+  // Keep each lane's column vs matmul decision when grouping two verify blocks.
+  uint32_t lane_columns;
 };
 
-static_assert(sizeof(MoeGroupParams) == 36,
-              "MoE grouping parameters are 36 bytes on both sides");
+static_assert(sizeof(MoeGroupParams) == 40,
+              "MoE grouping parameters are 40 bytes on both sides");
 
 // The most rows of a narrow step (a verify block, ops::MoePlan::narrow),
 // whose gate/up pass reads its rows in place (MoeGgufGateUpParams): the rows

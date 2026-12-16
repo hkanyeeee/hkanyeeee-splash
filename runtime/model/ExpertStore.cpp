@@ -541,6 +541,11 @@ struct ExpertStore::Impl {
   bool primeFreeSlots = false;
   PromptReadOrder promptReadOrder = nullptr;
   bool fullPrefillStaging = false;
+  // The runner counts consecutive decode loads that needed no new slots.
+  // The encoder may already be building a graph. A stale count changes
+  // only speculation, since every block still runs its demand load.
+  bool pauseDecodeReadAhead = false;
+  std::atomic<uint32_t> decodeHits{0};
   // Per LoadUse, the round trips of the loads' host steps, which their
   // commands' completions add from Metal's thread.
   struct StepTimes final {
@@ -1081,6 +1086,7 @@ uint32_t ExpertStore::Impl::growingSize() const noexcept {
 // every command before succeeded (ExpertStore.hpp): no load is unfinished.
 // Logs a line with what moved and what the store holds after.
 uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live) {
+  decodeHits.store(0, std::memory_order_relaxed);
   const AwakeClock::time_point started = AwakeClock::now();
   Size &size = sizes[index];
   const uint32_t chunks = size.chunks.liveChunks();
@@ -1263,6 +1269,13 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
         partTiles.push_back({descriptors, counted->tiles});
       }
       route(index, partTiles, rows, use);
+      if (pauseDecodeReadAhead) {
+        const uint32_t hits = decodeHits.load(std::memory_order_relaxed);
+        if (loadUse != LoadUse::Decode || !pending.empty())
+          decodeHits.store(0, std::memory_order_relaxed);
+        else if (hits < blocks.size())
+          decodeHits.store(hits + 1, std::memory_order_relaxed);
+      }
       ++use.loads;
     } else if (pendingBlock != index) {
       throw std::logic_error("an expert load's round follows another block's load");
@@ -1331,6 +1344,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.elasticWhole = options.elasticWhole;
   impl.primeFreeSlots = options.primeFreeSlots;
   impl.fullPrefillStaging = options.fullPrefillStaging;
+  impl.pauseDecodeReadAhead = options.pauseDecodeReadAhead;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
   impl.files = std::move(streamed.sources);
@@ -1678,7 +1692,11 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // step routes.
   const bool cycle = impl.cycleLoad(rows);
   const bool nextStreams = block + 1 < impl.blocks.size() && impl.streams(block + 1);
-  const bool predicted = cycle && nextStreams;
+  // After a run of hits the predicted routes can still read hundreds of
+  // MiB per request. Keep the resident passes beside the load either way.
+  const bool pause = impl.pauseDecodeReadAhead && use == LoadUse::Decode && parts.front().buffers->lanes == 1 &&
+                     impl.decodeHits.load(std::memory_order_relaxed) >= impl.blocks.size();
+  const bool predicted = cycle && nextStreams && !pause;
   // After the last demand read, start the next block in the staging places
   // the current repack leaves free. A full chunk uses the whole staging
   // after repack, as does a model without an ordered prefetch.
@@ -1765,6 +1783,7 @@ void ExpertStore::release() {
   // readers end the pieces they took, and it is forgotten.
   impl.retireAhead();
   impl.ahead.block = impl.plan.block = kNoSlot;
+  impl.decodeHits.store(0, std::memory_order_relaxed);
   for (Impl::Block &block : impl.blocks) {
     std::ranges::fill(block.slot, kNoSlot);
     block.resident = 0;

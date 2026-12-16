@@ -178,16 +178,27 @@ ops::DraftVocabulary DFlashDraft::vocabulary(ops::DraftVocabulary subset,
 DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
                                   std::span<const std::span<const uint32_t>> tokens,
                                   std::span<const ops::DraftTreeLane> lanes) const {
-  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> anchors{};
-  if (cacheLengths.size() != lanes.size() || lanes.size() > anchors.size())
+  DFlashDraftStep result{cacheLengths, lanes, {}};
+  if (cacheLengths.size() != lanes.size() || lanes.size() > result.laneVocabularies.size() ||
+      tokens.size() != lanes.size())
     throw std::invalid_argument("a draft step's lanes, a batch's at most, each have a cache length and a tree");
-  std::ranges::transform(lanes, anchors.begin(), &ops::DraftTreeLane::anchor);
-  const auto activeAnchors = std::span(anchors).first(lanes.size());
-  if (narrowSubset_ != ops::DraftVocabulary{}) {
-    const ops::DraftVocabulary narrow = vocabulary(narrowSubset_, tokens, activeAnchors);
-    if (narrow != ops::DraftVocabulary{}) return {cacheLengths, lanes, narrow};
+  for (size_t i = 0; i < lanes.size(); ++i) {
+    const auto history = tokens.subspan(i, 1);
+    const std::span<const uint32_t> anchor(&lanes[i].anchor, 1);
+    auto &choice = result.laneVocabularies[i];
+    if (narrowSubset_ != ops::DraftVocabulary{})
+      choice = vocabulary(narrowSubset_, history, anchor);
+    if (choice == ops::DraftVocabulary{})
+      choice = vocabulary(subset_, history, anchor);
+    // The larger subset covers both lanes when their omitted intervals
+    // nest. Fall back to the whole head for disjoint or crossing intervals.
+    auto &head = result.vocabulary;
+    if (!i || (choice.leading >= head.leading && choice.trailing <= head.trailing))
+      head = choice;
+    else if (choice.leading > head.leading || choice.trailing < head.trailing)
+      head = {};
   }
-  return {cacheLengths, lanes, vocabulary(subset_, tokens, activeAnchors)};
+  return result;
 }
 
 const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const {
@@ -201,7 +212,8 @@ void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
                                const DFlashDraftStep &step) const {
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
-                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
+                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap,
+                std::span(step.laneVocabularies).first(step.lanes.size()));
 }
 
 void DFlashDraft::addContextPrefill(
@@ -224,7 +236,7 @@ void DFlashDraft::addContextPrefill(
                          const metal::MetalBuffer &window) {
     ops::DraftAttention::addWindowStore(graph,
                                         backend_.view(buffers.hidden, compactRow * rowBytes, count * rowBytes),
-                                        window, count, startPosition, layout.hiddenSize);
+                                        window, count, startPosition, layout.hiddenSize, layout.windowFormat);
   };
   for (const DFlashPrefillSpan &span : spans)
     store(span.compactRow, span.rows, span.startPosition, span.window);
@@ -244,7 +256,7 @@ void DFlashDraft::addContextRebuild(metal::CommandGraph &graph,
       ring.size() != layout.layers)
     throw std::invalid_argument("invalid draft context rebuild");
   ops::DraftAttention::addWindowLoad(graph, window, buffers.hidden, rows, startPosition,
-                                     layout.hiddenSize);
+                                     layout.hiddenSize, layout.windowFormat);
   const DFlashPrefillSpan span{0, rows, startPosition, ring, window};
   addContextKv(graph, buffers, rows, {&span, 1});
 }
@@ -426,7 +438,7 @@ void DFlashDraft::addContextCommit(
           graph, buffers.hidden, buffers.windows[lane],
           backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
           backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
-          std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
+          std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize, layout.windowFormat);
 
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const ops::Projection &projection = contextKvProjections_[layer];

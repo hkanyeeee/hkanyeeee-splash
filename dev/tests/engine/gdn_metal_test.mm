@@ -569,11 +569,17 @@ struct RaggedRun final {
 // carry byte for byte and its recurrent state's codes as the CPU makes them
 // of the split's state, and the whole command equals the split; with an fp32
 // state, whose segments are invisible, it also equals the single pass.
-void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
+void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format,
+                           bool blockScan = false) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) + " " +
-                            std::string(splash::ops::formatName(format)) + " captured states: ";
-  const std::vector<RaggedLane> lanes{
+                            std::string(splash::ops::formatName(format)) +
+                            (blockScan ? " block scan checkpoint: " : " captured states: ");
+  std::vector<RaggedLane> lanes{
       {0, 37, {17}}, {37, 1000, {1, 333, 998, 1000}}, {1037, 611, {300, 302}}, {1648, 400, {}}};
+  // On M2 Max an internal checkpoint can leave the last 32 rows on the
+  // ordinary scan after a 2016-row block scan. Compare this transition
+  // against an actual split with the exact BF16 state.
+  if (blockScan) lanes = {{0, 2048, {2016}}};
   const uint32_t tokens = 2048;
   GdnPrefillBuffers source = randomPrefill(backend, shape, tokens);
   const uint64_t elements = source.recurrentIn.sizeBytes() / 4;
@@ -635,7 +641,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     GDN::addPrefill(capturing, backend,
                     rows(captured, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
                          captured.convolution[lane], captured.recurrent[lane]),
-                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane]);
+                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane], true, blockScan);
     const bool atEnd = !ragged.captures.empty() && ragged.captures.back() == ragged.tokens;
     dispatches += 2 * (ragged.captures.size() - (atEnd ? 1 : 0) + 1) + 1 + ragged.captures.size();
     GDN::addPrefill(whole, backend,
@@ -653,11 +659,17 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
       GDN::addPrefill(parts, backend,
                       rows(split, ragged.rowBegin + begin, end - begin, convolution, recurrent, convolutionOut,
                            recurrentOut),
-                      shape, end - begin, format, GdnHeadOrder::Grouped);
+                      shape, end - begin, format, GdnHeadOrder::Grouped, {}, false, blockScan);
       convolution = convolutionOut;
       recurrent = recurrentOut;
       begin = end;
     }
+  }
+  if (blockScan) {
+    ++dispatches; // The first segment also computes the block coefficients.
+    for (const auto *graph : {&capturing, &parts})
+      require(graph->dispatches().size() > 2 && graph->dispatches()[2].pipelineName == "gdn_block_scan",
+              label + "missing block scan before checkpoint");
   }
   require(capturing.dispatches().size() == dispatches,
           label + "a cached state does not add one prepare and one scan inside the rows, and one quantize");
@@ -713,7 +725,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     GDN::addPrefill(exactCapturing, backend,
                     rows(exact, lanes[lane].rowBegin, lanes[lane].tokens, source.convolutionIn, source.recurrentIn,
                          exact.convolution[lane], exact.recurrent[lane]),
-                    shape, lanes[lane].tokens, format, GdnHeadOrder::Grouped, exact.captures[lane], false);
+                    shape, lanes[lane].tokens, format, GdnHeadOrder::Grouped, exact.captures[lane], false, blockScan);
   }
   submit(exactCapturing);
   for (size_t lane = 0; lane < lanes.size(); ++lane)
@@ -723,6 +735,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
            "an exact cached state differs from the split's state of lane " + std::to_string(lane) + " at row " +
                std::to_string(lanes[lane].captures[index]));
     }
+  sameRows(exact, split, "the split with exact states");
   sameRows(captured, split, "the split");
   if (format == GdnStateFormat::Float32)
     sameRows(captured, single, "the single pass");
@@ -860,6 +873,9 @@ void run(const std::string &metallib) {
       runBfloatStateCase(backend, shape, tokens);
     for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
       runCapturedStatesCase(backend, shape, format);
+    if (shape.packedWidth == 12544 && backend.capabilities().appleGpuFamily == 8 &&
+        backend.capabilities().gpuCoreCount == 30)
+      runCapturedStatesCase(backend, shape, GdnStateFormat::BFloat16, true);
   }
   std::cout << "gdn_metal_test passed\n";
 }

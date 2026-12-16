@@ -161,6 +161,8 @@ struct ExpertStoreOptions final {
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
   uint32_t lanes = SPLASH_DEFAULT_LANES;
+  // Pause speculative reads after a model's worth of decode loads hit.
+  bool pauseDecodeReadAhead = false;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {

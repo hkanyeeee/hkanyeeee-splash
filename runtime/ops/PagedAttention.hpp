@@ -347,10 +347,11 @@ public:
   // (metal/abi/PagedAttention.h) that cover each sequence's history: each
   // sequence's tiles of kAttentionTileRows rows, its tile t's list into list
   // blocks.list + its list + t. A list holds at most blocks.stride entries,
-  // which the masks' rows must keep to.
+  // which the masks' rows must keep to. compactTree allows the single-pass
+  // scan for the few tiles of a verify step.
   static void addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,
                             std::span<const BlockListRows> sequences, const AttentionRows &rows,
-                            const AttentionBlocks &blocks);
+                            const AttentionBlocks &blocks, bool compactTree = false);
   // Stages one layer's history for a prefill that reads it apart from the
   // pool (SplashKvStageParams, kernels/shared/kv_stage.metal): copies the K/V
   // of pages [firstPage, firstPage + pages) of poolTable, in the pool's layer

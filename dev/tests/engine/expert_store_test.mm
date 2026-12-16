@@ -361,13 +361,14 @@ void verifyLanes(MetalBackend &backend, Buffers &b, const StepPlan &step) {
 // The output rows of one MoE dispatch of `weights` over the first rows of a
 // step's input, routing a decode step's lanes' verify blocks.
 std::vector<uint16_t> runWeights(MetalBackend &backend, const BlockMoeWeights &weights, Buffers &b,
-                                 const StepPlan &step) {
+                                 const StepPlan &step, size_t *dispatches = nullptr) {
   const MoePlan &plan = step.plan;
   allocate(backend, b, plan);
   std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
   verifyLanes(backend, b, step);
   CommandGraph graph;
   splash::test::addMoeStep(graph, b.moe, weights, plan);
+  if (dispatches) *dispatches = graph.dispatches().size();
   static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
   const auto *output = static_cast<const uint16_t *>(b.moe.output.contents());
   return {output, output + uint64_t{plan.rows()} * plan.shape().hiddenSize};
@@ -614,6 +615,48 @@ int primeFreeSlots(MetalBackend &backend, const MoeShape &shape, const std::file
     if (runWeights(backend, block, b, row) != want) return 1;
   printf("after-warmup expert priming preserves warm slots and resident outputs ok\n");
   return 0;
+}
+
+// Two streamed blocks, with the same router. Run the first alone until its
+// repeated hits pause prediction, then make the second miss on demand.
+void pauseDecodeReadAhead(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  auto options = storeOptions(arenaBytes(m, shape.experts + 3) + kSpareBytes, file.blocks, shape);
+  options.pauseDecodeReadAhead = true;
+  ExpertStore store(backend, file.blocks, shape, options);
+  growToCap(store);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  Buffers b;
+  freshRows(backend, b, shape);
+  const StepPlan decode = decodeStep(shape, 1, 1);
+  const auto run = [&](uint32_t block, const StepPlan &step) {
+    const auto want = runWeights(backend, m.weights, b, step);
+    size_t dispatches = 0;
+    require(runWeights(backend, streamed[block], b, step, &dispatches) == want,
+            "pausing decode prediction changed the routed output");
+    return dispatches;
+  };
+  const size_t cold = run(0, decode);
+  require(run(0, decode) == cold && run(0, decode) == cold, "paused before a model's worth of hits");
+  require(run(0, decode) < cold, "continued predicting on a warm decode");
+  const uint64_t reads = store.stats().uses[1].read;
+  run(1, decode);
+  require(store.stats().uses[1].read > reads && run(0, decode) == cold, "miss did not restart prediction");
+  run(0, decode);
+  require(run(0, decode) < cold, "prediction did not pause a second time");
+  run(0, prefillStep(shape, 1));
+  require(run(0, decode) == cold, "prefill did not reset prediction");
+  run(0, decode);
+  require(run(0, decode) < cold && store.releaseAboveFloor(), "could not shrink while prediction was paused");
+  require(run(0, decode) == cold, "shrink did not reset prediction");
+  run(0, decode);
+  run(0, decode);
+  require(run(0, decode) < cold, "prediction did not pause after shrink");
+  store.release();
+  require(store.restore(splash::test::admitAll) && run(0, decode) == cold, "restore did not reset prediction");
+  printf("streamed experts: decode read-ahead pauses on hits and resumes on a miss, prefill or resize ok\n");
 }
 
 // A long prefill chunk's loads are recycled before the experts a decode step
@@ -2292,6 +2335,7 @@ int main(int argc, const char *argv[]) {
       int failures = elasticWholeLayout(backend, kShapes[0], directory.path());
       failures += elasticWholeLayout(backend, kShapes[0], directory.path(), true);
       failures += primeFreeSlots(backend, kShapes[0], directory.path());
+      pauseDecodeReadAhead(backend, kShapes[0], directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);

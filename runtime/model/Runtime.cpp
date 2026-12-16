@@ -458,6 +458,8 @@ struct Runtime::Impl {
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
+    // Did this request's last lookup-only cycle retain less than a draft block?
+    bool shortLookup = false;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
     // first (keepChances), for the choice of a cycle's rows (laneCurve):
@@ -2277,6 +2279,9 @@ struct Runtime::Impl {
                                              .auxiliaryOut = out.auxiliary};
     const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr};
     CommandGraph graph;
+    // Prepare both prefill selectors even if this history only uses one.
+    if (operators.calibration().m2Moe && operators.calibration().cores == 30)
+      graph.prepareAlternates();
     SpilledKvReads reads;
     static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
                                               {0, geometry.target.layers}, nullptr));
@@ -3429,7 +3434,7 @@ struct Runtime::Impl {
     ops::DraftAttention::addWindowCommit(graph, decodeArena->all(DecodeTensor::ContextHidden),
                                          window, decodeArena->get(lane, DecodeTensor::RetainedRows),
                                          decodeArena->get(lane, DecodeTensor::LaneLayout), step.rows, rows, position,
-                                         geometry.draft.hiddenSize);
+                                         geometry.draft.hiddenSize, geometry.draft.windowFormat);
   }
 
   // A verify's selection, acceptance and commits, which end its cycle's last
@@ -3652,6 +3657,8 @@ struct Runtime::Impl {
       // stop token cut the path).
       const uint32_t accepted =
           std::min(laneResult.accepted, laneResult.retained - 1);
+      if (lookupOnly)
+        entry.shortLookup = laneResult.retained < kDraftRows;
       const uint32_t verified = std::min(laneResult.rows.rows, laneResult.maximumRetained) - 1;
       results.push_back({entry.id,
                          0,
@@ -4536,11 +4543,31 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // seven positions. Verify them in the same expert round on a single lane.
   const auto family = impl_->model.descriptor.family();
   const bool lookupFamily = (family == "Qwen3.6-35B-A3B" && !impl_->verifyBudget) || family == "Qwen4-35B-A3B";
-  const bool lookupOnly = width == 1 && !constrained && !impl_->forcedStep && lookupFamily &&
+  const bool canLookup = width == 1 && !constrained && !impl_->forcedStep && lookupFamily &&
       impl_->backend.capabilities().appleGpuFamily == 8 &&
       !Impl::samplingEnabled(*requests[0]) &&
-      requests[0]->lookupLength >= kDraftRows && proposals[0].chain >= kDraftRows + 3 &&
+      requests[0]->lookupLength >= kDraftRows && proposals[0].chain &&
       !proposals[0].forced && impl_->mostStepRows >= kDecodeRows;
+  bool lookupOnly = canLookup && proposals[0].chain >= kDraftRows + 3;
+  if (canLookup && impl_->costLine && impl_->backend.capabilities().plannedGpuCores() == 30) {
+    Impl::Request &entry = *requests[0];
+    // After an early rejection (e.g. a changing line number), let the
+    // draft compete on the 8-15 token matches until a longer copy succeeds.
+    if (entry.shortLookup && entry.lookupLength < kDecodeRows)
+      lookupOnly = false;
+    // A short loop can point straight at the prompt's end, then back at
+    // the anchor itself. Continue the period for one full verify step.
+    if (depths[0] == kDecodeRows - 1) {
+      const auto period = entry.lookup.repeatingSuffix(2 * kDecodeRows);
+      if (!period.empty()) {
+        proposals[0].chain = depths[0];
+        entry.lookupChain.resize(depths[0]);
+        for (uint32_t at = 0; at < depths[0]; ++at)
+          entry.lookupChain[at] = period[at % period.size()];
+        lookupOnly = true;
+      }
+    }
+  }
   if (lookupOnly) {
     // The host chain overwrites LaneLayout, which the previous tail reads.
     // Drain it before laying out rows and emit RoPE as the draft command.
@@ -4585,8 +4612,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // chain as far as the step's rows may reach along it.
     std::array<uint32_t, kDecodeRows> path{*entry.pendingToken};
     const uint32_t chain = std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
-    std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
-                path.begin() + 1);
+    if (lookupOnly)
+      std::copy_n(entry.lookupChain.begin(), chain, path.begin() + 1);
+    else
+      std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
+                  path.begin() + 1);
     impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain), layers);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (!impl_->plainRows)

@@ -49,15 +49,14 @@ enum class RuntimeResourceStage {
 [[nodiscard]] std::string_view
 runtimeResourceStageName(RuntimeResourceStage stage);
 
-// What /status reports of the loaded model, the build and the KV pages.
+// Runtime cache settings and the model, build and KV details for /status.
 // Both digests are SHA-256 in lowercase hex.
 struct RuntimeCacheIdentity {
   // The combined manifest of every model the runtime loaded.
   std::string modelLayoutSha256;
   std::string buildId;
   kv::Layout kvLayout;
-  // The target's RoPE scaling, which every key the KV pages hold went
-  // through.
+  // The target's RoPE scaling applies to all cached keys.
   model::RopeScaling ropeScaling;
   // The target model's manifest.
   std::string targetModelSha256;
@@ -65,6 +64,7 @@ struct RuntimeCacheIdentity {
   // every cached page and state was computed at.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  bool splitPromptReplay = false;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -72,11 +72,8 @@ struct RuntimeCacheIdentity {
                                                             std::string_view buildId, kv::Layout targetKvLayout,
                                                             model::RopeScaling ropeScaling);
 
-// The name of the directory a persistent cache tier keeps its files in:
-// what its copies hold, from the models that computed them, the KV and
-// state layouts, the target's RoPE scaling, bf16 activations and the format
-// of the cache's files. The build is not part of it; a change to what a copy holds bumps
-// the cache's format instead.
+// Persistent directories distinguish models, KV and state layouts, RoPE,
+// activations, prompt replay policy and file formats across builds.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
 
