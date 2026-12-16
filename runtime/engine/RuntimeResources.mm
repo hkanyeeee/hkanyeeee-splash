@@ -792,8 +792,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     logLine("--max-memory capped: its ", gibibytes(config.maximumMemoryBytes), " exceed the most it can set on this Mac, ",
             gibibytes(hardBudgetBytes), ", Metal's recommended working set less its margin.");
   if (config.model.decodeTrialAssembly &&
-      (config.maximumMemoryBytes != (42ull << 30) || hardBudgetBytes != config.maximumMemoryBytes ||
-       requestedContextTokens != 262144 || config.model.capabilities.maximumContextTokens != requestedContextTokens))
+      !model::windowDecodeBudget(config.maximumMemoryBytes, hardBudgetBytes, requestedContextTokens,
+                                 config.model.capabilities.maximumContextTokens))
     throw RuntimeResourcesError(RuntimeResourceStage::Configuration, "comparison budget or context mismatch");
   model::StreamableWeights streamable;
   // The arenas of the model by what streams of it, and those of a runtime

@@ -122,13 +122,23 @@ enum class VerifyRows : uint8_t {
   All,
 };
 
+// Keep the original 42 GiB comparison profile. At 40 GiB the planner
+// determines the smaller resident window; never opt into extended RoPE.
+inline constexpr bool windowDecodeBudget(uint64_t requested, uint64_t effective,
+                                         uint32_t context, uint32_t native) noexcept {
+  if (requested != effective || native != 262144)
+    return false;
+  return (requested == (42ull << 30) && context == native) ||
+         (requested == (40ull << 30) && context <= native);
+}
+
 inline ops::DecodeTrial windowDecodeTrial(const DeviceCapabilities &device, const ModelDescriptor &model,
     VerifyRows rows, kv::Format kv, ops::GdnStateFormat state, bool exact, uint64_t requestedBytes,
     uint64_t effectiveBytes, uint32_t context) noexcept {
   const char *option = std::getenv("SPLASH_231_DECODE");
   const bool eligible = model.decodeTrialAssembly && rows == VerifyRows::All && kv == kv::Format::BFloat16 &&
-      state == ops::GdnStateFormat::Float32 && exact && requestedBytes == (42ull << 30) &&
-      effectiveBytes == requestedBytes && context == 262144 && model.capabilities.maximumContextTokens == context;
+      state == ops::GdnStateFormat::Float32 && exact &&
+      windowDecodeBudget(requestedBytes, effectiveBytes, context, model.capabilities.maximumContextTokens);
   return ops::decodeTrial(device, eligible, option ? option : "");
 }
 
