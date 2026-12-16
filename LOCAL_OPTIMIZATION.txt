@@ -1,5 +1,40 @@
 Goal: speed up this machine's existing Qwen3.8-27B UD-Q6_K Splash service by 50%-500%, prioritize quality, prove with benchmarks. NOT ACHIEVED; goal remains active.
 
+2026-12-16 | 三项联合整机验证通过，发布构建 src-660d0c927d668366b93f4b088d5fb544ea27c89f6cf24910c5184b28af95d090
+- 旧版 80d9139a 与新版按 ABBA 顺序独立启动，单服务、本机 HTTP、Qwen3.8-27B UD-Q6_K。沿用线上 42 GiB、BF16 KV、FP32 state、exact、verify-rows all、both、磁盘 KV 关闭。两版 ANE 均分担 52.94%，起点 512 行。以下三项是联合发布前的独立实验记录。
+- 每轮一次预热，8 个计时请求，seed 42、temperature 0、关闭思考。含 10741 和 11031 token 冷输入、增量命中、代码、JSON、工具调用和短问答。32 个计时请求全部成功，两组各 8 对的消息、工具名及参数、结束原因一致，忽略随机调用 ID。每轮实际预填充 24774、复用 31936、输出 536 token，86 个周期，草稿接受 442/597。各轮峰值 28.357 GiB，内存压力正常，温度状态正常。
+- 客户端计时总和 123.317 → 121.000 秒，等量提速 1.92%（正序 2.02%，逆序 1.81%）。三次冷输入首 token 延迟合计提速 2.02%，三次命中请求墙钟合计提速 1.13%。按模型阶段累计时间，预填充 439.98 → 448.10 token/s，解码每周期 58.82 → 58.26 ms。工作负载偏长输入，未覆盖超长上下文、并发和默认 xhigh 推理，不能据此估算请求 P95 或承诺其他场景收益。
+- 不计启动与校准。隔离环境漏建计数器和 ANE owner 标记的两次设置尝试单独留档，修复后才开始 ABBA。整机原始记录与上线验证见本机 build/m4-serving-20261216/。保留旧版及其校准，当前构建的 serve-q6.rollback.sh 为原启动脚本备份。
+
+2026-12-16 | Decode 并行 Gate/Up（发布前实验）
+- 基线 80d9139a。仅改现有 5120 → 17408、8/16 行的并行 Gate/Up。主机和 Metal 共用原有的四分区约束。最后到达的线程组用两个 SIMD 组归约，每线程负责相邻两列，保持 FP32 累加顺序、SiLU 前的 BF16 舍入、计数器同步和既有缓冲大小。未采用单独缩窄 Q6 元数据读取或线程组重排。
+- 取本机 UD-Q6_K 全部 64 层的真实 Gate/Up 权重，使用固定种子的合成稠密激活、预制 Table16，正逆序各一轮，交替新旧顺序。旧版入口和模板命名空间均隔离。早期仅改入口名的对照有模板合并风险，已作废。
+- 每次提交重复 4 次，每层每行数共 40 对。8 行 GPU 分层中位数之和 18.561 → 18.258 ms，等工作量提速 1.66%。16 行 30.462 → 29.746 ms，提速 2.41%。正逆序下各 64/64 层 GPU 中位数均下降。
+- 完整生产着色器加独立旧版，单次提交只执行一次，每层每行数共 80 对。8/16 行的 GPU 分层中位数之和分别提速 2.00% 和 2.42%，各 64/64 层改善。提交到完成中位数之和分别为 28.790 → 28.388 ms（+1.42%，64/64）和 44.348 → 43.650 ms（+1.60%，61/64）。墙钟分层 P95 之和分别提速 1.96% 和 1.91%，仍有 14 层和 1 层回退。
+- 对墙钟中位数或 P95 有回退的 17 层另测 400 对。两种行数的 GPU 中位数、GPU P95 和墙钟中位数逐层改善。8 行墙钟 P95 仍有 4 层回退，最差第 13 层提速比 -9.04%。保留尾延迟风险。各层分位数之和不能代表请求分位数。未计入权重装载、激活准备或其余算子，未测整机生成速度，不能与下方收益相加。
+- 全部计时提交逐位核对 BF16 gate 和输出，检查保护区和计数器，预热另核对 FP32 部分和。生产库上用合成权重对照分开投影，20 种组合 × 2 个行数均逐位一致。真实权重的 5 种组合各取一层通过 Metal API 和 GPU 验证。执行计划、分页注意力 CPU 测试和架构检查通过。
+- 已从本机只读挂载的 Metal 工具链重建生产库和集成测试库，补齐下方 Attention 当时的验证缺口。当前源码的 rescale flags 标量参考、M4 prefill、SME 与新增配对回归在普通和 Metal 验证模式下通过。工具链已卸载，服务未改动。原始数据、复跑脚本及哈希见 build/m4-gate-20261216/。下一步需在独立服务窗口核对固定种子输出、接受数、吞吐和请求尾延迟。
+
+2026-12-16 | Decode 单序列 Attention（发布前实验）
+- 维持 verify-rows all。StepCosts::block 在单序列下最多 8 行。auto 会改变每轮行数和固定种子可重复性，当前还会关闭 both，未用它替换线上调度。未测 auto 的整机收益。
+- 仅将已启用 rescale flags 的 BF16 Verify 单序列门槛从 32768 降到 4096 个已提交 token。保留原有模型、设备、行数、精度、布局限制，Metal 代码、分片、归约顺序和内存规划不变。无新增适用范围外的提速主张。
+- 本机生产 metallib，合成 Page32 KV、链式及分叉验证树。8 行、16 种历史长度（4096–32767）共 32 组，每组正反交替 64 对，每次提交重复 8 次同一层的 split 和 reduce。GPU 中位数之和 90.872 → 86.368 ms，等量提速 5.21%。提交到完成中位数之和 97.384 → 92.915 ms，提速 4.81%。合并两轮后 32 组 GPU 及墙钟中位数和 P95 均改善。
+- 单次提交一层、1–8 行、6 种历史长度、两种树共 96 组，每组 100 对，19200 次计时输出逐位相同，另在计时前逐位比对 partials 和 statistics。GPU 中位数和 P95 全部改善，墙钟中位数全部改善，墙钟 P95 有 8 组变慢，最差提速比 -9.12%。该 8 组另测 300 对均转正，仍需关注真实请求尾延迟。
+- verify_budget、执行计划、分页注意力 CPU 测试和架构检查通过。当前 Xcode 无独立 Metal 编译组件，新增标量参考及越界检查用生产库配主机写入 KV、归档 1.7.4 集成测试库配 GPU 写入 KV，普通和 Metal 验证模式均通过。未跑完整模型、HTTP 或固定 seed 端到端对照。原始数据和复跑脚本见 build/m4-decode-20261216/。与 Prefill 结果不可相加。
+
+2026-12-16 | P0 Prefill 首轮实验（发布前实验）
+- 基线 80d9139a。M4 Max 的 SME 分工在输出宽度至少 5120 时从 15% 调到 3/16，按已有权重和结果缓冲容量向下取整至 64 列。窄矩阵保留 15% 目标。保持 1024 行门槛、计算顺序、精度及内存规划。共享的预填充临时张量按 2048 行分配，不能按单个 1024 行块估算。
+- 从本机 UD-Q6_K 取 24 组真实权重切片，使用合成 BF16 激活和残差，分别测 1024 和 2048 行。两轮反向交替 A/B，每个用例每版共 40 次计时。提交到完成含 CPU、GPU 和 RowCopy。3840 次计时输出均与纯 GPU 逐位相同，保护区完整。48 个用例的中位数均下降，中位数之和 520.799 → 502.232 ms，等工作量提速 3.70%。50 格式 prefill、leading、M4 Metal API/GPU 验证、架构检查通过。
+- 47/48 个用例 P95 改善，1024 行 Q6Pack FFN down 的 P95 慢约 0.49%。另对 down 三种格式各补测 100 对，1024 行有两组 P95 略慢，最大约 0.12%。原始数据、复跑脚本见 build/m4-sme-20261216/。仅代表热投影，未测真实请求、ANE 同时运行、整机峰值或端到端提速。下一步需在独立服务窗口对照长提示、增量输入、固定 seed 生成和尾延迟。
+
+2026-12-14 | 后续优化备忘（仅静态分析，待验证）
+- 基线为 80d9139a，Splash 1.7.5 合并版。本机 serve-q6.sh 指向 M4 Max 40 核、Qwen3.8-27B UD-Q6_K、42 GiB、BF16 KV、FP32 state、exact、context 262144、verify-rows all、SPLASH_231_DECODE=both、max-cache-disk 0。下方旧记录的 44 GiB 和 SSD 缓存配置属于历史版本。
+- P0 Prefill | runtime/ops/SmePrefill.cpp 的 project 每次重新打包权重和激活，addSmePrefill 另做 RowCopy。先判断这些工作有多少未被 GPU 并行掩盖，再考虑分块双缓冲、有限复用或减少写回。保持 scratch 互不重叠，计入 42 GiB 预算。独立评估 smePrefillColumns 的 1024 行门槛和约 15% 固定分工，按形状、格式、行数及 ANE 并行情况校准。
+- P0 Decode | runtime/model/ModelFactory.hpp 的 windowDecodeTrial 要求 VerifyRows::All。直接切 auto 会同时关闭 both 控制的并行 Gate/Up 和 Attention rescale flags，无法隔离调度收益。研究兼容路径，分开比较调度和 kernel 的贡献。参考 Runtime.cpp、StepCosts.cpp、VerifyBudget.hpp。保留 all 对照，单独检查 auto 对固定 seed 可重复性的影响。
+- P1 | LinearGguf.cpp 的 prefillGeometry 在 257–511 行走 General，评估中等长度专用分块。PagedAttention.cpp 的 flags 限单序列、历史至少 32768、最多 8 行等条件，研究 9–16 行双 tile 的 KV 读取复用。localPairShape 仅覆盖 8/16 行，按实际验证行数分布决定是否扩展。
+- P2 | Q5/Q6 解包和元数据访存，以及保持归约顺序的 KV 页访问。旧记录已否决的 draft 窗口调整、Q/O 近似复用、宽三阶段 attention、CPU 词表分片等，优先查看历史证据。
+- 后续区分冷启动后未缓存的长提示、缓存命中的增量输入和长上下文生成。分别看实际计算的 prefill tokens/s、首 token 延迟、每轮耗时与接受数、输出 tokens/s、峰值内存及输出一致性。此次未跑测试、未改服务，优先级为研究判断，无已验证提速数字。
+
 Latest update 2026-11-06 ~05:03 China (user-authorized storage cleanup COMPLETE; deployed service unchanged):
 - User authorized removing completed experiment caches and obsolete pre1.5 caches under splash_server_config/cache. Retired97closed KV/state namespaces:54internal experiment caches,34external historical/cold cohort caches,9legacy server/benchmark namespaces. Exact flat five-file allowlist, protected production/model/runtime paths, open-file checks and exclusive namespace locks enforced before deletion. Copied and SHA-verified all cache records/locks plus file metadata before removing bulk slots;97/97deleted,0skipped. No raw responses, tensor captures, training artifacts, scripts, reports, source commits or model weights removed.
 - APFS clones make summed directory sizes overcount physical use. Actual measured free space: INTERNAL46.555->194.585GiB (+148.029GiB); external268.343->910.494GiB (+642.151GiB). Cleanup manifest/index backups: /Users/cofiavcin/splash_server_config/storage-cleanup-20261106-045700; small technical cleanup records also at /Volumes/1tssd/splash-experiments/storage-cleanup-20261106. Unused old cache roots benchmark-*,q6-1.2.1,mlx-1.3.2,packed removed. packed was a legacy five-file KV/state cache, NOT current model packing. Active cache/q6-1.3.2 retained despite its historical directory name; current1.5/local service still uses it with32GiB limit.

@@ -160,7 +160,7 @@ inline void decode(device const bfloat *table,device const float *sums,device uc
   typedef Shape<F> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per chain
-  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
+  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = GGUF_REGISTER_PAIR_SPLITS;
   const ulong tileSums = table16_sums_per_tile(K);
   const uint units = spans / S::UnitSpans;
   const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
@@ -302,26 +302,30 @@ inline void pair(device const bfloat *table,device const float *sums,device ucha
   if(sg<Groups)decode<G,L,Columns>(table,sums,g0,g1,gm,gate_partials,p,tg,sg,lane,glut,gcoefs);
   else decode<U,L,Columns>(table,sums,u0,u1,um,up_partials,p,tg,sg-Groups,lane,ulut,ucoefs);
   device atomic_uint *counter=counters+(p.out_offset+tg.x*Columns)/Columns;
-  if(p.splits>1){if(!split_arrive_last(counter,p.splits,tid,arrival))return;split_release(counter,tid);}
-  else threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-  if(sg>=Groups)return;
-  const auto l=sgmatrix::lane_map(lane);const uint base=p.out_offset+tg.x*Columns+sg*GGUF_REGISTER_COLUMNS;
+  if (!split_arrive_last(counter, GGUF_REGISTER_PAIR_SPLITS, tid, arrival)) return;
+  split_release(counter, tid);
+
+  // The last threadgroup uses both SIMD groups to reduce adjacent columns,
+  // two per thread. Keep split order and the BF16 rounding before SiLU.
+  static_assert(Columns == 16 && Groups == 1);
+  const uint column = p.out_offset + tg.x * Columns + 2 * (tid % 8);
+  const uint row = tid / 8;
 #pragma unroll
-  for(uint r=0;r<L;++r)
-#pragma unroll
-    for(uint nf=0;nf<2;++nf)
-#pragma unroll
-      for(uint i=0;i<2;++i){
-        const uint column=base+nf*8+l.fm,row=r*8+l.fn+i;
-        const auto partial=[&](uint s){const ulong at=((ulong(r)*p.splits+s)*8+l.fn+i)*p.out_stride+column;return float2(gate_partials[at],up_partials[at]);};
-        float2 value=partial(0);
-        if(p.splits>1){
-#pragma clang fp reassociate(off)
-          value=float2(0);for(uint s=0;s<p.splits;++s)value+=partial(s);
-        }
-        const bfloat gate=bfloat(value.x);const ulong at=ulong(row)*p.out_stride+column;
-        gate_output[at]=gate;out[at]=bfloat(float(bfloat(value.y))*splash_silu(float(gate)));
-      }
+  for (uint r = 0; r < L; ++r) {
+    float2 gate = 0, up = 0;
+    for (uint split = 0; split < GGUF_REGISTER_PAIR_SPLITS; ++split) {
+      const ulong at = ((ulong(r) * GGUF_REGISTER_PAIR_SPLITS + split) * 8 + row) * p.out_stride + column;
+      gate += float2(gate_partials[at], gate_partials[at + 1]);
+      up += float2(up_partials[at], up_partials[at + 1]);
+    }
+    const ulong at = ulong(r * 8 + row) * p.out_stride + column;
+    const bfloat2 g = bfloat2(gate);
+    const bfloat2 y = bfloat2(float2(bfloat2(up)) * splash_silu(float2(g)));
+    gate_output[at] = g.x;
+    gate_output[at + 1] = g.y;
+    out[at] = y.x;
+    out[at + 1] = y.y;
+  }
 }
 } // namespace m4_parallel
 
@@ -351,7 +355,7 @@ inline void pair(device const bfloat *table,device const float *sums,device ucha
   threadgroup m4_parallel::Coef<Up> ucoefs[L * GGUF_REGISTER_COLUMNS * m4_parallel::Shape<Up>::J]; \
   threadgroup uint arrival; \
   m4_parallel::pair<Gate, Up, L, 1>(table, sums, u0, u1, um, g0, g1, gm, out, gate_output, up_partials, \
-                                    counters, gate_partials + ulong(L) * 8 * p.splits * p.out_stride, p, tg, \
+                                    counters, gate_partials + ulong(L) * 8 * GGUF_REGISTER_PAIR_SPLITS * p.out_stride, p, tg, \
                                     tid, sg, lane, glut, ulut, gcoefs, ucoefs, &arrival); \
 }
 

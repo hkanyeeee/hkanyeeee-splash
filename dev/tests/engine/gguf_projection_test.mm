@@ -51,6 +51,7 @@
 #include "ops/KernelCalibration.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
+#include "ops/SmePrefill.hpp"
 
 #include <dispatch/dispatch.h>
 
@@ -412,6 +413,40 @@ Outcome run(MetalBackend &backend, const Linear &linear, const LinearPlan &plan,
   return out;
 }
 
+// The last split reduces both halves of the paired projection. Check both
+// BF16 results against the ordinary two passes, including counter reuse.
+void pairedGateUp(MetalBackend &backend) {
+  if (!backend.capabilities().is40CoreM4Max()) return;
+  constexpr uint32_t k = 5120, n = 17408;
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode, {}, true);
+  const Tensor a = tensor(backend, Q5Pack, n, k), b = tensor(backend, Q6Pack, n, k);
+  const Projection gate = projection({&a}, n), up = projection({&b}, n);
+  for (uint32_t rows : {8u, 16u}) {
+    const auto plan = linear.plan(up, rows, LinearEpilogue::GateUp, &gate);
+    const auto x = storageRows(activations(Inputs::Dense, rows, k), k, rows, plan.storageRows());
+    const auto reference = run(backend, linear, plan, up, &gate, x, {}, kPoisonNaN, n, "unpaired gate/up");
+    const Scratch scratch(backend, linear.scratchSize(up.shape(), rows, FfnPass::TargetVerify));
+    const Operands o(backend, plan, x, {});
+    auto bindings = o.bindings(plan, scratch);
+    bindings.pass = FfnPass::TargetVerify;
+    CommandGraph graph;
+    static_cast<void>(linear.add(graph, bindings, up, plan, &gate));
+    if (graph.dispatches().empty() || !graph.dispatches().back().pipelineName.starts_with("m4_borrow_pair_")) {
+      fail("paired gate/up was skipped");
+      continue;
+    }
+    for (const auto poison : {kPoisonNaN, kPoisonFinite}) {
+      scratch.poison(poison);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      if (o.gate.halves() != reference.gate || o.output.halves() != reference.output)
+        fail("paired gate/up changed BF16 bits");
+      if (!o.input.intact() || !o.output.intact() || !o.gate.intact() || !scratch.intact())
+        fail("paired gate/up wrote past a buffer or left a counter set");
+    }
+  }
+  section("M4 paired gate/up: 8 and 16 rows match two passes");
+}
+
 // Compare M4 prefill tiles against the general prefill kernel on the same device, including repeated
 // segments of one format, auxiliary reads at nonzero offsets, and the last partially active simdgroup.
 void m4PrefillGeometry(MetalBackend &backend, const Linear &linear) {
@@ -445,7 +480,7 @@ void m4PrefillGeometry(MetalBackend &backend, const Linear &linear) {
 
 // A ragged final SME tile, guard bands and the CPU/GPU handoff in the normal Linear path.
 void checkSmeProjection(MetalBackend &backend, const Linear &linear, const Projection &weights,
-                        std::initializer_list<LinearEpilogue> epilogues) {
+                        std::initializer_list<LinearEpilogue> epilogues, uint32_t scratchColumns = 64) {
   constexpr uint32_t rows = 1025;
   const uint32_t k = weights.inputSize, stride = weights.outputSize;
   const uint32_t storage = linear.plan(weights, rows, *epilogues.begin()).storageRows();
@@ -454,9 +489,20 @@ void checkSmeProjection(MetalBackend &backend, const Linear &linear, const Proje
   auto *x = static_cast<uint16_t *>(input.view.contents());
   for (uint32_t i = 0; i < rows * k; ++i)
     x[i] = floatToBf16(std::ldexp(float(int((i * 23773u) % 4093u) - 2046), int(i % 29) - 16));
-  const Guarded activations(backend, uint64_t{1056} * k * 4, 0), packed(backend, 64 * k * 4, 0);
-  const Guarded part(backend, rows * 64 * 2, 0);
+  const Guarded activations(backend, uint64_t{1056} * k * 4, 0), packed(backend, scratchColumns * k * 4, 0);
+  const Guarded part(backend, rows * scratchColumns * 2, 0);
   const PrefillCpuScratch scratch{activations.view, packed.view, part.view};
+  if (weights.blocks().segments.size() == 1) {
+    const auto columns = [&](metal::MetalBuffer w, metal::MetalBuffer y) {
+      return smePrefillColumns({activations.view, w, y}, input.view, weights.blocks().segments.front(), rows, stride);
+    };
+    // Losing even one byte of either scratch view must drop the last whole tile.
+    const uint32_t smaller = scratchColumns - QUANT_TILE_ROWS;
+    if (columns(packed.view, part.view) != scratchColumns ||
+        columns(backend.view(packed.view, 0, packed.bytes - 1), part.view) != smaller ||
+        columns(packed.view, backend.view(part.view, 0, part.bytes - 1)) != smaller)
+      fail("SME prefill split does not fit the available whole tiles");
+  }
   const Guarded residual(backend, reference.bytes, 0);
   auto *skip = static_cast<uint16_t *>(residual.view.contents());
   for (uint32_t i = 0; i < rows * stride; ++i)
@@ -488,6 +534,8 @@ void smePrefill(MetalBackend &backend) {
   const Tensor five = tensor(backend, Q5Pack, width, k);
   const Projection weights = projection({&a, &b, &c, &compact, &five}, stride);
   checkSmeProjection(backend, linear, weights, {LinearEpilogue::None, LinearEpilogue::Residual});
+  const Tensor wide = tensor(backend, Q6Pack, 5120, k);
+  checkSmeProjection(backend, linear, projection({&wide}, 5120), {LinearEpilogue::None, LinearEpilogue::Residual}, 960);
   // The split FFN's down projection reads the first 7,680 inputs of each 17,408-input row.
   for (Fmt format : {Q6K, Q5K, Q80, Q6Pack, Q5Pack}) {
     const Tensor down = tensor(backend, format, width, 17408);
@@ -2309,7 +2357,7 @@ void gatherExtents(MetalBackend &backend) {
 
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
 // column, side-by-side, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16, groups128,
-// gather): a long suite in calls of its own.
+// gather, paired): a long suite in calls of its own.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
   if (!only) return true;
@@ -2449,6 +2497,7 @@ int main(int argc, char **argv) {
         stagedGather(backend);
         gatherExtents(backend);
       }
+      if (wants("paired")) pairedGateUp(backend);
     } catch (const std::exception &e) {
       std::cerr << "gguf-projection: FAIL: " << e.what() << '\n';
       return 1;

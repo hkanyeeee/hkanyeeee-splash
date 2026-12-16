@@ -43,6 +43,7 @@
 #define GGUF_PREFILL_COLUMN_GROUPS 2u
 // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
 #define GGUF_REGISTER_COLUMNS 16u
+#define GGUF_REGISTER_PAIR_SPLITS 4u
 #define GGUF_REGISTER_THREADS (GGUF_TILE_COLUMNS / GGUF_REGISTER_COLUMNS * 32u)
 // Column tile (kernels/common/gguf_column_tile.h): a GEMV of at most
 // GGUF_COLUMN_ROWS live rows in registers, which the MoE expert tiles run for

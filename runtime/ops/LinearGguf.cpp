@@ -305,7 +305,7 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
 // The local Q6_K kernel computes the gate and up partials together on
 // complete eight-row table tiles. It has one counter per 16 columns.
 static bool localPairShape(LinearWorkload w, const LinearConfig &config) {
-  return config.tile == LinearTile::GgufRegister && config.splits == 4 &&
+  return config.tile == LinearTile::GgufRegister && config.splits == GGUF_REGISTER_PAIR_SPLITS &&
          w.epilogue == LinearEpilogue::GateUp && w.matrix.outputSize == 17408 &&
          w.matrix.inputSize == 5120 && (w.rows == 8 || w.rows == 16);
 }

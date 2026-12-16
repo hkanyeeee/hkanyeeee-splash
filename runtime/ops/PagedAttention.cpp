@@ -281,8 +281,10 @@ AttentionPlan PagedAttention::plan(AttentionPass pass, std::span<const kv::Chunk
                            splitReads >= calibration.int8QueriesFromPages;
   plan.splitPipeline_ =
       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
+  // At 4096 tokens a single-tile verify averages four history pages per
+  // split on M4 Max. Overlap the rescale flags without changing the reduction.
   if (rescaleFlags && pass == AttentionPass::Verify && sequences.size() == 1 &&
-      sequences.front().chunk_tokens <= SPLASH_ATTENTION_TILE_ROWS && sequences.front().committed_tokens >= 32768 &&
+      sequences.front().chunk_tokens <= SPLASH_ATTENTION_TILE_ROWS && sequences.front().committed_tokens >= 4096 &&
       layout.format == kv::Format::BFloat16 && !sparse && !layout.valuesTokenMajor && !layout.indexDimension &&
       !layout.windowTokens && variant == AttentionVariant{} && queryHeads == 24 && layout.kvHeads == 4 &&
       layout.headDimension == 256 && layout.attentionLayers == 16)

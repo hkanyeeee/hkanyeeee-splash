@@ -123,14 +123,14 @@ void isolatedDecodeTrials() {
       const kv::Layout layout{16, 4, 256, format};
       for (uint32_t lanes : {1u, 2u, 3u, 4u})
         for (uint32_t rows : {1u, 8u, 9u, 16u, 17u, 33u, 64u, 65u})
-          for (uint32_t history : {32767u, 32768u, 65536u}) {
+          for (uint32_t history : {0u, 4095u, 4096u, 4097u, 32767u, 32768u, 65536u}) {
             const std::vector seq(lanes, sequenceOf(history, rows));
             for (auto pass : {AttentionPass::Prompt, AttentionPass::Verify}) {
               const auto ws = PagedAttention::workspace(512, 24, layout);
               const auto base = stock.attention(pass, seq, 24, layout, ws);
               const auto plan = selected.attention(pass, seq, 24, layout, ws);
               const bool hit = flags && pass == AttentionPass::Verify && format == kv::Format::BFloat16 &&
-                               lanes == 1 && rows <= 8 && history >= 32768;
+                               lanes == 1 && rows <= 8 && history >= 4096;
               require(plan.splitPipeline() == (hit ? "attention_bf16_split_flags" : base.splitPipeline()) &&
                           plan.reducePipeline() == base.reducePipeline() &&
                           plan.sequences()[0].splits == base.sequences()[0].splits,

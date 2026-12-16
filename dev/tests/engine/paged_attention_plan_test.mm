@@ -86,9 +86,10 @@ kv::ChunkedPrefillParams sequenceOf(uint32_t history, uint32_t rows) {
 // The plan of `sequences` in a workspace of `slots` tile splits.
 ops::AttentionPlan planOf(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads, kv::Layout layout,
                           ops::Int8Activations int8 = kBf16, uint32_t slots = 4 * ops::kAttentionSequenceSplits,
-                          ops::AttentionCalibration calibration = kApple10Row, ops::AttentionPass pass = ops::AttentionPass::Prompt) {
+                          ops::AttentionCalibration calibration = kApple10Row, ops::AttentionPass pass = ops::AttentionPass::Prompt,
+                          bool rescaleFlags = false) {
   return ops::PagedAttention::plan(pass, sequences, queryHeads, layout, calibration, int8,
-                                   ops::PagedAttention::workspace(slots, queryHeads, layout));
+                                   ops::PagedAttention::workspace(slots, queryHeads, layout), {}, rescaleFlags);
 }
 ops::AttentionPlan verifyPlan(std::span<const kv::ChunkedPrefillParams> lanes, uint32_t heads, kv::Layout layout,
                               uint32_t slots = 4 * kv::kAttentionMaximumSplits) {
@@ -705,13 +706,16 @@ struct Run final {
   ops::LinearScratch scratch{};
   std::function<void(ops::AttentionBlocks &)> locate{};
   std::function<AttendedKv(metal::CommandGraph &)> stage{};
+  ops::AttentionPass pass = ops::AttentionPass::Prompt;
+  bool rescaleFlags = false;
 };
 
 // The store and attention of a case's lanes as the runtime encodes a
 // command's sequences, each dispatch checked against its plan; its output,
 // the out-projection's input rows (Case::outputIndex).
 std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &how = {}) {
-  const ops::AttentionPlan whole = planOf(data.sequences(), data.queryHeads, data.layout, how.int8, how.slots);
+  const ops::AttentionPlan whole =
+      planOf(data.sequences(), data.queryHeads, data.layout, how.int8, how.slots, kApple10Row, how.pass, how.rescaleFlags);
   const ops::AttentionPlan plan = how.lastTiles ? ops::PagedAttention::lastTiles(whole) : whole;
   constexpr uint64_t guardBytes = 256;
   const uint64_t written = how.lastTiles ? data.lanes : data.rowBegin(data.lanes);
@@ -851,6 +855,18 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   }
   const auto *values = static_cast<const uint16_t *>(output.contents());
   return {values, values + output.sizeBytes() / 2};
+}
+
+void checkRescaleFlags(metal::MetalBackend &backend) {
+  if (!backend.capabilities().is40CoreM4Max()) return;
+  const kv::Layout layout{16, 4, 256, kv::Format::BFloat16};
+  for (const Lane lane : {Lane{8, 4096, 1}, Lane{3, 8191, 2}, Lane{8, 32767, 3}}) {
+    auto data = makeCase(backend, 24, layout, std::array{lane});
+    const auto base = run(backend, data, {.pass = ops::AttentionPass::Verify});
+    const auto flags = run(backend, data, {.pass = ops::AttentionPass::Verify, .rescaleFlags = true});
+    require(base == flags, "overlapping rescale flags changed BF16 attention bits");
+    checkReference(data, flags);
+  }
 }
 
 void checkPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout, uint32_t history, uint32_t rows) {
@@ -2249,6 +2265,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     metal::MetalBackend backend(argv[1]);
+    checkRescaleFlags(backend);
     checkBf16StoreEdges(backend);
     for (auto format : {kv::Format::Int8, kv::Format::BFloat16})
       for (const kv::Layout layout :

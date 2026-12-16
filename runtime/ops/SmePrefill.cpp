@@ -183,16 +183,18 @@ uint32_t smePrefillColumns(const PrefillCpuScratch &scratch, const metal::MetalB
        s.formatId != GGUF_FMT_Q5K && s.formatId != GGUF_FMT_Q80))
     return 0;
   static const bool supported = tileWidth() == kTile;
-  // On the 40-core M4 Max this share includes the cost of packing both operands.
-  const uint32_t part = uint64_t{columns} * 15 / 100 / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
+  // Wide projections can hide the packing cost of a 3/16 share behind the GPU.
+  // A fused projection can outgrow the borrowed weight buffer at that share.
+  const uint64_t target = columns >= 5120 ? uint64_t{columns} * 3 / 16 : uint64_t{columns} * 15 / 100;
+  const uint64_t capacity = std::min(scratch.weights.sizeBytes() / (k * sizeof(float)),
+                                     scratch.result.sizeBytes() / (rows * sizeof(uint16_t)));
+  const uint32_t part = std::min(target, capacity) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
   if (!supported || !part || part >= s.outputSize || !input.contents() || !s.plane0.contents() ||
       (s.formatId != GGUF_FMT_Q80 && !s.plane1.contents()) || !s.meta.contents() || !scratch.activations.contents() ||
       !scratch.weights.contents() || !scratch.result.contents())
     return 0;
   const uint64_t padded = (uint64_t{rows} + kTile - 1) / kTile * kTile;
-  return scratch.activations.sizeBytes() >= padded * k * sizeof(float) &&
-         scratch.weights.sizeBytes() >= uint64_t{part} * k * sizeof(float) &&
-         scratch.result.sizeBytes() >= uint64_t{rows} * part * sizeof(uint16_t) ? part : 0;
+  return scratch.activations.sizeBytes() >= padded * k * sizeof(float) ? part : 0;
 }
 
 void addSmePrefill(metal::CommandGraph &graph, const PrefillCpuScratch &scratch, metal::MetalBuffer input,
