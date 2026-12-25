@@ -71,7 +71,8 @@ struct EngineConfig final {
   // only where one layer of a group, or a cut at its floor rows, does
   // (Scheduler). Finite and positive.
   double decodeGapMilliseconds = 500.0;
-  // The prefill checkpoint interval and the resource wait limit.
+  // Give the cold prompt tail the same prefill shape as a replay from cache.
+  bool splitPromptReplay = false;
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
   // The governor that admits the engine's memory and whose ledger holds

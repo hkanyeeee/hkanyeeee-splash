@@ -63,7 +63,7 @@ public:
   // Apple9's ANE compiler takes 15, where it refuses 22 (ANECCompile() FAILED
   // on an M4, each time).
   static constexpr uint32_t kTwoStepRows = 2 * kMinimumRows;
-  static_assert(kTwoStepRows <= kMaximumRows && (kTwoStepRows - kMinimumRows) / kProgramStep +
+  static_assert(kMaximumRows < kTwoStepRows || (kTwoStepRows - kMinimumRows) / kProgramStep +
                                                         (kMaximumRows / 2 - kMinimumRows) / kProgramStep + 2 <=
                                                     15,
                 "a program of both kinds holds at most the 15 functions Apple9 compiles");
@@ -84,7 +84,8 @@ public:
   // Whether a command of `steps` over `layers` FFN layers queues no more
   // evaluations than kMostInFlight.
   [[nodiscard]] static constexpr bool fits(uint32_t layers, Steps steps) noexcept {
-    return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;
+    return layers && (steps == Steps::One || kMaximumRows >= kTwoStepRows) &&
+           uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;
   }
   // The ANE's units of the units() of intermediate channels in a command of
   // each kind; none where the split takes no command of that kind.

@@ -232,6 +232,7 @@ class Job:
     # Where the prompt's head (a system prompt and tools) ends; zero without
     # one (frontend._head_tokens).
     head_tokens: int = 0
+    message_prefix_tokens: int = 0
     flags: wire.RequestFlag = wire.RequestFlag(0)
     # The output limit a chat request named, which max_new_tokens is lowered
     # from where the context leaves less room; None where it named none, and
@@ -1275,6 +1276,7 @@ class NativeBackend:
             image_spans=job.image_spans,
             score_tokens=job.score_tokens,
             generation_prompt_tokens=job.generation_prompt_tokens,
+            message_prefix_tokens=job.message_prefix_tokens,
             flags=flags,
             cache_salt=job.cache_salt,
             thinking_budget=budget,

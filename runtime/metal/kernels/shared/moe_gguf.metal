@@ -4,26 +4,7 @@
 #include "metal/kernels/common/softcapped_swiglu.h"
 #include "metal/kernels/common/split_reduce.h"
 
-// An expert pass decodes its tensors' formats alone, function constants 0 and 1 for the down pass (routed, shared) and
-// 0-3 for the gate/up pass, and the chained passes 0-3 and 4-5 (ops/MoE.cpp: each pass's once in ascending order, the
-// last repeated past them): the GPU compiler builds the loops of every format a pipeline decodes, for each of its
-// live-row matmuls, and a cold 32-row down pipeline took 68 s to build with all 44 on the M5 Max, 0.25 s with one.
-// moe_formats<Count> runs body(F()) with the format type of `format`, one body per distinct format; an id the pipeline
-// does not decode decodes as its first, so every id runs one body.
-constant uint kMoeFormat0 [[function_constant(0)]];
-constant uint kMoeFormat1 [[function_constant(1)]];
-constant uint kMoeFormat2 [[function_constant(2)]];
-constant uint kMoeFormat3 [[function_constant(3)]];
-template <uint Count> struct moe_formats {
-  template <class Body> void operator()(uint format, Body body) const {
-    if constexpr (Count > 3)
-      if (kMoeFormat3 != kMoeFormat2 && format == kMoeFormat3) return quant_format_switch(kMoeFormat3, body);
-    if constexpr (Count > 2)
-      if (kMoeFormat2 != kMoeFormat1 && format == kMoeFormat2) return quant_format_switch(kMoeFormat2, body);
-    if (kMoeFormat1 != kMoeFormat0 && format == kMoeFormat1) return quant_format_switch(kMoeFormat1, body);
-    quant_format_switch(kMoeFormat0, body);
-  }
-};
+#include "metal/kernels/common/moe_formats.h"
 
 // The chained passes' down formats, function constants 4 and 5 (moe_expert_gguf_chained; its gate/up formats are 0-3),
 // as moe_formats<2> switches to the down pass's.

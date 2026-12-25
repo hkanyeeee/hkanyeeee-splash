@@ -56,7 +56,9 @@ struct ModelLoadOptions final {
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
+  bool elasticWholeExperts = false;
   std::shared_ptr<SsdReaders> readers;
+  uint32_t lanes = ExecutionLimits::defaultLanes;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
 };
 

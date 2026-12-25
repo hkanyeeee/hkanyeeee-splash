@@ -75,14 +75,21 @@ prefill_draft_context_load(device const uchar *window [[buffer(0)]],
   DraftContextGroup at;
   if (!draft_context_group(params, threadgroup_index, simd_group, at))
     return;
+  device bfloat *values = context + ulong(at.row) * params.width +
+                          at.group * SPLASH_DRAFT_CONTEXT_GROUP + 2 * lane;
+  if (params.format == DraftWindowFormat::BFloat16) {
+    device const bfloat *slot = reinterpret_cast<device const bfloat *>(window) + ulong(at.slot) * params.width +
+                                at.group * SPLASH_DRAFT_CONTEXT_GROUP + 2 * lane;
+    values[0] = slot[0];
+    values[1] = slot[1];
+    return;
+  }
   device const half2 *groups = reinterpret_cast<device const half2 *>(
       window + draft_context_codes_bytes(params.width));
   const half2 group = groups[ulong(at.slot) * at.groups + at.group];
   const uchar byte = window[ulong(at.slot) * (params.width / 2) +
                             at.group * (SPLASH_DRAFT_CONTEXT_GROUP / 2) + lane];
   const float scale = float(group.x), minimum = float(group.y);
-  device bfloat *values = context + ulong(at.row) * params.width +
-                          at.group * SPLASH_DRAFT_CONTEXT_GROUP + 2 * lane;
   values[0] = bfloat(fma(float(byte & 15), scale, minimum));
   values[1] = bfloat(fma(float(byte >> 4), scale, minimum));
 }

@@ -40,6 +40,8 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   if (target.mixersAddToHidden()) {
     put(TargetTensor::GdnOutput, bytesFor<uint16_t>(gdnRows * target.hiddenSize));
     put(TargetTensor::AttentionOutput, bytesFor<uint16_t>(rows * target.hiddenSize));
+  } else if (shape.groupMoe) {
+    put(TargetTensor::GdnOutput, bytesFor<uint16_t>(rows * target.hiddenSize));
   }
   put(TargetTensor::RopeCos, bytesFor<float>(rows * target.rotaryPairs));
   put(TargetTensor::RopeSin, bytesFor<float>(rows * target.rotaryPairs));
@@ -57,6 +59,62 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
         result[index] = alignUp(each[index]) * shape.chunks;
   }
   return result;
+}
+
+namespace {
+enum class TargetScratchPhase : uint32_t { Persistent, Gdn, Attention, Experts, Count };
+
+// A layer finishes its mixer before its expert passes read the mixed residual.
+// Only the temporary projection, scan and expert matmul buffers can share
+// storage. Routed rows, slot tables, residuals and all carried chunk tensors
+// retain their original lifetimes through the grouped expert load and combine.
+TargetScratchPhase scratchPhase(TargetTensor tensor) {
+  switch (tensor) {
+  case TargetTensor::GdnPacked:
+  case TargetTensor::GdnQueries:
+  case TargetTensor::GdnKeys:
+  case TargetTensor::GdnValues:
+  case TargetTensor::GdnDecay:
+  case TargetTensor::GdnBeta:
+  case TargetTensor::Recurrent:
+  case TargetTensor::GdnHidden:
+    return TargetScratchPhase::Gdn;
+  case TargetTensor::FullPacked:
+  case TargetTensor::FullQueries:
+  case TargetTensor::AttentionPartials:
+  case TargetTensor::AttentionStatistics:
+  case TargetTensor::AttentionHidden:
+    return TargetScratchPhase::Attention;
+  default:
+    if (tensor >= TargetTensor::MoeScratch && tensor <= TargetTensor::MoeScratchLast) {
+      const uint32_t field = static_cast<uint32_t>(tensor) - static_cast<uint32_t>(TargetTensor::MoeScratch);
+      const auto member = ops::kMoeScratchFields[field].buffer;
+      if (member == &ops::MoeScratch::groupedInput || member == &ops::MoeScratch::expertIntermediate ||
+          member == &ops::MoeScratch::expertOutput)
+        return TargetScratchPhase::Experts;
+    }
+    return TargetScratchPhase::Persistent;
+  }
+}
+} // namespace
+
+TargetArenaLayout targetTensorLayout(const QwenTargetGeometry &target, const TargetRows &shape) {
+  TargetArenaLayout layout{.sizes = targetTensorBytes(target, shape)};
+  std::array<uint64_t, static_cast<uint32_t>(TargetScratchPhase::Count)> ends{};
+  std::array<TargetScratchPhase, targetTensorCount> phases{};
+  for (uint32_t index = 0; index < layout.sizes.size(); ++index) {
+    const auto tensor = static_cast<TargetTensor>(index);
+    const auto phase = shape.groupMoe && !targetGroupTensor(tensor) ? scratchPhase(tensor) : TargetScratchPhase::Persistent;
+    phases[index] = phase;
+    auto &end = ends[static_cast<uint32_t>(phase)];
+    layout.offsets[index] = end;
+    end = checkedAdd(end, alignUp(layout.sizes[index]), "target scratch phase");
+  }
+  for (uint32_t index = 0; index < layout.offsets.size(); ++index)
+    if (phases[index] != TargetScratchPhase::Persistent)
+      layout.offsets[index] = checkedAdd(layout.offsets[index], ends[0], "target tensor offset");
+  layout.bytes = checkedAdd(ends[0], *std::max_element(ends.begin() + 1, ends.end()), "target arena");
+  return layout;
 }
 
 namespace {
@@ -83,6 +141,17 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
                    .moe = {}};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, kPrefillRows, ops::StepKind::Prefill);
+  if (geometry.groupMoe && operators.calibration().m2Moe && shape.chunks > 1 &&
+      (kPrefillRows * shape.chunks <= 2048 || kPrefillRows * shape.chunks == 4096)) {
+    shape.groupMoe = true;
+    // The carried tensors already contain every chunk. The joint down projection
+    // reuses the gathered rows once gate and up have consumed them. A streamed
+    // grouping puts the loaded experts after all resident and shared rows.
+    const auto wide = operators.groupedMoe(target.moeShape(), target.moeRouterFormat,
+                                          kPrefillRows * shape.chunks).workspace();
+    shape.moe.groupedInputBytes = wide.groupedInputBytes;
+    shape.moe.expertIntermediateBytes = wide.expertIntermediateBytes;
+  }
   return shape;
 }
 
@@ -195,7 +264,7 @@ uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                             const ops::ExecutionPlans &operators) {
   return checkedAdd(prefillArenaBytes(geometry, operators),
-                    geometry.targetScratch.prefill,
+                    geometry.targetScratch.prefill + QwenTarget::aneProjectionBytes(geometry.target, operators),
                     "prefill scratch");
 }
 

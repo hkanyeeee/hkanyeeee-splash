@@ -1012,7 +1012,7 @@ def main_args(**overrides):
             "cache_dir": None,
             "decode_share": None,
             "gpu_share": 100,
-            "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
+            "max_concurrent_requests": None,
             "disable_ane": False,
             "recalibrate_ane": False,
             "activations": None,

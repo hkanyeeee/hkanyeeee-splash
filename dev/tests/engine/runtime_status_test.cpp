@@ -41,6 +41,8 @@ EngineMemoryPlan plan(const kv::Layout &kvLayout = kv::Layout{16, 4, 256}, const
   device.maxThreadgroupWidth = 1024;
   device.hasUnifiedMemory = true;
   ModelMemoryProfile profile = test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB);
+  profile.footprint.runtime.lanes = 4;
+  profile.commandPages = 2048 / kv::kPageTokens;
   profile.targetKvLayout = kvLayout;
   profile.spill = spill;
   return test::requireMemoryPlan(device, profile);
@@ -387,13 +389,21 @@ StatusInputs representativeStatus() {
                      .kvSpill = std::move(spill)}};
 }
 
+// The shared fixture records the standard build's warmup key. The engine
+// names the same step by its compiled prefill width.
+std::string readStatusGolden(std::ifstream &golden) {
+  std::string expected{std::istreambuf_iterator<char>(golden), {}};
+  return std::regex_replace(expected, std::regex(R"("prefill_2048")"),
+                            "\"prefill_" + std::to_string(model::ExecutionLimits::prefillTokenBudget) + "\"");
+}
+
 // The representative document and the golden copy of it that the server's
 // reading of it is tested on (dev/tests/server/test_status_contract.py).
 void testCleanRuntimeStatus(const char *goldenPath) {
   const StatusInputs status = representativeStatus();
   const std::string json = status.json();
   std::ifstream golden(goldenPath);
-  const std::string expected{std::istreambuf_iterator<char>(golden), {}};
+  const std::string expected = readStatusGolden(golden);
   require(golden && json + '\n' == expected,
           std::string(goldenPath) + " is not the status document, which is now:\n" + json);
   StatusInputs bf16 = status;
@@ -532,7 +542,7 @@ void testStatusVariants(const char *goldenPath) {
   for (const auto &[name, inputs] : statusVariants())
     documents += std::string("{\"variant\":\"") + name + "\",\"status\":" + inputs.json() + "}\n";
   std::ifstream golden(goldenPath);
-  const std::string expected{std::istreambuf_iterator<char>(golden), {}};
+  const std::string expected = readStatusGolden(golden);
   require(golden && documents == expected,
           std::string(goldenPath) + " is not the variant documents, which are now:\n" + documents);
 }

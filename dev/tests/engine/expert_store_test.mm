@@ -154,8 +154,9 @@ struct StepPlan final {
   std::array<SplashLaneRows, splash::model::ExecutionLimits::maximumBatchWidth> blocks{};
 };
 
-// A decode step of `lanes` lanes of `laneRows` rows each, on 8-row tiles.
-StepPlan decodeStep(const MoeShape &shape, uint32_t lanes, uint32_t laneRows = kLaneRows) {
+// A decode step of up to the configured number of lanes, on 8-row tiles.
+StepPlan decodeStep(const MoeShape &shape, uint32_t requestedLanes, uint32_t laneRows = kLaneRows) {
+  const uint32_t lanes = std::min(requestedLanes, splash::model::ExecutionLimits::maximumBatchWidth);
   StepPlan step{MoE::plan(shape, lanes * laneRows, MoeConfig{}), lanes, {}};
   for (uint32_t lane = 0; lane < lanes; ++lane) step.blocks[lane] = {lane * laneRows, laneRows};
   return step;
@@ -164,9 +165,10 @@ StepPlan decodeStep(const MoeShape &shape, uint32_t lanes, uint32_t laneRows = k
 // A decode step of 16 rows whose two lanes hold 5 and 3 of them, its other 8
 // rows of no lane (VerifyRowsParams), which route no expert.
 StepPlan shortLanesStep(const MoeShape &shape) {
-  StepPlan step{MoE::plan(shape, 16, MoeConfig{}), 2, {}};
+  constexpr uint32_t lanes = std::min(2U, splash::model::ExecutionLimits::maximumBatchWidth);
+  StepPlan step{MoE::plan(shape, 16, MoeConfig{}), lanes, {}};
   step.blocks[0] = {0, 5};
-  step.blocks[1] = {5, 3};
+  if constexpr (lanes == 2) step.blocks[1] = {5, 3};
   return step;
 }
 
@@ -328,15 +330,14 @@ bool longChunk(const MoeShape &shape, uint32_t rows) {
 // The host steps of a load of `rows` rows, a round each: the staging places
 // the experts of a block a decode cycle's rows may route, and at least two; a
 // load of at most a cycle's rows, which they hold, stages them all in one
-// round, any other load half of them a round. A long chunk's load whose next
+// round, the other chunks use half unless full staging is enabled. A long chunk whose next
 // block streams (`nextStreams`) reads it ahead in one step more.
-uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams) {
-  // The store's (ExpertStore.cpp's kCycleRows), fewer than four 16-row lanes'.
-  constexpr uint32_t cycleRows = 32;
+uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams, bool fullPrompt = false) {
+  const uint32_t cycleRows = ExpertStore::cycleRows();
   const uint64_t places =
       std::max<uint64_t>(2, std::min<uint64_t>(shape.experts, uint64_t{cycleRows} * shape.expertsPerToken));
   const uint64_t routable = std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
-  const uint64_t perRound = rows <= cycleRows ? places : places / 2;
+  const uint64_t perRound = rows <= cycleRows || (fullPrompt && longChunk(shape, rows)) ? places : places / 2;
   return static_cast<uint32_t>((routable + perRound - 1) / perRound) + (longChunk(shape, rows) && nextStreams);
 }
 
@@ -360,13 +361,14 @@ void verifyLanes(MetalBackend &backend, Buffers &b, const StepPlan &step) {
 // The output rows of one MoE dispatch of `weights` over the first rows of a
 // step's input, routing a decode step's lanes' verify blocks.
 std::vector<uint16_t> runWeights(MetalBackend &backend, const BlockMoeWeights &weights, Buffers &b,
-                                 const StepPlan &step) {
+                                 const StepPlan &step, size_t *dispatches = nullptr) {
   const MoePlan &plan = step.plan;
   allocate(backend, b, plan);
   std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
   verifyLanes(backend, b, step);
   CommandGraph graph;
   splash::test::addMoeStep(graph, b.moe, weights, plan);
+  if (dispatches) *dispatches = graph.dispatches().size();
   static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
   const auto *output = static_cast<const uint16_t *>(b.moe.output.contents());
   return {output, output + uint64_t{plan.rows()} * plan.shape().hiddenSize};
@@ -539,6 +541,124 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
   return failures;
 }
 
+// Priming fills free slots without displacing warm routes. A failed optional
+// read leaves a valid store that can resume loading and serve the same logits.
+int primeFreeSlots(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  auto blocks = file.blocks;
+  blocks.blocks.push_back(blocks.blocks.front());
+  bool failRead = false;
+  blocks.checks.emplace_back([&] {
+    if (failRead) throw std::runtime_error("injected optional read failure");
+  });
+  auto options = storeOptions(arenaBytes(m, 2 * shape.experts), blocks, shape);
+  options.primeFreeSlots = true;
+  options.floorBytes = options.memoryBytes;
+  ExpertStore store(backend, blocks, shape, options);
+  std::array<BlockMoeWeights, 3> bound{m.weights, m.weights, m.weights};
+  for (uint32_t i = 0; i < bound.size(); ++i) store.bind(i, bound[i]);
+  Buffers b;
+  freshRows(backend, b, shape);
+  const auto row = prefillStep(shape, 1);
+  const auto want = runWeights(backend, m.weights, b, row);
+  if (runWeights(backend, bound.front(), b, row) != want) return 1;
+  const auto table = [&](const BlockMoeWeights &block) {
+    const auto *start = static_cast<const uint32_t *>(block.slotTable.contents());
+    return std::vector<uint32_t>(start, start + shape.experts);
+  };
+  const auto warm = table(bound.front());
+  const auto before = store.stats();
+  if (!before.resident || before.resident >= before.slots) return 1;
+  failRead = true;
+  store.primeAfterWarmup();
+  if (table(bound.front()) != warm || store.stats().resident != before.resident) return 1;
+  failRead = false;
+  store.primeAfterWarmup();
+  const auto filled = store.stats();
+  if (filled.resident != before.slots || filled.liveBytes != before.liveBytes) return 1;
+  const auto first = table(bound.front());
+  for (uint32_t i = 0; i < shape.experts; ++i)
+    if (warm[i] != MOE_SLOT_ABSENT && first[i] != warm[i]) return 1;
+  std::vector<std::vector<uint32_t>> tables;
+  for (const auto &block : bound) {
+    tables.push_back(table(block));
+    if (std::all_of(tables.back().begin(), tables.back().end(), [](uint32_t v) { return v == MOE_SLOT_ABSENT; }))
+      return 1;
+  }
+  store.primeAfterWarmup();
+  for (size_t i = 0; i < bound.size(); ++i)
+    if (table(bound[i]) != tables[i]) return 1;
+  for (const auto &block : bound)
+    if (runWeights(backend, block, b, row) != want) return 1;
+  // Prefer one previously absent expert of each block. A failed optional
+  // read can be retried with the same bitmap without taking more slots.
+  const size_t stride = (shape.experts + 7) / 8;
+  std::vector<uint8_t> preferred(bound.size() * stride);
+  std::vector<uint32_t> expected;
+  for (uint32_t i = 0; i < bound.size(); ++i) {
+    const auto slots = table(bound[i]);
+    const auto absent = std::ranges::find(slots, MOE_SLOT_ABSENT);
+    if (absent == slots.end()) return 1;
+    const uint32_t e = static_cast<uint32_t>(absent - slots.begin());
+    expected.push_back(e);
+    preferred[i * stride + e / 8] |= 1u << (e % 8);
+  }
+  failRead = true;
+  store.primeAfterWarmup(preferred, preferred);
+  failRead = false;
+  store.primeAfterWarmup(preferred, preferred);
+  if (store.stats().resident != filled.slots || store.stats().liveBytes != filled.liveBytes) return 1;
+  for (uint32_t i = 0; i < bound.size(); ++i)
+    if (table(bound[i])[expected[i]] == MOE_SLOT_ABSENT) return 1;
+  for (const auto &block : bound)
+    if (runWeights(backend, block, b, row) != want) return 1;
+  printf("after-warmup expert priming preserves warm slots and resident outputs ok\n");
+  return 0;
+}
+
+// Two streamed blocks, with the same router. Run the first alone until its
+// repeated hits pause prediction, then make the second miss on demand.
+void pauseDecodeReadAhead(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  auto options = storeOptions(arenaBytes(m, shape.experts + 3) + kSpareBytes, file.blocks, shape);
+  options.pauseDecodeReadAhead = true;
+  ExpertStore store(backend, file.blocks, shape, options);
+  growToCap(store);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  Buffers b;
+  freshRows(backend, b, shape);
+  const StepPlan decode = decodeStep(shape, 1, 1);
+  const auto run = [&](uint32_t block, const StepPlan &step) {
+    const auto want = runWeights(backend, m.weights, b, step);
+    size_t dispatches = 0;
+    require(runWeights(backend, streamed[block], b, step, &dispatches) == want,
+            "pausing decode prediction changed the routed output");
+    return dispatches;
+  };
+  const size_t cold = run(0, decode);
+  require(run(0, decode) == cold && run(0, decode) == cold, "paused before a model's worth of hits");
+  require(run(0, decode) < cold, "continued predicting on a warm decode");
+  const uint64_t reads = store.stats().uses[1].read;
+  run(1, decode);
+  require(store.stats().uses[1].read > reads && run(0, decode) == cold, "miss did not restart prediction");
+  run(0, decode);
+  require(run(0, decode) < cold, "prediction did not pause a second time");
+  run(0, prefillStep(shape, 1));
+  require(run(0, decode) == cold, "prefill did not reset prediction");
+  run(0, decode);
+  require(run(0, decode) < cold && store.releaseAboveFloor(), "could not shrink while prediction was paused");
+  require(run(0, decode) == cold, "shrink did not reset prediction");
+  run(0, decode);
+  run(0, decode);
+  require(run(0, decode) < cold, "prediction did not pause after shrink");
+  store.release();
+  require(store.restore(splash::test::admitAll) && run(0, decode) == cold, "restore did not reset prediction");
+  printf("streamed experts: decode read-ahead pauses on hits and resumes on a miss, prefill or resize ok\n");
+}
+
 // A long prefill chunk's loads are recycled before the experts a decode step
 // routed: three blocks share the slots of one block and the decode step's
 // experts and three slots, and after a decode step of the last block two
@@ -636,6 +756,10 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
         std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
         parts.push_back({&b.moe, &plans[step].plan});
       }
+      // On alternate turns the down projection writes over the gathered
+      // input, as it does for a joint prefill group. Resident and loaded
+      // experts must still produce the independent resident reference.
+      if (turn % 2) steps[0].moe.scratch.expertOutput = steps[0].moe.scratch.groupedInput;
       // The first step's, of the most rows, is the scratch they share.
       for (size_t step = 1; step < steps.size(); ++step)
         for (const auto shared :
@@ -845,11 +969,14 @@ int streamedLoneBlockSize(MetalBackend &backend, const MoeShape &shape, const st
 // rows after another release, four lanes of 16 rows, in the rounds its rows
 // take. Each step gives the resident experts' bits, and each load's host
 // steps are its rounds.
-int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory,
+                   bool fullPrompt = false) {
   const Model m = makeModel(backend, shape, Q4K, true);
   ExpertFile file(m, directory / "experts.bin");
   const uint64_t slots = 2 * shape.experts;
-  ExpertStore store(backend, file.blocks, shape, storeOptions(arenaBytes(m, slots), file.blocks, shape));
+  auto options = storeOptions(arenaBytes(m, slots), file.blocks, shape);
+  options.fullPrefillStaging = fullPrompt;
+  ExpertStore store(backend, file.blocks, shape, options);
   growToCap(store);
   std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
@@ -891,7 +1018,7 @@ int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::file
     const ExpertStoreStats::Use &use = store.stats().uses[useIndex];
     const uint64_t hostSteps = use.pickup.count - used.pickup.count, read = use.read - used.read,
                    routed = use.routed - used.routed;
-    const uint32_t rounds = loadSteps(shape, plan.plan.rows(), step.block == 0);
+    const uint32_t rounds = loadSteps(shape, plan.plan.rows(), step.block == 0, fullPrompt && !plan.lanes);
     if (got != want || !slotsHoldTheirExperts(m, streamed[step.block], b, plan.plan) || hostSteps != rounds ||
         read != (step.reads ? routed : 0) || !store.stats().failure.empty()) {
       printf("  block %u %s of %u rows%s: %llu host steps of %u rounds, %llu of %llu routed experts read, or its "
@@ -902,9 +1029,9 @@ int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::file
       ++failures;
     }
   }
-  printf("streamed experts loading long chunks in %u rounds through a staging of %llu KiB, across a release, and a "
+  printf("streamed experts loading long chunks (rounds: %u) through a staging of %llu KiB, across a release, and a "
          "decode step of %u rows in %u: bitwise the resident experts' %s\n",
-         loadSteps(shape, chunk.plan.rows(), false), (unsigned long long)(store.stats().stagingBytes >> 10),
+         loadSteps(shape, chunk.plan.rows(), false, fullPrompt), (unsigned long long)(store.stats().stagingBytes >> 10),
          wideDecode.plan.rows(), loadSteps(shape, wideDecode.plan.rows(), true), failures ? "FAIL" : "ok");
   return failures;
 }
@@ -1375,6 +1502,88 @@ int streamedElastic(MetalBackend &backend, const MoeShape &shape, const std::fil
          "resident experts' %s\n",
          capChunks, (unsigned long long)floorSlots, (unsigned long long)chunkSlots, failures ? "FAIL" : "ok");
   return failures;
+}
+
+// An automatically sized store may borrow unused KV capacity. Bind before
+// growth, then use the same weights through both sides of a residency change.
+int elasticWholeLayout(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory,
+                       bool prime = false) {
+  const Model m = makeModel(backend, shape, Q5K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  file.blocks.blocks.resize(4, file.blocks.blocks.front());
+  bool failPromotion = false;
+  file.blocks.checks.emplace_back([&] {
+    if (failPromotion) throw std::runtime_error("injected expert preload failure");
+  });
+  const auto planned = 3 * shape.experts;
+  auto options = storeOptions(arenaBytes(m, planned) + kSpareBytes, file.blocks, shape);
+  options.elasticWhole = true;
+  options.primeFreeSlots = prime;
+  options.fullPrefillStaging = prime;
+  options.floorBytes = ExpertStore::fixedBytes(file.blocks, shape) + arenaBytes(m, 2 * shape.experts);
+  options.elasticChunkBytes = arenaBytes(m, shape.experts);
+  ExpertStore store(backend, file.blocks, shape, options);
+  std::array<BlockMoeWeights, 4> bound{m.weights, m.weights, m.weights, m.weights};
+  for (uint32_t block = 0; block < bound.size(); ++block) store.bind(block, bound[block]);
+  Buffers b;
+  freshRows(backend, b, shape);
+  const auto step = prefillStep(shape, kMaximumRows);
+  const auto want = runWeights(backend, m.weights, b, step);
+  const auto check = [&](uint32_t residentBlocks) {
+    for (uint32_t block = 0; block < bound.size(); ++block) {
+      const auto &weights = bound[block];
+      if (weights.streams() != (block >= residentBlocks) || runWeights(backend, weights, b, step) != want)
+        return false;
+    }
+    return true;
+  };
+  const uint32_t fixed = prime ? 0 : 1;
+  std::vector<uint8_t> preferred;
+  if (prime) preferred.assign(file.blocks.blocks.size() * ((shape.experts + 7) / 8), 0x55);
+  ExpertStore::PromptReadOrder order = nullptr;
+  if (prime) {
+    // This fixture streams blocks of 16 experts. Exercise the partial
+    // prefill's ordered reads through shrink, refusal, and recovery below.
+    if (shape.experts != 16) return 1;
+    order = +[](uint32_t) -> std::span<const uint8_t> {
+      static constexpr std::array<uint8_t, 16> reversed{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+      return reversed;
+    };
+    const auto invalid = +[](uint32_t) -> std::span<const uint8_t> {
+      static constexpr std::array<uint8_t, 16> duplicate{};
+      return duplicate;
+    };
+    try {
+      store.primeAfterWarmup(preferred, preferred, invalid);
+      return 1;
+    } catch (const std::invalid_argument &) {
+    }
+  }
+  store.primeAfterWarmup(preferred, preferred, order);
+  const auto start = store.stats();
+  if (prime && start.resident != start.slots) return 1;
+  if (start.plannedBytes > options.memoryBytes || start.plannedBytes >= start.capBytes || !check(fixed)) return 1;
+  growToCap(store);
+  const uint64_t reads = store.readBytes();
+  if (!check(4) || store.readBytes() != reads || store.stats().resident != store.stats().experts) return 1;
+  // With three blocks of capacity for four blocks, the single fixed block
+  // stays whole and the other two blocks' slots serve all three dynamic blocks.
+  if (!store.releaseAboveFloor() || !check(fixed)) return 1;
+  if (!store.releaseToFloor() || store.stats().liveBytes != start.floorBytes || !check(fixed)) return 1;
+  growToCap(store);
+  if (!check(4)) return 1;
+  store.release();
+  if (!store.restore(splash::test::admitAll)) return 1;
+  if (!check(fixed)) return 1;
+  failPromotion = true;
+  growToCap(store);
+  failPromotion = false;
+  if (!check(fixed)) return 1;
+  if (!store.releaseToFloor()) return 1;
+  growToCap(store);
+  if (!check(4)) return 1;
+  printf("elastic whole-layout expert promotion, compaction and restore match resident outputs ok\n");
+  return 0;
 }
 
 // The store as an elastic pool (model::ExpertStorePool). The pool's state
@@ -2123,7 +2332,10 @@ int main(int argc, const char *argv[]) {
     try {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
-      int failures = 0;
+      int failures = elasticWholeLayout(backend, kShapes[0], directory.path());
+      failures += elasticWholeLayout(backend, kShapes[0], directory.path(), true);
+      failures += primeFreeSlots(backend, kShapes[0], directory.path());
+      pauseDecodeReadAhead(backend, kShapes[0], directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);
@@ -2132,6 +2344,7 @@ int main(int argc, const char *argv[]) {
                     streamedUnionLoads(backend, shape, directory.path()) +
                     streamedLoneBlockSize(backend, shape, directory.path()) +
                     streamedRounds(backend, shape, directory.path()) +
+                    streamedRounds(backend, shape, directory.path(), true) +
                     streamedReadFailures(argv[1], shape, directory.path()) +
                     streamedFaultBeforeRound(argv[1], shape, directory.path()) +
                     streamedRefusal(backend, shape, directory.path()) +

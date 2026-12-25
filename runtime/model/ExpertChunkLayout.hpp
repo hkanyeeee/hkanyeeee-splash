@@ -114,7 +114,7 @@ struct ExpertSlotGroup final {
 [[nodiscard]] inline ExpertChunkLayout streamedExpertChunkLayout(const ExpertSlotPlanes &planes, uint32_t slots,
                                                                  uint32_t floor, uint32_t minimum,
                                                                  uint64_t largest, uint64_t elasticBytes,
-                                                                 double floorShare) {
+                                                                 double floorShare, bool elasticWhole = false) {
   if (!slots || minimum > slots) throw std::invalid_argument("invalid streamed expert size");
   const detail::ExpertSlotGroup group = detail::expertSlotGroup(planes);
   const auto alignUp = [&](uint64_t value) { return (value + group.slots - 1) / group.slots * group.slots; };
@@ -127,7 +127,12 @@ struct ExpertSlotGroup final {
   if (!floorSlots) throw detail::tooManyExpertChunks(slots);
   if (floorSlots == slots) return {slots, slots, slots, 1, 1};
   const uint64_t fewest = alignUp((slots - floorSlots + MOE_EXPERT_MAX_CHUNKS - 2) / (MOE_EXPERT_MAX_CHUNKS - 1));
-  const uint64_t chunkSlots = std::min(std::max(fewest, elasticBytes / group.bytes * group.slots), largestSlots);
+  uint64_t target = elasticBytes / group.bytes * group.slots;
+  // The whole-expert store protects complete blocks as it grows. Borrow for
+  // one block at a time so that room for a block can serve it. Where part of
+  // the floor spans elastic chunks, keep its original release boundary.
+  if (elasticWhole && kept == floorSlots) target = std::min(target, least);
+  const uint64_t chunkSlots = std::min(std::max(fewest, target), largestSlots);
   if (chunkSlots < fewest) throw detail::tooManyExpertChunks(slots);
   const uint64_t rest = slots - floorSlots, elastic = std::min(chunkSlots, rest);
   return {slots, static_cast<uint32_t>(floorSlots), static_cast<uint32_t>(elastic),

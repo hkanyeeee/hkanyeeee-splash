@@ -233,7 +233,8 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
       registers(p.decodeRegister, unit.formatClass, tiles, (onePass ? 2 : 1) * uint64_t{n / GGUF_TILE_COLUMNS},
                 cores))
     return {.tile = LinearTile::GgufRegister,
-            .splits = splitsFor(p.registerSplits, n, k, w.rows, unit.weightBits16, cores).splits};
+            .splits = splitsFor(p.registerSplits, n, k, w.rows, unit.weightBits16, cores).splits,
+            .fp32Table = calibration.simdgroupMma};
   LinearConfig config = staged(p, n, k, w.rows, unit.weightBits16, cores, onePass ? Passes::Either : Passes::Two);
   config.spread = cores >= p.spreadFromCores;
   config.sixteenRows =
@@ -262,7 +263,12 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
-  if (w.rows > decodeTileRows(p, step)) return {.tile = LinearTile::GgufPrefill};
+  // A decode step can hold only 48 or 96 rows at some widths. Keep the
+  // staged kernel when the MMA prefill tile would overrun those buffers.
+  if (w.rows > decodeTileRows(p, step) ||
+      (calibration.simdgroupMma && w.rows > 32 && !unit.floatOutput && w.epilogue != LinearEpilogue::GateUp &&
+       (step == StepKind::Prefill || mmaPrefillStorageRows(w.rows) <= stagedTileRows(w.rows))))
+    return {.tile = LinearTile::GgufPrefill, .mmaPrefill = calibration.simdgroupMma};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // A plan of at most GGUF_COLUMN_ROWS rows runs the column tile, which reads
   // them alone, a gate/up pair of one format in one pass: the staged and
@@ -270,7 +276,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   // projection at one row takes 18.4 us on it, 28 us on the staged tile (M5
   // Max). Its one gate/up form is the pair in one pass. It splits K by
   // columnSplits over its threadgroups of GGUF_COLUMN_COLUMNS columns.
-  if (w.rows <= GGUF_COLUMN_ROWS && w.epilogue != LinearEpilogue::UpWithGate && (!gateUp || unit.oneFormat))
+  if (!calibration.simdgroupMma && w.rows <= GGUF_COLUMN_ROWS &&
+      w.epilogue != LinearEpilogue::UpWithGate && (!gateUp || unit.oneFormat))
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(p.columnSplits, n, k, unit.weightBits16, cores),
             .oneGateUpPass = gateUp};
@@ -429,6 +436,8 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
       calibration, step, w, {.registerTakes = unit.registerTakes, .decodeInt8Takes = unit.decodeInt8Takes}, {})};
   // The column and matrix tiles at the most splits, a unit of the fewest bits
   // per weight; the matrix tile runs every plan it takes.
+  if (configurations.front().mmaPrefill && w.rows <= decodeTileRows(p, step))
+    configurations.front() = stagedProjection(calibration, step, w, {}, {});
   if (configurations.front().tile == LinearTile::GgufColumn)
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
   if (configurations.front().tile == LinearTile::GgufMatrix) {
@@ -543,24 +552,29 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                     const MoeShape &shape, uint32_t routerFormat, uint32_t rows, MoeChaining chaining) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
+  // The MMA passes implement the SiLU routings with one or two shared slices.
+  const auto *routing = shape.compiledRouting();
+  config.simdgroupMma = calibration.simdgroupMma && routing && routing->sharedSlices && routing->activationSuffix.empty();
+  config.kquantColumns = calibration.m2Moe && shape.hiddenSize == 2048 && shape.expertIntermediateSize == 512 &&
+                         shape.experts == 256 && shape.expertsPerToken == 8 && shape.sharedSlices == 1;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
-  // A step of at most the device's narrow rows reads its rows in place
-  // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
-  // rows than an 8-row tile holds, up to them (a verify block on Apple10 and
-  // Apple11), runs 16-row tiles: an expert takes at most one route a row, so
-  // each expert's routes are one tile and its weights are read once, where
-  // 8-row tiles read them again for each further 8 routes (a block's rows
-  // route alike).
+  // A decode step of more rows than an 8-row tile holds, up to a verify block
+  // (config.narrowRows), runs 16-row tiles: an expert takes at most one route a
+  // row, so each expert's routes are one tile and its weights are read once,
+  // where 8-row tiles read them again for each further 8 routes (a block's
+  // rows route alike).
   config.narrowRows = calibration.moe.narrowRows;
-  config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
-                          ? MoeExpertTile::M16
-                      : routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && !config.int8Passes &&
-                              routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
-                          ? MoeExpertTile::M64
-                          : MoeExpertTile::M32;
+  config.expertTile =
+      !config.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
+          ? MoeExpertTile::M16
+      : (routes <= shape.experts || (config.kquantColumns && step == StepKind::Prefill && rows <= 128))
+          ? MoeExpertTile::M8
+      : step == StepKind::Prefill && !config.int8Passes &&
+              routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
+          ? MoeExpertTile::M64
+          : MoeExpertTile::M32;
   // A decode step's pass on 8-row tiles splits K by its grid's threadgroups a
   // core (MoeCalibration): gate/up's of intermediate / 32 column tiles a tile,
   // down's of hidden / 64. Its tiles are the step's distinct experts,

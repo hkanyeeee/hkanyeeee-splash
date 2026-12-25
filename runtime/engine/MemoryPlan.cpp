@@ -26,10 +26,11 @@ BudgetValidationStatus failure(BudgetErrorCode code, std::string message,
 }
 
 // The bytes one request's KV capacity is planned in: the budget less a
-// lane's state, the cached states' room and a spill-capable target's hold.
+// lane's state and continuation, the cached states' room and a spill-capable target's hold.
 uint64_t oneRequestKvBytes(const EngineMemoryBreakdown &budget, const KvSpillPlan &spill) noexcept {
-  return saturatingSubtract(budget.dynamicBudgetBytes,
-                            budget.laneStateBytes + budget.cachedStatesBytes + spill.heldBytes());
+  const uint64_t state = budget.laneStateBytes + budget.continuationStateBytes;
+  const uint64_t room = saturatingSubtract(budget.dynamicBudgetBytes, state);
+  return saturatingSubtract(saturatingSubtract(room, budget.cachedStatesBytes), spill.heldBytes());
 }
 
 // The pages `roomBytes` hold one request in whole extents of the pool a plan
@@ -53,18 +54,12 @@ uint64_t kvPagesHeld(const kv::Layout &layout, uint64_t budgetBytes, uint64_t ro
 
 std::string_view budgetErrorCodeName(BudgetErrorCode code) {
   switch (code) {
-  case BudgetErrorCode::None:
-    return "none";
-  case BudgetErrorCode::InvalidDeviceCapabilities:
-    return "invalid_device_capabilities";
-  case BudgetErrorCode::InvalidModelSpec:
-    return "invalid_model_spec";
-  case BudgetErrorCode::WorkingSetTooSmall:
-    return "working_set_too_small";
-  case BudgetErrorCode::ArithmeticOverflow:
-    return "arithmetic_overflow";
-  case BudgetErrorCode::KvPoolDoesNotFit:
-    return "kv_pool_does_not_fit";
+  case BudgetErrorCode::None: return "none";
+  case BudgetErrorCode::InvalidDeviceCapabilities: return "invalid_device_capabilities";
+  case BudgetErrorCode::InvalidModelSpec: return "invalid_model_spec";
+  case BudgetErrorCode::WorkingSetTooSmall: return "working_set_too_small";
+  case BudgetErrorCode::ArithmeticOverflow: return "arithmetic_overflow";
+  case BudgetErrorCode::KvPoolDoesNotFit: return "kv_pool_does_not_fit";
   }
   return "unknown";
 }
@@ -126,6 +121,7 @@ void writeModel(json::Writer &w, const ModelMemoryProfile &model) {
           .field("draft_weights_bytes", footprint.draftWeightsBytes)
           .field("vision_weights_bytes", footprint.visionWeightsBytes)
           .field("lane_state_bytes", footprint.runtime.laneStatePlannedAllocatedBytes)
+          .field("continuation_state_bytes", footprint.runtime.continuationStatePlannedAllocatedBytes)
           .field("shared_prefill_bytes", footprint.runtime.sharedPrefillPlannedAllocatedBytes)
           .field("shared_decode_bytes", footprint.runtime.sharedDecodePlannedAllocatedBytes)
           .field("page_table_bytes", footprint.runtime.pageTableBytes)
@@ -152,6 +148,7 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
         .field("maximum_batch_width", budget.maximumBatchWidth)
         .field("default_lanes_context_tokens", budget.defaultLanesContextTokens)
         .field("lane_state_bytes", budget.laneStateBytes)
+        .field("continuation_state_bytes", budget.continuationStateBytes)
         .field("shared_prefill_bytes", budget.sharedPrefillBytes)
         .field("shared_decode_bytes", budget.sharedDecodeBytes)
         .field("pipeline_reserve_bytes", budget.pipelineReserveBytes)
@@ -389,7 +386,7 @@ SpillGeometry EngineMemoryPlan::spillGeometry() const noexcept {
 
 uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone) const noexcept {
   const kv::Layout &layout = model_.targetKvLayout;
-  const uint64_t beside = breakdown_.laneStateBytes + model_.spill.heldBytes();
+  const uint64_t beside = breakdown_.laneStateBytes + breakdown_.continuationStateBytes + model_.spill.heldBytes();
   const uint32_t floorBlocks = kvWindowFloorBlocks(layout, model_.commandPages);
   const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes + (lone ? breakdown_.hostHeldBackBytes : 0),
                                            beside + besideBytes);
@@ -422,8 +419,7 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     const uint64_t resident = residentTokensBeside(besideBytes);
     if (!spill.enabled || servedTokens <= budget.contextBounds.resident)
       return resident;
-    const uint64_t room = saturatingSubtract(budget.dynamicBudgetBytes, budget.laneStateBytes + budget.cachedStatesBytes +
-                                                                            spill.heldBytes() + besideBytes);
+    const uint64_t room = saturatingSubtract(oneRequestKvBytes(budget, spill), besideBytes);
     uint64_t low = 0, high = std::min(model_.maximumContextTokens, spill.diskTokens);
     while (low < high) {
       const uint64_t middle = high - (high - low) / 2;
@@ -493,6 +489,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.visionWeightsBytes = model.footprint.visionWeightsBytes;
   breakdown.laneStateBytes =
       model.footprint.runtime.laneStatePlannedAllocatedBytes;
+  breakdown.continuationStateBytes = model.footprint.runtime.continuationStatePlannedAllocatedBytes;
   breakdown.sharedPrefillBytes =
       model.footprint.runtime.sharedPrefillPlannedAllocatedBytes;
   breakdown.sharedDecodeBytes =
@@ -535,8 +532,12 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
       breakdown.hardBudgetBytes > breakdown.fixedRuntimeBytes
           ? breakdown.hardBudgetBytes - breakdown.fixedRuntimeBytes
           : 0;
+  uint64_t requestStateBytes = 0;
+  if (!checkedAdd(breakdown.laneStateBytes, breakdown.continuationStateBytes, requestStateBytes))
+    return {std::nullopt, failure(BudgetErrorCode::ArithmeticOverflow,
+                                  "request state footprint overflows uint64", std::move(breakdown))};
   const std::optional<uint64_t> required =
-      minimumRequiredBytes(breakdown.fixedRuntimeBytes, breakdown.laneStateBytes, model.targetKvLayout,
+      minimumRequiredBytes(breakdown.fixedRuntimeBytes, requestStateBytes, model.targetKvLayout,
                            breakdown.maximumBatchWidth);
   if (!required) {
     return {std::nullopt,

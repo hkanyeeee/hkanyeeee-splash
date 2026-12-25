@@ -37,6 +37,16 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
   return std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin));
 }
 
+std::span<const uint32_t> LookupIndex::repeatingSuffix(uint32_t window) const noexcept {
+  if (match_.length < window)
+    return {};
+  const auto suffix = tokens().last(window);
+  for (uint32_t period = 1; period <= window / 3; ++period)
+    if (std::ranges::equal(suffix.first(window - period), suffix.subspan(period)))
+      return suffix.last(period);
+  return {};
+}
+
 uint32_t LookupIndex::find(uint32_t state, uint32_t token) const noexcept {
   const uint64_t mask = slots_.size() - 1;
   for (uint64_t slot = slotHash(state, token) & mask;; slot = (slot + 1) & mask) {

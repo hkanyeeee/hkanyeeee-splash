@@ -554,7 +554,7 @@ inline void gdn_decode_batch_phase(
     device const SplashLaneRows *lane_rows, constant GDNDecodeBatchParams &params,
     uint2 group, uint lane, uint simd_group,
     threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
-    device bfloat *table, device float *sums) {
+    device typename Table::Elem *table, device float *sums) {
   constexpr uint ValueWidth = ValueHeads * HeadDim;
   uint batch = group.y;
   device const uchar *current = SPLASH_LANE_BINDING(batch, current0, current1, current2, current3, current4, current5, current6, current7);
@@ -648,9 +648,9 @@ inline void gdn_decode_batch_phase(
     uint2 group [[threadgroup_position_in_grid]], \
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 #define GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, \
-                        Simdgroups) \
+                        Simdgroups, StateRows) \
     threadgroup GdnDecodeShared<HeadDim, Rows> shared; \
-    gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, 2, Layout, W, State, \
+    gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, StateRows, Layout, W, State, \
                            Simdgroups>( \
         packed, conv_weights, current0, current1, current2, current3, current4, current5, current6, current7, next0, \
         next1, next2, next3, next4, next5, next6, next7, tape, a_scale, dt_bias, \
@@ -661,16 +661,16 @@ inline void gdn_decode_batch_phase(
   kernel void Name(GDN_DECODE_BUFFERS(W), \
       constant GDNDecodeBatchParams &params [[buffer(25)]], GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, nullptr, nullptr, gguf_sg::Table16, W, \
-                    State, Simdgroups) \
+                    State, Simdgroups, 2) \
   }
-// The out-projection's table (Layout: gguf_sg::Table16).
+// The out-projection's table (Layout: gguf_sg::Table16 or Table16F).
 #define GDN_DECODE_TABLE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, Layout, W, State, \
                                 Simdgroups) \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
-      device bfloat *table [[buffer(25)]], device float *sums [[buffer(26)]], \
+      device Layout::Elem *table [[buffer(25)]], device float *sums [[buffer(26)]], \
       constant GDNDecodeBatchParams &params [[buffer(27)]], GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, \
-                    Simdgroups) \
+                    Simdgroups, 2) \
   }
 // Each entry over an fp32 state and, as Name_bf16_state, a bf16 one, of the
 // narrow rows (SPLASH_GDN_NARROW_ROWS) and, as ..._r16, of a verify block's,

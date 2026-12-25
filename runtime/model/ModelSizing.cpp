@@ -38,7 +38,7 @@ uint64_t loadedBytes(std::span<const gguf::Image> images) {
 // `layerImages` layer images, the first MoE layer's `firstMoeLayer`.
 template <class Layout, class Plan>
 StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::PlanOptions streams,
-                                uint32_t layerImages, uint32_t firstMoeLayer) {
+                                uint32_t layerImages, uint32_t firstMoeLayer, uint32_t lanes) {
   streams.streamExperts = streams.streamExperts && layout.ffnKind == QwenFfnKind::SparseMoe;
   StreamableWeights result;
   std::vector<gguf::Image> streamed;
@@ -76,7 +76,10 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
     StreamedBlocks blocks;
     blocks.blocks = gguf::streamedExperts(
         std::span(streamed).subspan(firstMoeLayer, layerImages - firstMoeLayer));
-    result.expertMinimumBytes = ExpertStore::minimumBytes(blocks, layout.moeBlockShape());
+    result.expertMinimumBytes = ExpertStore::minimumBytes(blocks, layout.moeBlockShape(), lanes);
+    result.defaultExpertMinimumBytes = lanes == ExecutionLimits::defaultLanes
+                                         ? result.expertMinimumBytes
+                                         : ExpertStore::minimumBytes(blocks, layout.moeBlockShape());
   }
   return result;
 }
@@ -84,7 +87,7 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
 } // namespace
 
 StreamableWeights streamableWeights(const std::filesystem::path &root, const ModelDescriptor &descriptor,
-                                    gguf::PlanOptions streams) {
+                                    gguf::PlanOptions streams, uint32_t lanes) {
   StreamableWeights result = std::visit(
       [&](const auto &layout) {
         const std::filesystem::path directory = root / "target";
@@ -94,14 +97,14 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
           return targetWeights(
               layout,
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
-              streams, plan.layerImages, plan.firstMoeLayer);
+              streams, plan.layerImages, plan.firstMoeLayer, lanes);
         }
         const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
             layout,
             [&](gguf::PlanOptions options) { return plan.images(checkpoint, readingValues(options)).images; },
-            streams, plan.layerImages, plan.firstMoeLayer);
+            streams, plan.layerImages, plan.firstMoeLayer, lanes);
       },
       descriptor.target);
   result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);

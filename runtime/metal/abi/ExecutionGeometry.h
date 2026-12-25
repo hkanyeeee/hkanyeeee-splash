@@ -44,8 +44,15 @@
 // four, whose memory and context a default start keeps. More
 // lanes cost each a lane state, its arenas' share and, past four, context
 // where memory is short; a start says what they cost (RuntimeResources).
+#ifndef SPLASH_DEFAULT_LANES
 #define SPLASH_DEFAULT_LANES 4u
+#endif
+#ifndef SPLASH_PREFILL_TOKEN_BUDGET
 #define SPLASH_PREFILL_TOKEN_BUDGET 2048u
+#endif
+#if SPLASH_PREFILL_TOKEN_BUDGET < 512 || SPLASH_PREFILL_TOKEN_BUDGET > 2048 || SPLASH_PREFILL_TOKEN_BUDGET % 128
+#error "prefill rows must be a multiple of 128 between 512 and 2048"
+#endif
 #define SPLASH_DRAFT_SLIDING_WINDOW 2048u
 #define SPLASH_TARGET_KV_BLOCK_TOKENS 32u
 // Attention runs a sequence's rows in tiles of this many, each over at most

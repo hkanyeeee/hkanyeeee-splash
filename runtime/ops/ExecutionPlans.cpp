@@ -17,8 +17,9 @@
 
 namespace splash::ops {
 
-ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations)
-    : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
+ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations, bool enableAne)
+    : m2AneProjections_(enableAne && device.appleGpuFamily == 8 && device.gpuCoreCount == 30),
+      taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
       decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
       draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
       draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode) {}
@@ -236,6 +237,10 @@ MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows
   const MoeConfig config = selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows);
   if (config.int8Passes) Int8PathsTaken::mark(taken_->prefillTile);
   return MoE::plan(shape, rows, config);
+}
+
+MoePlan ExecutionPlans::groupedMoe(MoeShape shape, uint32_t routerFormat, uint32_t rows) const {
+  return MoE::groupPlan(shape, rows, selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, shape, routerFormat, rows));
 }
 
 AttentionWorkspace ExecutionPlans::sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const {

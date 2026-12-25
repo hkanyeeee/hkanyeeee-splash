@@ -77,6 +77,9 @@ struct EngineRequest final {
   // Where the prompt's head ends, its system prompt and tools before any other message, which other conversations may
   // share: a state is kept there on first use (Engine::configureDraftStatePlan). Zero when there is none.
   uint32_t headTokens = 0;
+  // Optional frontend-verified prefix before the last chat message. The
+  // engine rounds it down to a KV page and treats it as a disposable hint.
+  uint32_t messagePrefixTokens = 0;
   std::vector<ImageSpan> images;
   // The pixels of the images it holds (those not ImageSpan::pixelsOmitted),
   // concatenated in span order, until a start stages them. A request from the

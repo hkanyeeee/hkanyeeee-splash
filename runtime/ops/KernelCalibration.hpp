@@ -230,6 +230,7 @@ struct AttentionCalibration final {
   // relative attention fills (RelativeAttention::decodeSplits); 0 in a row
   // no device made.
   uint32_t cores = 0;
+  uint32_t registerCores = 0;
   // The memory rate of the device's class in bytes a second
   // (KernelCalibration::memoryBytesPerSecond); 0 for a device that reports no
   // core count.
@@ -306,6 +307,8 @@ struct KernelCalibration final {
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
   uint64_t memoryBytesPerSecond = 0;
+  bool simdgroupMma = false;
+  bool m2Moe = false;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -497,6 +500,15 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .prefillDecodeTileRows = kApple9PrefillDecodeTileRows,
     .prefillInt8 = false,
 };
+// Apple7/8 stage with simdgroup MMA and register with FP32 activation tables.
+// Their staged K partitions keep 512 inputs and seek 24 threadgroups per core.
+inline constexpr SplitTier kApple7StagedTiers[] = {{24, 512}};
+inline constexpr ProjectionCalibration kApple7Projection = [] {
+  ProjectionCalibration row = kApple9Projection;
+  row.stagedSplits = TierLaw{kApple7StagedTiers};
+  for (auto &format : row.decodeRegister.belowQuarters) format.fill(kAlways);
+  return row;
+}();
 // Apple9 GPUs of more than kApple9ProGpuCores cores run a plain prefill
 // dispatch of fewer than two threadgroups a core on the narrow tile
 // (prefillColumns), as the 40-core M5 Max does: on an 80-core M3 Ultra, Q8_0
@@ -854,6 +866,16 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                               : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
   attention.cores = cores;
   attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
+  if (gpu == GpuClass::Apple7) {
+    attention = kApple9SmallAttention;
+    attention.pagesPerSplit = 32;
+    attention.int8QueriesFromPages = kNever;
+    attention.cores = attention.registerCores = cores;
+    attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
+    return {cores, kApple7Projection, kApple9FloatTile, kApple9DenseTile, attention,
+            kThirtyTwoRowMoe, kApple10Draft, kApple9Gdn, kHyperNorm,
+            device.memoryBytesPerSecond, true, device.appleGpuFamily == 8};
+  }
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
   MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe

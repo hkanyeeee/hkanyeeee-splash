@@ -177,14 +177,13 @@ kernel void decode_sample_mass_sharded(
 }
 
 // The groups that search and draw a sampled row.
-constant constexpr uint kVocabularyThreads = SPLASH_TARGET_VOCABULARY_THREADS;
-constant constexpr uint kVocabularySimdgroups = kVocabularyThreads / 32;
-constant constexpr uint kVocabularyGroups = SPLASH_TARGET_VOCABULARY_GROUPS;
+// The host specializes search and draw with their actual dispatch width.
+constant uint kVocabularyThreads [[function_constant(0)]];
+constant uint kVocabularySimdgroups = kVocabularyThreads / 32;
 // The draw's ranges of the vocabulary; the last group loads them one per
 // thread.
 constant constexpr uint kVocabularyRanges = SPLASH_TARGET_VOCABULARY_RANGES;
-static_assert(kVocabularyRanges <= kVocabularyThreads,
-              "a group holds one draw range per thread");
+constant uint kVocabularyGroups = kVocabularyRanges / kVocabularySimdgroups;
 // Pivots per pass: each pass splits a bracket sixteen ways. In logit order
 // kKeyPivots of them split its keys evenly and the others follow the logits'
 // scale (place_pivots).
@@ -282,13 +281,13 @@ struct Selection {
 };
 
 struct VocabularyScratch {
-  uint counts[kVocabularySimdgroups][kPivots];
-  float masses[kVocabularySimdgroups][kPivots];
+  uint counts[SPLASH_TARGET_VOCABULARY_THREADS / 32][kPivots];
+  float masses[SPLASH_TARGET_VOCABULARY_THREADS / 32][kPivots];
   uint total_counts[kPivots];
   float total_masses[kPivots];
   atomic_uint gathered;
-  uint keys[kVocabularyThreads];
-  uint ids[kVocabularyThreads];
+  uint keys[SPLASH_TARGET_VOCABULARY_THREADS];
+  uint ids[SPLASH_TARGET_VOCABULARY_THREADS];
   Selection selection;
 };
 
@@ -1136,9 +1135,19 @@ kernel void draft_select_top16_sharded(
   uint position = local / shards;
   uint shard = local % shards;
   ulong row_start = (ulong(batch) * Rows + position + 1) * params.stride;
-  uint shard_tokens = (vocabulary + shards - 1) / shards;
-  uint begin = min(shard * shard_tokens, vocabulary);
-  uint end = min(begin + shard_tokens, vocabulary);
+  // A smaller lane vocabulary leaves a gap in the shared head. Give
+  // its short trailing range (320 tokens on Qwen) the last shard so
+  // every shard still loads a contiguous range of columns.
+  const bool subset = params.skip_begin[batch] < params.skip_end[batch];
+  const uint prefix = subset ? params.skip_begin[batch] : vocabulary;
+  const uint parts = shards - uint(subset);
+  uint shard_tokens = (prefix + parts - 1) / parts;
+  uint begin = min(shard * shard_tokens, prefix);
+  uint end = min(begin + shard_tokens, prefix);
+  if (shard == parts) {
+    begin = params.skip_end[batch];
+    end = vocabulary;
+  }
   // Vector loads require 16-byte alignment. Handle the shard's unaligned head
   // and tail with scalar inserts; the logits binding must also be aligned.
   uint head = uint((VectorTokens - (row_start + begin) % VectorTokens) %

@@ -269,6 +269,7 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  [[nodiscard]] bool streams() const;
   // Views of the shared expert for a layer whose adapter updates it.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
@@ -301,6 +302,7 @@ struct MoeLoadPart final {
 class MoeExpertStream {
 public:
   virtual ~MoeExpertStream() = default;
+  [[nodiscard]] virtual bool needsLoad(uint32_t) const { return true; }
   virtual void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
                        const std::function<void()> &beside = {}) const = 0;
 };
@@ -436,6 +438,8 @@ struct MoeConfig final {
   // A resident block's prefill passes on int8 activations where its expert
   // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
+  bool simdgroupMma = false;
+  bool kquantColumns = false;
   // The K partitions of the 8-row gate/up and down passes
   // (moe_gguf_expert_tile): 1, or 2, a threadgroup of twice the simdgroups,
   // each summing half of K (selectMoe).
@@ -474,7 +478,7 @@ public:
   // (a row's sums are the same bits on every tile's matmul), so the step runs
   // no gather: one dependent dispatch and the copy of its routed rows fewer
   // (MoE::addRouted).
-  [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
+  [[nodiscard]] bool narrow() const noexcept { return !config_.simdgroupMma && rows_ <= config_.narrowRows; }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.
@@ -544,6 +548,9 @@ struct MoeCombineConvolution final {
 struct MoE final {
   // The plan of a step of 1 to SPLASH_PREFILL_TOKEN_BUDGET rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
+  // A joint expert pass over the contiguous rows of several prompt chunks.
+  static constexpr uint32_t maximumGroupRows = 4096;
+  [[nodiscard]] static MoePlan groupPlan(MoeShape shape, uint32_t rows, MoeConfig config);
   // A step's routing (addRouting: the router, the selection and the
   // grouping into tiles), the load of its streamed experts, and its routed
   // work (the gather but a narrow step's, MoePlan::narrow, the expert passes

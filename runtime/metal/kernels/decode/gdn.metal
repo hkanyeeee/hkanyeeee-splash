@@ -82,6 +82,14 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   }
 }
 
+// Four simdgroups per value head, each advancing eight state rows together.
+// This overlaps independent row reductions while keeping the scan's FP32 order.
+kernel void verify_gdn_m2_table16f_vh32_f32_bf16_state_r16(
+    GDN_DECODE_BUFFERS(float), device gguf_sg::Table16F::Elem *table [[buffer(25)]], device float *sums [[buffer(26)]],
+    constant GDNDecodeBatchParams &params [[buffer(27)]], GDN_DECODE_THREADS) {
+  GDN_DECODE_BODY(16, 32, 128, 8192, 12544, 16, table, sums, gguf_sg::Table16F, float, bfloat, 4, 8)
+}
+
 // Two rows overlap reductions and arithmetic without the register cost of
 // four; each entry of eight simdgroups (gdn_sg16.metal: of sixteen).
 #define GDN_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
@@ -89,6 +97,13 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
 #define GDN_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
   GDN_DECODE_STATES(GDN_DECODE_TABLE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, 8, Layout, W)
 GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
+GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f, 16, 48, 128, 10240, 16640, gguf_sg::Table16F, bfloat)
+GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f_vh32, 16, 32, 128, 8192, 12544, gguf_sg::Table16F, bfloat)
+GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f_f32, 16, 48, 128, 10240, 16640, gguf_sg::Table16F, float)
+GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f_vh32_f32, 16, 32, 128, 8192, 12544, gguf_sg::Table16F, float)
+GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f_vh64, 16, 64, 128, 12288, 20736, gguf_sg::Table16F, bfloat)
+GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f_vh64_f32, 16, 64, 128, 12288, 20736, gguf_sg::Table16F, float)
+GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16f_p16512_f32, 16, 48, 128, 10240, 16512, gguf_sg::Table16F, float)
 
 // The fold of a step's rows alone (GDN::addFold), over an fp32 state and, as
 // Name_bf16_state, a bf16 one. It reads no packed rows, so shapes of one head

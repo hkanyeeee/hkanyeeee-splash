@@ -56,7 +56,7 @@ struct Readers final {
 // alone read earlier made the split layers longer by the difference. The GPU
 // alone the fit's gate takes is the high share's, read last, beside the
 // timings that set the units it chooses. `rows` are a full chunk's.
-[[nodiscard]] Timings time(uint32_t units, uint32_t rows, const Readers &read, uint32_t limited);
+[[nodiscard]] Timings time(uint32_t units, uint32_t rows, const Readers &read, uint32_t limited, bool measureHalf = true);
 // The same of a split of `aneUnits` alone, with the GPU alone read beside it.
 [[nodiscard]] Timing time(uint32_t aneUnits, uint32_t units, uint32_t rows, const Readers &read);
 

@@ -275,9 +275,9 @@ class PromptTokenizer:
             tokens.extend(following.ids)
         return tokens
 
-    def encode(self, text, salt=0):
-        """The tokens of the rendered prompt `text` (tokens), reusing a
-        cached prompt of its request's cache salt `salt`, zero for none."""
+    def encode(self, text, salt=0, *, record=True):
+        """Encode rendered text, reusing cached tokens only within its salt.
+        A prefix probe neither publishes a prompt nor counts a cache hit."""
         boundary = text.rfind(self.marker)
         if not self.enabled or boundary < 0:
             return self.tokens(text)
@@ -320,14 +320,16 @@ class PromptTokenizer:
                     if start > reused_chars:
                         key, shared, reused_chars = kept, count, start
             if key is None:
-                self.misses += 1
+                if record:
+                    self.misses += 1
                 reused, char_ends, token_ends = array("I"), array("Q"), array("Q")
             else:
                 cached_tokens, char_ends, token_ends = self.entries.get((salt, key))
                 char_ends, token_ends = char_ends[:shared], token_ends[:shared]
                 reused = cached_tokens[: token_ends[-1]]
-                self.hits += 1
-                self.reused_tokens += len(reused)
+                if record:
+                    self.hits += 1
+                    self.reused_tokens += len(reused)
         tokens = reused.tolist()
         if reused_chars < boundary:
             # The rest of the prefix encodes in one call: one call per message
@@ -349,6 +351,8 @@ class PromptTokenizer:
                     return self.tokens(text)
                 char_ends.append(end)
                 token_ends.append(index + 1)
+            if not record:
+                return tokens + self.tokens(text[boundary:])
             # A cached prompt: its tokens, and where each of its messages
             # ends, in characters and in tokens.
             entry = (array("I", tokens), char_ends, token_ends)

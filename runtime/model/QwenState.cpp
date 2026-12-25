@@ -6,6 +6,7 @@
 #include <cstring>
 #include <algorithm>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -143,6 +144,28 @@ GdnParityBuffers cellViews(metal::MetalBackend &backend, metal::MetalBuffer base
 }
 
 } // namespace
+
+std::string CompositeStateLayout::cacheFormatToken() const {
+  // Preserve existing cache keys. Only an exact recurrent snapshot depends
+  // on the running GDN format. The draft window has its own precision.
+  std::ostringstream out;
+  out << "gdn " << target.layers << ' ' << target.convolutionHistory << ' ' << target.convolutionChannels << ' '
+      << target.recurrentGroups << ' ' << target.recurrentRows << ' ' << target.recurrentColumns;
+  if (target.layers) {
+    if (target.cachedCodes)
+      out << " codes int8 block " << SPLASH_STATE_CODEC_BLOCK << " bf16";
+    else
+      out << " exact " << ops::formatName(target.format);
+  }
+  if (target.auxiliaryBytes) out << " auxiliary " << target.auxiliaryBytes;
+  out << "\ndraft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
+      << SPLASH_DRAFT_SLIDING_WINDOW << "\ncontext " << draft.contextWidth;
+  if (draft.windowFormat == DraftWindowFormat::BFloat16)
+    out << " bf16\n";
+  else
+    out << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
+  return out.str();
+}
 
 GdnParityBuffers gdnCellBuffers(metal::MetalBackend &backend, metal::MetalBuffer base, const GdnStateLayout &layout) {
   return cellViews(backend, std::move(base), layout, layout.recurrentLayerBytes());
@@ -315,11 +338,13 @@ QwenCompositeState::~QwenCompositeState() {
 QwenStateStorage::QwenStateStorage(metal::MetalBackend &backend,
                                    metal::AllocationAdmission admitAllocation,
                                    CompositeStateLayout layout,
-                                   std::shared_ptr<SlotFile> file)
+                                   std::shared_ptr<SlotFile> file, uint32_t warmLanes)
     : backend_(backend), admitAllocation_(std::move(admitAllocation)),
-      layout_(layout),
+      layout_(layout), warmLanes_(warmLanes),
       allocations_(std::make_shared<StateAllocationTracker>()),
       pool_(std::make_shared<QwenBufferPool>()) {
+  if (!warmLanes_ || warmLanes_ > lanes_.size())
+    throw std::invalid_argument("invalid number of warm state lanes");
   if (!admitAllocation_)
     throw std::invalid_argument("Qwen state allocation admission is required");
   if (!layout_.valid())
@@ -510,10 +535,14 @@ QwenStateStorage::BufferCounts QwenStateStorage::idle() const noexcept {
 }
 
 QwenStateStorage::BufferCounts QwenStateStorage::keptForStart(bool keepLane, bool afterStart) const noexcept {
-  const bool inService = afterStart || std::ranges::any_of(lanes_, [](const Lane &lane) {
+  if (!keepLane) return {};
+  // Retain only previously allocated buffers. Active lanes and the imminent
+  // start already own their share. An urgent reclaim can still take all.
+  const uint32_t assigned = static_cast<uint32_t>(std::ranges::count_if(lanes_, [](const Lane &lane) {
     return lane.metadata.assigned();
-  });
-  return keepLane && !inService ? kLaneBuffers : BufferCounts{};
+  })) + static_cast<uint32_t>(afterStart);
+  const uint32_t idle = warmLanes_ - std::min(warmLanes_, assigned);
+  return {idle * kLaneBuffers.cells, 0, idle * kLaneBuffers.rings, idle * kLaneBuffers.windows};
 }
 
 QwenStateStorage::BufferCounts QwenStateStorage::beyond(BufferCounts count, BufferCounts taken) noexcept {
@@ -737,13 +766,19 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
     cached = false;
     counts.cells = counts.cachedCells = 0;
   }
-  const uint32_t pooledCells =
-      std::min(cells, static_cast<uint32_t>(pool_->cells.size()));
-  const bool pooledCached = !pool_->cachedCells.empty();
-  const bool pooledRings = !pool_->rings.empty();
-  const bool pooledWindow = !pool_->windows.empty();
+  BufferCounts available = idle();
+  // A snapshot may share the window pool, but taking the last warm lane's
+  // window would make its next admission allocate under memory pressure.
+  if (!rings && warmLanes_ > 1) {
+    const uint32_t reserved = keptForStart(true, false).windows;
+    available.windows -= std::min(available.windows, reserved);
+  }
+  const uint32_t pooledCells = std::min(cells, available.cells);
+  const bool pooledCached = available.cachedCells != 0;
+  const bool pooledRings = available.rings != 0;
+  const bool pooledWindow = available.windows != 0;
   Buffers fresh;
-  if (const uint64_t missing = bytes(beyond(counts, idle())) + extraBytes) {
+  if (const uint64_t missing = bytes(beyond(counts, available)) + extraBytes) {
     const auto admission = admitAllocation_(missing, [&] {
       if (allocateExtra)
         allocateExtra();

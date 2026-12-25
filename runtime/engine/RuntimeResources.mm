@@ -9,6 +9,7 @@
 #include "metal/abi/PagedAttention.h"
 #include "model/ExpertStore.hpp"
 #include "model/ModelSizing.hpp"
+#include "model/Qwen4ExpertWarmup.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfnMeasurement.hpp"
@@ -373,10 +374,7 @@ bool keepsFloor(const model::ModelLoadOptions &loaded, double share, const model
          loaded.expertFloorShare == share;
 }
 
-// What streams of the loaded model, and how an automatic part's store was
-// sized; for the routed experts' store, its cap and the floor it starts at
-// and gives memory back down to, the model plan's `floorShare` of its slots:
-// all of them in a store --expert-memory sizes.
+// Report the streamed store's planned floor and its cap under the memory governor.
 void reportStreamedStores(const model::LoadedModel &loaded, const model::StreamableWeights &streamable,
                           const StreamedSetting &experts, const StreamedSetting &table, double floorShare) {
   const auto automatic = [](const StreamedSetting &setting, std::string_view option, std::string_view beside) {
@@ -405,9 +403,11 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
     const std::string size =
         sized ? ", the " + std::to_string(experts.bytes / kMiB) + " MiB --expert-memory sets" +
                     (stats.capBytes / kMiB != experts.bytes / kMiB ? " in whole slots and chunks" : "")
-              : automatic(experts, "--expert-memory", "the floors and the KV kept resident");
+              : stats.plannedBytes < stats.capBytes
+                    ? ", including slots that can borrow idle KV memory"
+                    : automatic(experts, "--expert-memory", "the floors and the KV kept resident");
     const std::string floor = std::to_string(stats.floorBytes / kMiB) + " MiB, " +
-                              std::to_string(static_cast<int>(std::lround(floorShare * 100))) + "% of its slots";
+                              std::to_string(static_cast<int>(std::lround(floorShare * 100))) + "% of its planned slots";
     const std::string shrinks =
         stats.floorBytes < stats.capBytes
             ? "; it starts at its floor and grows toward its cap as memory allows; while memory is short it gives "
@@ -581,8 +581,6 @@ RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestS
 std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                      const model::CompositeStateLayout &states) {
   const kv::Layout &kv = identity.kvLayout;
-  const model::GdnStateLayout &gdn = states.target;
-  const model::DraftStateLayout &draft = states.draft;
   std::ostringstream canonical;
   canonical << "splash-persistent-cache-v" << kPersistentCacheFormat << '\n'
             << identity.modelLayoutSha256 << '\n'
@@ -591,9 +589,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
             // Dimension-major values add nothing, so dense layouts keep the
             // caches they wrote.
             << (kv.valuesTokenMajor ? " values-token-major" : "");
-  // A block index's pooled keys (kv::Layout::indexDimension), bf16, one a
-  // block of SPLASH_ATTENTION_BLOCK_TOKENS tokens. A change to how a block's
-  // key is pooled, normalized or rotated changes this line.
+  // Change this token if pooled keys use a different pooling, normalization or rotation.
   if (kv.indexDimension)
     canonical << " index " << kv.indexDimension << " bf16 block " << SPLASH_ATTENTION_BLOCK_TOKENS;
   // A sliding window (kv::Layout::windowTokens), which also orders a page's
@@ -601,34 +597,15 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   // page's form (KvSlotLabel). A layout without one keeps the line it had.
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
-  // How a slot holds a page; nothing for the spans' order, so the caches
-  // written before slots had another order stay valid.
-  canonical << KvPageTier::slotFormatToken(kv) << '\n'
-            << "gdn " << gdn.layers << ' ' << gdn.convolutionHistory << ' '
-            << gdn.convolutionChannels << ' ' << gdn.recurrentGroups << ' ' << gdn.recurrentRows
-            << ' ' << gdn.recurrentColumns
-            // A cached state stores its recurrent layers as the codes of
-            // ops::StateCodec, whatever the running format, or as that
-            // format holds them (--cached-states exact), named apart from
-            // 1.6.x's line for it; without GDN layers there are none.
-            << (!gdn.layers        ? ""
-                : gdn.cachedCodes ? " codes int8 block " + std::to_string(SPLASH_STATE_CODEC_BLOCK) + " bf16"
-                                  : " exact " + std::string(ops::formatName(gdn.format)));
-  // A family's state after the GDN layers' (Qwen3.8-Flash-Next's PLE history
-  // and QSA pending keys, model::QwenHybridLayout::gdnStateLayout).
-  if (gdn.auxiliaryBytes) canonical << " auxiliary " << gdn.auxiliaryBytes;
-  canonical << '\n'
-            << "draft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
-            << SPLASH_DRAFT_SLIDING_WINDOW << '\n'
-            << "context " << draft.contextWidth << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
-  // Without YaRN the line is left out, so the caches written before it
-  // existed stay valid. The factor takes the digits that read back as the
-  // same double, so no two factors share a namespace.
+  // Include the stored page and state formats independently of I/O span order.
+  canonical << KvPageTier::slotFormatToken(kv) << '\n' << states.cacheFormatToken();
+  // Preserve pre-YaRN namespaces and round-trip every distinct scaling factor.
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
               << ' ' << rope.originalContextTokens << '\n';
-  // So is auto's activations line: bf16 activations, asked for or a model's default, compute other pages and states.
+  // Only BF16 activations need a separate namespace from the original auto mode.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  if (identity.splitPromptReplay) canonical << "split prompt replay\n";
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -759,20 +736,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // A synchronous command wait gives up when the process shuts down, also
   // after startup.
   backend->setWaitInterrupt(config.cancelled);
-  // One disk quota serves KV pages and states. Without room for a state,
-  // disk KV cannot preserve a restorable prefix, so the tier stays off, and
-  // no state's write needs the staging buffer the plan would set aside. The
-  // plan of a target whose KV cannot spill never depends on the disk, so
-  // that every start of the model serves the same context: an explicit quota
-  // that holds a state sets the staging aside, and the automatic one where
-  // the plan holds the model, its parts as they load without it and the
-  // requested context beside it and the Neural Engine split does not need
-  // its memory (below). The disk decides only whether the tier's files open,
-  // once the weights have loaded: where they do not, the tier is off and the
-  // staging stays unused. The volume sizes the tier once its files are open
-  // (DiskSpace); a target whose KV spills plans its stores and context
-  // (ContextBounds::disk) with the room it leaves active KV, before the
-  // weights load and again once the files open.
+  // Price staging and continuation state before planning weights, KV spill and ANE.
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
@@ -868,12 +832,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                        stagingBytes + aneFfnBytes,
          .arenaBytes = arenaBytes,
          .spillArenaBytes = spillArenaBytes,
-         .laneStateBytes = stateLayout.laneBytes(),
+         .laneStateBytes = stateLayout.laneBytes() + stateLayout.cachedBytes(),
          .kvLayout = kvLayout,
          .windowTokens = config.model.capabilities.maximumContextTokens,
          .requestedContextTokens = requestedContextTokens,
          .relaunchContextTokens = config.relaunchContext,
-         .experts = {streamable.expertBytes, streamable.expertMinimumBytes, experts},
+         .experts = {streamable.expertBytes, lanes == config.lanes ? streamable.expertMinimumBytes
+                                                                  : streamable.defaultExpertMinimumBytes, experts},
          .table = {streamable.tableBytes, streamable.tableMinimumBytes, table},
          .tableShareBytes = streamable.tableShareBytes,
          .hotCacheBytes = config.sparseKvMemory,
@@ -915,9 +880,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     diskOff(reason);
     return without;
   };
-  // One plan owner is used both before allocation and during encoding. The
-  // engine lends it to model execution without inspecting its plans.
-  ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()));
+  // Planning and encoding share the same operator plans.
+  ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()), config.aneFfn.enabled);
   // The arenas by what streams of the model, from the geometry its target's
   // files give: whatever streams, its projections are those of its formats.
   const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(requestedContextTokens);
@@ -943,27 +907,33 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
   };
-  // The stores the plan gives the parts: the routed experts' store at its
-  // cap, which starts at its floor.
+  // The routed store starts at its floor and grows toward the cap.
+  const bool lendQwen4Vision = device.gpuCoreCount == 30 && device.physicalMemoryBytes == (32ULL << 30) &&
+                               hardBudgetBytes == (26ULL << 30) && config.model.hasVision() &&
+                               model::qwen4Warmup::qualifiesVisionAssembly(config.model.sourceIdentity);
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
                                    .tableFileCache = config.pleFileCache,
                                    .expertMemoryBytes = plan.expertBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
+                                   .elasticWholeExperts = device.appleGpuFamily == 8 && plan.expertBytes &&
+                                       config.expertMemory.mode == StreamedSetting::Mode::Auto &&
+                                       ((config.model.family() == model::Qwen3_6MoeLayout{}.family && !plan.spill.enabled) ||
+                                        lendQwen4Vision) &&
+                                       streamable.expertBytes < saturatingSubtract(hardBudgetBytes, streamable.loadedBytes),
                                    .readers = readers,
+                                   .lanes = lanes,
                                    .weights = config.weights};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
   uint64_t cachedStatesBytes = 0;
   try {
-    // A table set off is among the images that load: its streaming is never
-    // planned.
     streamable = model::streamableWeights(config.modelRoot, config.model,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                           .weights = config.weights});
+                                           .weights = config.weights}, lanes);
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -1016,9 +986,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (kvMaySpill)
       spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
                                                          model::StreamedParts::loaded(loaded, true), lanes, sharded);
+    modelMemoryPlan.continuationStatePlannedAllocatedBytes = stateBytes;
+    spillModelMemoryPlan.continuationStatePlannedAllocatedBytes = stateBytes;
   };
-  // Loads the model as loadOptions says, `again` where a store the plan sized
-  // is laid out again (below), and plans its runtime memory as it loaded.
+  // Load (or reload with a revised store layout) and plan the loaded runtime.
   const auto load = [&](bool again) {
     try {
       const auto started = AwakeClock::now();
@@ -1052,11 +1023,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           RuntimeResourceStage::MemoryPlanning,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
-    // The stores were sized beside the arenas the model's files planned
-    // (planArenas), and the engine's plan holds those of the model as it
-    // loaded: one quantity from two sources, which a start requires equal,
-    // for the K/V in memory and where it spills, rather than serve stores
-    // sized for another model's arenas.
+    // Reject pre-load and loaded arena size divergence for both resident KV and spill.
     const auto requirePlanned = [&](uint64_t planned, const model::ModelMemoryPlan &as, const char *runtime) {
       const uint64_t loadedBytes = as.sharedPrefillPlannedAllocatedBytes + as.sharedDecodePlannedAllocatedBytes;
       if (planned != loadedBytes)
@@ -1130,16 +1097,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
   // The model's side of the split (startAneFfn).
   AneFfnModel splitModel;
-  // Readies the model as it loaded: the expert store's bytes above the floor
-  // it starts at are held back, as the engine's plan charges the store at its
-  // cap and the weights' allocations count its floor alone; the PLE row cache
-  // takes all of its host memory now, before the checks of the host that the
-  // start and the expert store's growth make, which see it whole from here
-  // on rather than as rows fill it; and the split's side is that model's.
+  // Charge planned slots and commit the PLE cache before checking host memory; elastic growth uses admission.
   const auto ready = [&] {
     if (const model::ExpertStore *store = loaded.expertStore()) {
       const model::ExpertStoreStats stats = store->stats();
-      hostHeldBackBytes = stats.capBytes - stats.liveBytes;
+      hostHeldBackBytes = saturatingSubtract(stats.plannedBytes, stats.liveBytes);
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
       table->commit();
@@ -1207,12 +1169,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
   RuntimeCacheIdentity cacheIdentity;
   const model::CompositeStateLayout states = loaded.stateLayout(config.stateFormat, !config.exactCachedStates);
+  const bool comparePages = device.appleGpuFamily == 8 && config.exactCachedStates &&
+                            config.model.family() == model::kQwen4_35BLayout.family;
   try {
     cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
                                              config.buildId, loaded.targetKvLayout(config.kvFormat),
                                              loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    cacheIdentity.splitPromptReplay = comparePages && states.draft.windowFormat == DraftWindowFormat::BFloat16;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1352,9 +1317,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     auto kvPool = std::make_unique<KvPool>(
         *kvPages,
         model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
+    const bool warmBothLanes = device.appleGpuFamily == 8 && budget.maximumBatchWidth == 2 &&
+                               config.model.family() == model::kQwen4_35BLayout.family;
     auto stateStorage = std::make_unique<model::QwenStateStorage>(
         *backend, memoryGovernor->allocationAdmission(),
-        loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states);
+        loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states, warmBothLanes ? 2 : 1);
     std::unique_ptr<KvPageTier> kvTier;
     if (!disk.kv.empty())
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
@@ -1368,6 +1335,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (kvLayout.windowedLayers)
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
+    if (comparePages)
+      cache->setPageComparison([pages = kvPages.get()](uint32_t a, uint32_t b) { return pages->sameFullPage(a, b); });
     cache->sparseHistory(config.cacheHistorySpacingTokens);
     if (disk.space)
       cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });
@@ -1473,9 +1442,7 @@ void RuntimeResources::adoptPersistentCache() {
                         },
                         part});
   }
-  // The restore points the state file's records describe, those past the
-  // end of a file cut short included, as it opened: finishAdoption() lets
-  // go of its records.
+  // Count cut-short records before finishAdoption discards the record list.
   const std::optional<model::SlotFile::CutShort> &statesCut = persistentCache_.states->cutShort();
   const size_t points = persistentCache_.states->records().size() + (statesCut ? statesCut->cut : 0);
   std::vector<PersistedState> states;
@@ -1491,8 +1458,7 @@ void RuntimeResources::adoptPersistentCache() {
           " restore points over ", adoption.blocks, " KV blocks (", adoption.bytes / kMiB,
           " MiB); left ", adoption.dropped, " copies behind.",
           directory.uncleanExit() ? " The last process did not stop cleanly." : "");
-  // A file cut short, one line each: what was wrong, and what the start
-  // took back of the restore points the state file's records describe.
+  // Report each truncated file and the state recovery outcome.
   std::vector<const model::SlotFile *> files{persistentCache_.states.get()};
   for (const auto &file : persistentCache_.kv)
     files.push_back(file.get());
@@ -1504,7 +1470,24 @@ void RuntimeResources::adoptPersistentCache() {
               points, " restore points the records describe; requests recompute what the others held.");
 }
 
+bool RuntimeResources::lendIdleVisionToExperts() {
+  if (!model_.vision.lendToText || !model_.expertStore()) return false;
+  model_.images->releaseComponent(model_.vision.files.front().relativePath);
+  return true;
+}
+
 void RuntimeResources::beginServing() {
+  if (auto *experts = model_.expertStore()) {
+    if (model::qwen4Warmup::qualifiesRankedTarget(cacheIdentity_.targetModelSha256)) {
+      // The ranked set also fits a larger loan pool. Priming fills any extra
+      // slots from the experts already resident in each block.
+      const bool hasLoan = model_.vision.lendToText && experts->stats().slots >= model::qwen4Warmup::kLoanSlots;
+      experts->primeAfterWarmup(hasLoan ? model::qwen4Warmup::kLoanPreferred : model::qwen4Warmup::kPreferred,
+                                model::qwen4Warmup::kFrequent, hasLoan ? model::qwen4Warmup::promptReads : nullptr);
+    } else {
+      experts->primeAfterWarmup();
+    }
+  }
   startScope_.reset();
   memoryGovernor_->ledger().close(startClaim_);
   CacheDirectory *directory = persistentCache_.directory.get();

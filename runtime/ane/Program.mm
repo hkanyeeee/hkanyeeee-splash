@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 
+#include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -378,6 +379,8 @@ std::filesystem::path rememberedFile(std::string_view key) {
 } // namespace
 
 std::filesystem::path cacheDirectory() {
+  if (const char *root = std::getenv("SPLASH_ISOLATED_STATE_DIR"); root && *root)
+    return std::filesystem::path(root) / "ane";
   char path[PATH_MAX];
   const size_t size = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof path);
   if (!size || size > sizeof path) throw std::runtime_error("macOS names no per-user cache directory");

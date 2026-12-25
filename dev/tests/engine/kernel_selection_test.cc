@@ -1519,13 +1519,14 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
           check("trellis kernels" + at, classes, [](uint32_t rows) { return trellisKernelRows(rows); });
       }
       // A start of any lanes measures its lane counts' steps of these
-      // classes on the least startup runway its extents give it, from page 5
-      // (model::Runtime's measureDecodeSteps), which refuses a table that
+      // classes on the least startup runway its extents give it, from the decode
+      // runway start (model::Runtime's measureDecodeSteps), which refuses a table that
       // runs past it (StepCosts::requireRunway).
       const model::StepCosts costs(widths, most, true);
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
         try {
-          costs.requireRunway(5, model::ExecutionLimits::runwayPages(1, lanes, 1), lanes);
+          costs.requireRunway(model::ExecutionLimits::decodeRunwayStart,
+                              model::ExecutionLimits::runwayPages(1, lanes, 1), lanes);
         } catch (const std::logic_error &) {
           misses.push_back(name + " " + f + " " + set.name + ": a start of " + std::to_string(lanes) +
                            " lanes measures more steps than its startup runway holds");

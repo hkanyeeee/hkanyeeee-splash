@@ -582,6 +582,10 @@ void testInputEndsAfterItsBytes() {
   }
   // A loopback connection reset after its bytes reports them first, then
   // ECONNRESET.
+  if (const char *skip = std::getenv("SPLASH_TEST_NO_LISTENER"); skip && std::strcmp(skip, "1") == 0) {
+    std::cout << "SKIP loopback reset (SPLASH_TEST_NO_LISTENER)\n";
+    return;
+  }
   const int listener = socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in address{};
   address.sin_family = AF_INET;

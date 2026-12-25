@@ -162,7 +162,7 @@ Projection Projection::leadingInputs(uint32_t inputs) const {
 
 // Table16 holds its sums per table tile (metal/abi/Gguf.h).
 uint64_t tableSumsBytes(LinearInput layout, uint32_t width, uint64_t rows) noexcept {
-  return layout == LinearInput::Table16 ? tableTiles(static_cast<uint32_t>(rows)) * table16_sums_per_tile(width) *
+  return layout == LinearInput::Table16 || layout == LinearInput::Table16F ? tableTiles(static_cast<uint32_t>(rows)) * table16_sums_per_tile(width) *
                                               sizeof(float)
                                         : 0;
 }
@@ -170,16 +170,17 @@ uint64_t tableSumsBytes(LinearInput layout, uint32_t width, uint64_t rows) noexc
 void requireTableScratch(const LinearScratch &scratch, LinearInput layout, uint32_t width, uint32_t rows) {
   if (layout == LinearInput::Plain || !rows || width % 64)
     throw std::invalid_argument("invalid linear table geometry");
-  requireBytes(scratch.input, tableBytes(width, uint64_t{tableTiles(rows)} * GGUF_TABLE16_ROWS), "linear table");
+  requireBytes(scratch.input, tableBytes(width, uint64_t{tableTiles(rows)} * GGUF_TABLE16_ROWS, layout), "linear table");
   requireBytes(scratch.sums, tableSumsBytes(layout, width, rows), "linear table sums");
 }
 
 const char *tableSuffix(LinearInput layout) noexcept {
-  return layout == LinearInput::Table16 ? "_table16" : "";
+  return layout == LinearInput::Table16F ? "_table16f" : layout == LinearInput::Table16 ? "_table16" : "";
 }
 
 LinearInput LinearPlan::input() const noexcept {
   if (rotated_) return LinearInput::Plain;
+  if (config_.fp32Table) return LinearInput::Table16F;
   return config_.tile == LinearTile::GgufRegister ? LinearInput::Table16 : LinearInput::Plain;
 }
 uint64_t LinearPlan::gateScratchBytes() const noexcept {
@@ -268,8 +269,10 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   std::array<UnitFormats, 2> tensors{};
   const bool pair = w.epilogue == LinearEpilogue::GateUp && gate;
   if (pair) tensors = {unitFormats(std::span(&projections[0], 1)), unitFormats(std::span(&projections[1], 1))};
+  UnitFormats unit = unitFormats(projections);
+  unit.floatOutput = p.destination == FloatOutput::Float32;
   LinearPlan plan(w,
-                  selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections),
+                  selectProjection(calibration_, int8Activations_, step_, selected, unit,
                                    pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{}),
                   p.destination);
   plan.rotated_ = static_cast<bool>(p.rotation);
@@ -329,7 +332,9 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
   // prefill tiles' whole 128-row tiles.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
-  const uint32_t storage = rows <= decodeTileRows(calibration_.projection, step_)
+  const uint32_t decodeRows = calibration_.simdgroupMma ? 32u :
+      decodeTileRows(calibration_.projection, step_);
+  const uint32_t storage = rows <= decodeRows
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
                                : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
@@ -424,7 +429,8 @@ void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffe
 // A chunk's rows decide whether its plans run the pair as one, so that a plan
 // of some of its rows computes them as the chunk's does.
 bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  return (chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows && !ffn.gate->lora && !ffn.up->lora;
+  return (chunkRows ? chunkRows : rows) <= (calibration_.simdgroupMma ? 32u : kMaximumDecodeTileRows) &&
+         !ffn.gate->lora && !ffn.up->lora;
 }
 
 LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {

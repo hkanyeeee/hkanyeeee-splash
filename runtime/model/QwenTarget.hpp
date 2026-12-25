@@ -7,6 +7,8 @@
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
 #include "ops/GDN.hpp"
+#include "ops/AneQ8Prefill.hpp"
+#include "ops/AnePagedPrefill.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -63,6 +65,17 @@ using QwenMixerWeights = std::variant<QwenGdnWeights, QwenAttentionWeights>;
 
 class ExpertStore;
 class SparseRowStore;
+class WeightSource;
+
+struct StreamedEmbedding {
+  void gather(const metal::MetalBuffer &tokens, uint32_t rows, uint32_t vocabulary,
+              const metal::MetalBuffer &destination) const;
+  std::shared_ptr<const WeightSource> source;
+  uint64_t offset;
+  uint32_t rowBytes;
+  ops::EmbeddingWeights staging;
+  metal::MetalBuffer indices;
+};
 
 // A Qwen target's weights outside its layers and the record of every file
 // its weights were read from. A MoE target whose routed experts stream reads
@@ -72,6 +85,7 @@ class SparseRowStore;
 struct QwenTargetWeightsBase {
   ops::Projection logitsProjection;
   ops::EmbeddingWeights tokenEmbedding;
+  std::shared_ptr<StreamedEmbedding> streamedEmbedding;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
   std::string manifestFingerprintSha256;
@@ -308,6 +322,12 @@ struct QwenTargetPrefillSequence final {
   std::span<const QwenTargetImageRows> imageRows;
 };
 
+struct QwenPrefillMoeGroup final {
+  metal::MetalBuffer normalized, gdnResidual, attentionResidual;
+  std::array<metal::MetalBuffer, 2> hidden;
+  ops::MoeScratch scratch;
+};
+
 struct QwenTargetPrefillBuffers final {
   // Split projections of the chunks the staged tile runs (LinearGguf.cpp).
   ops::LinearScratch linearScratch{};
@@ -339,6 +359,7 @@ struct QwenTargetPrefillBuffers final {
   // them, which the attention layers read (ops::AttentionRows).
   metal::MetalBuffer laneRows;
   ops::MoeScratch moe;
+  const QwenPrefillMoeGroup *group = nullptr;
 
   // The dense FFN's buffers among these.
   [[nodiscard]] ops::PrefillFfnBuffers ffn() const {
@@ -513,7 +534,15 @@ public:
   QwenTarget(const QwenTarget &) = delete;
   QwenTarget &operator=(const QwenTarget &) = delete;
   virtual ~QwenTarget();
+  void beginWarmupTrace(const char *phase);
+  void finishWarmupTrace();
+  void discardWarmupTrace();
+  void beginRequestTrace();
+  std::function<void()> takeRequestTrace(const metal::CommandGraph &, uint64_t request,
+                                         uint32_t rows, QwenPrefillLayers layers);
+  void traceFinalRow(metal::CommandGraph &, const char *stage, const metal::MetalBuffer &) const;
 
+  [[nodiscard]] static uint64_t aneProjectionBytes(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans);
   // The step scratch the target allocated itself (qwenTargetScratchBytes).
   [[nodiscard]] virtual QwenTargetScratchBytes allocatedScratchBytes() const noexcept;
 
@@ -657,6 +686,9 @@ protected:
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
     // layer's load and its routed work (addPrefillExperts) share.
     ops::MoeBuffers ffn{};
+    bool grouped = false;
+    // One entry per ANE surface, shared only within a multi-chunk graph.
+    std::array<const ops::Projection *, 3> *stagedMixerWeights = nullptr;
     ops::AneFfn *aneFfn = nullptr;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
@@ -721,7 +753,20 @@ protected:
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
+    const auto *group = steps.front().buffers.group;
+    std::optional<ops::MoePlan> groupPlan;
+    if (group && steps.size() > 1 && !warmupTrace_ &&
+        std::ranges::all_of(steps.first(steps.size() - 1), [](const Step &s) {
+          return s.rows == ExecutionLimits::prefillTokenBudget;
+        })) {
+      const uint32_t rows = (steps.size() - 1) * ExecutionLimits::prefillTokenBudget + steps.back().rows;
+      groupPlan = operators_.groupedMoe(geometry_.moeBlockShape(), geometry_.moeRouterFormat, rows);
+    }
     for (uint32_t index = range.first; index < range.end; ++index) {
+      const ops::BlockMoeWeights *ffn = layers.moe(index);
+      const bool streams = ffn && ffn->streams();
+      const bool grouped = groupPlan && ffn && index + 1 < geometry_.layers;
+      for (Step &step : steps) step.grouped = grouped;
       const uint32_t attentionLayer = steps.front().attentionLayer;
       for (Step &step : steps) layers.addPrefillLayer(step, index);
       // The last step's split FFN joins once the first step's next mixer is
@@ -733,16 +778,28 @@ protected:
         split->join(steps.front().graph);
       if (steps.front().attentionLayer != attentionLayer)
         steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
-      const ops::BlockMoeWeights *ffn = layers.moe(index);
-      const bool streams = ffn && ffn->stream;
-      if (streams)
+      if (grouped) {
+        ops::MoeBuffers buffers{.input = group->normalized,
+                                .residual = layers.attends(index) ? group->attentionResidual : group->gdnResidual,
+                                .output = group->hidden[(index & 1) ^ 1], .scratch = group->scratch};
+        auto &graph = steps.front().graph;
+        ops::MoE::addRouting(graph, buffers, *ffn, *groupPlan);
+        if (streams) {
+          const ops::MoeLoadPart part{&buffers, &*groupPlan};
+          ffn->stream->addLoad(graph, std::span(&part, 1), ffn->streamBlock,
+                               [&] { ops::MoE::addResident(graph, buffers, *ffn, *groupPlan); });
+        }
+        ops::MoE::addRouted(graph, buffers, *ffn, *groupPlan);
+      } else if (streams)
         ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock, [&] {
           ops::MoE::addResident(steps.front().graph, steps.front().ffn, *ffn, *steps.front().moe);
         });
       for (size_t at = 0; at < steps.size(); ++at) {
-        if (streams && at) ops::MoE::addResident(steps[at].graph, steps[at].ffn, *ffn, *steps[at].moe);
+        if (!grouped && streams && at) ops::MoE::addResident(steps[at].graph, steps[at].ffn, *ffn, *steps[at].moe);
         layers.addPrefillExperts(steps[at], index);
       }
+      // Yield the GPU between prefill layers on Apple7/8 (ImpactingInteractivity).
+      if (backend_.capabilities().appleGpuFamily < 9 && index + 1 < range.end) steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
     if (range.end != geometry_.layers) return outputs;
@@ -865,9 +922,21 @@ protected:
     return backend_.view(buffer, uint64_t{begin} * width * sizeof(T), uint64_t{count} * width * sizeof(T));
   }
 
+  struct WarmupTrace;
+  std::unique_ptr<WarmupTrace> warmupTrace_;
+  void observe(metal::CommandGraph &graph, const char *stage, const metal::MetalBuffer &buffer,
+               uint32_t rows, uint32_t width, uint32_t bytes = 2, uint32_t routes = 1,
+               const metal::MetalBuffer &routeRows = {}, uint32_t stride = 0) const;
+
   const QwenTargetWeightsBase &weightsBase_;
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
+  bool addAneProjection(PrefillStep &step, const ops::Projection &projection, metal::MetalBuffer input,
+                        metal::MetalBuffer output, metal::MetalBuffer residual = {}) const;
+  mutable std::array<std::unique_ptr<ops::AneQ8Prefill>, 3> aneQ8_;
+  mutable std::array<bool, 3> aneQ8Unavailable_{};
+  mutable std::unique_ptr<ops::AnePagedPrefill> aneAttention_;
+  mutable bool aneAttentionUnavailable_ = false;
   const ops::ExecutionPlans &operators_;
 
 private:

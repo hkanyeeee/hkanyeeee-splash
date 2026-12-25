@@ -31,6 +31,13 @@ inline void draft_context_store(device const bfloat *context, device uchar *wind
                                 DraftContextGroup at, uint lane) {
   device const bfloat *values = context + ulong(at.row) * params.width +
                                 at.group * SPLASH_DRAFT_CONTEXT_GROUP + 2 * lane;
+  if (params.format == DraftWindowFormat::BFloat16) {
+    device bfloat *slot = reinterpret_cast<device bfloat *>(window) + ulong(at.slot) * params.width +
+                          at.group * SPLASH_DRAFT_CONTEXT_GROUP + 2 * lane;
+    slot[0] = values[0];
+    slot[1] = values[1];
+    return;
+  }
   const float2 x = float2(float(values[0]), float(values[1]));
   const float low = simd_min(min(x.x, x.y));
   const float high = simd_max(max(x.x, x.y));

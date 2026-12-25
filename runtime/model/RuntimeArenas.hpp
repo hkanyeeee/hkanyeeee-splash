@@ -45,8 +45,8 @@ inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 // spills reads each attention layer's spilled history once
 // (model::SpilledKvReads). A group holds the tensors its chunks carry from
 // layer to layer once per chunk (prefillGroupTensor), and requests that
-// arrive while it runs wait for the whole command: four chunks read a layer
-// once per 8192 rows and keep both bounded.
+// arrive while it runs wait for the whole command. Four chunks are the
+// default. The 512-row M2 streamed MoE path amortizes expert reads over eight.
 inline constexpr uint32_t kPrefillGroupChunks = 4;
 inline constexpr uint32_t kTileRows = kv::kPageTokens;
 inline constexpr uint32_t kDraftCacheStride = ExecutionLimits::draftContextTokens;
@@ -70,6 +70,7 @@ struct RuntimeGeometry final {
   uint32_t prefillChunks = 1, prefillChunkRows = kPrefillRows;
   // Whether the target's experts stream from the SSD.
   bool streamedExperts = false;
+  bool groupMoe = false;
   // The step scratch the target keeps itself beside the arenas.
   QwenTargetScratchBytes targetScratch{};
   // The target's layout, whose family sizes what its own operators take
@@ -88,20 +89,20 @@ struct RuntimeGeometry final {
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true) {
+                                            bool shardedSelection = true, bool m2Moe = false) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
                            model.target),
-                kvFormat, stateFormat, parts, lanes, shardedSelection);
+                kvFormat, stateFormat, parts, lanes, shardedSelection, m2Moe);
   }
   // The same with a cached state's form as `states`, a runtime's state
   // storage's, holds it (GdnStateLayout::cachedCodes).
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             const GdnStateLayout &states, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true) {
-    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, shardedSelection);
+                                            bool shardedSelection = true, bool m2Moe = false) {
+    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, shardedSelection, m2Moe);
     result.target.stateLayout.cachedCodes = states.cachedCodes;
     return result;
   }
@@ -115,7 +116,7 @@ struct RuntimeGeometry final {
                                             QwenTargetGeometry target, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true) {
+                                            bool shardedSelection = true, bool m2Moe = false) {
     if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid model runtime lanes");
     if (const std::optional<std::string> refusal = kvFormatRefusal(descriptor, kvFormat))
@@ -136,8 +137,14 @@ struct RuntimeGeometry final {
     // (MoE::addRouted), so a start that streams them takes no int8 passes:
     // the plan from the files and the model as it loaded decide it alike.
     if (parts.experts) result.target.moeInt8Experts = false;
+    if (const auto *layout = std::get_if<Qwen3_6MoeLayout>(&descriptor.target))
+      result.groupMoe = parts.experts && layout->family == Qwen3_6MoeLayout{}.family;
+    const bool qwen4Group = m2Moe && kPrefillRows == 2048 && parts.experts &&
+                            descriptor.family() == kQwen4_35BLayout.family;
+    result.groupMoe |= qwen4Group;
     if (parts.experts || parts.kv) {
-      result.prefillChunks = kPrefillGroupChunks;
+      const bool wideGroup = (kPrefillRows == 512 || kPrefillRows == 1024) && m2Moe && result.groupMoe && !parts.kv;
+      result.prefillChunks = (qwen4Group || wideGroup) ? 4096 / kPrefillRows : kPrefillGroupChunks;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;
@@ -293,6 +300,7 @@ struct TargetRows final {
   uint32_t lanes = ExecutionLimits::defaultLanes;
   ops::AttentionWorkspace attention{};
   ops::MoeWorkspace moe{};
+  bool groupMoe = false;
 };
 
 // Whether a target tensor's rows outlive a layer of a prefill group, which
@@ -400,6 +408,8 @@ struct TargetArenaLayout final {
   uint64_t bytes = 0;
 };
 
+[[nodiscard]] TargetArenaLayout targetTensorLayout(const QwenTargetGeometry &target, const TargetRows &shape);
+
 // Places carried tensors one after another and overlays each transient phase
 // from the same aligned offset past them.
 [[nodiscard]] inline TargetArenaLayout targetArenaLayout(const QwenTargetGeometry &target, const TargetRows &shape) {
@@ -436,21 +446,39 @@ struct TargetArenaLayout final {
 class TargetArena final {
 public:
   [[nodiscard]] static uint64_t bytes(const QwenTargetGeometry &target, const TargetRows &shape) {
-    return targetArenaLayout(target, shape).bytes;
+    return (shape.groupMoe ? targetTensorLayout(target, shape) : targetArenaLayout(target, shape)).bytes;
   }
 
   TargetArena(metal::MetalBackend &backend, const metal::MetalBuffer &base, uint64_t offset,
               const QwenTargetGeometry &target, const TargetRows &shape)
       : shape_(shape) {
-    const TargetArenaLayout layout = targetArenaLayout(target, shape);
+    const auto layout = shape.groupMoe ? targetTensorLayout(target, shape) : targetArenaLayout(target, shape);
     for (uint32_t index = 0; index < layout.sizes.size(); ++index) {
-      if (!layout.sizes[index]) continue;
-      const uint64_t at = checkedAdd(offset, layout.offsets[index], "target arena");
-      tensors_[index] = backend.view(base, at, layout.sizes[index]);
-      if (shape.chunks > 1 && targetGroupTensor(static_cast<TargetTensor>(index)))
-        chunkViews_[index] = groupViews(backend, base, at, layout.sizes[index], shape.chunks);
+      const uint64_t size = layout.sizes[index];
+      if (size) {
+        const uint64_t start = checkedAdd(offset, layout.offsets[index], "target tensor offset");
+        tensors_[index] = backend.view(base, start, size);
+        if (shape.chunks > 1 && targetGroupTensor(static_cast<TargetTensor>(index)))
+          chunkViews_[index] = groupViews(backend, base, start, size, shape.chunks);
+      }
+    }
+    if (shape.groupMoe) {
+      const auto whole = [&](TargetTensor t) { return tensors_[static_cast<uint32_t>(t)]; };
+      group_.emplace(QwenPrefillMoeGroup{whole(TargetTensor::Normalized), whole(TargetTensor::GdnOutput),
+                                         whole(TargetTensor::AttentionOutput),
+                                         {whole(TargetTensor::Hidden0), whole(TargetTensor::Hidden1)}, {}});
+      if (!target.mixersAddToHidden()) {
+        // The hyper-connection applies the residual after all routed rows are combined.
+        group_->attentionResidual = group_->gdnResidual;
+        std::memset(group_->gdnResidual.contents(), 0, group_->gdnResidual.sizeBytes());
+      }
+      for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
+        group_->scratch.*ops::kMoeScratchFields[field].buffer = whole(moeScratchTensor<TargetTensor>(field));
+      group_->scratch.expertOutput = group_->scratch.groupedInput;
     }
   }
+
+  [[nodiscard]] const QwenPrefillMoeGroup *group() const { return group_ ? &*group_ : nullptr; }
 
   // Chunk `chunk`'s view of a group's tensor (targetGroupTensor), or the
   // tensor of an arena of one chunk.
@@ -487,6 +515,7 @@ public:
 
 private:
   TargetRows shape_;
+  std::optional<QwenPrefillMoeGroup> group_;
   std::array<metal::MetalBuffer, targetTensorCount> tensors_{};
   std::array<std::vector<metal::MetalBuffer>, targetTensorCount> chunkViews_{};
 };

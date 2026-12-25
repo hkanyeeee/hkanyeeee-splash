@@ -13,6 +13,7 @@
 
 #include <array>
 #include <functional>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -94,15 +95,50 @@ StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept 
 
 namespace {
 
+// The GGUF embedding is stored in gather order. Read only the token rows of each
+// step so that the mixed accelerator weights and routed experts can stay resident.
+void streamTokenEmbedding(metal::MetalBackend &backend, WeightImages &images, const GgufTargetLoader &loader,
+                          Qwen3_6MoeWeights &qwen) {
+  const auto &embedding = qwen.tokenEmbedding;
+  const auto &weights = embedding.rows();
+  const GgufTensor &tensor = loader.file().require("token_embd.weight");
+  if (tensor.type != ggml::kQ8_0 || weights.formatId != GGUF_FMT_Q80 || embedding.rotation ||
+      tensor.columns() != embedding.inputSize || tensor.rows() != embedding.outputSize)
+    return;
+  const uint32_t rowBytes = quant_stored_row_bytes(weights.formatId, embedding.inputSize);
+  if (tensor.bytes != uint64_t{embedding.outputSize} * rowBytes || tensor.bytes != weights.rows.sizeBytes())
+    return;
+  constexpr uint32_t rows =
+      std::max(ExecutionLimits::prefillTokenBudget, ExecutionLimits::stepRows(ExecutionLimits::maximumBatchWidth));
+  const auto staging =
+      backend.allocateBuffer(uint64_t{rows} * rowBytes, metal::BufferStorage::Shared, "streamed token embedding");
+  const auto indices =
+      backend.allocateBuffer(uint64_t{rows} * sizeof(uint32_t), metal::BufferStorage::Shared, "embedding row indices");
+  auto *ids = static_cast<uint32_t *>(indices.contents());
+  std::iota(ids, ids + rows, 0u);
+  qwen.streamedEmbedding = std::make_shared<StreamedEmbedding>(StreamedEmbedding{
+      loader.source(tensor.file), tensor.offset, rowBytes,
+      ops::EmbeddingWeights(rows, embedding.inputSize, ops::StoredRows(staging, weights.formatId)), indices});
+  qwen.actualAllocatedBytes += staging.sizeBytes() + indices.sizeBytes();
+  qwen.actualAllocatedBytes -= images.streamComponent(qwen.files.back().relativePath);
+}
+
 // The target of `descriptor` in `root`, its images loaded into `images` as
 // `options` says.
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
                          const ModelDescriptor &descriptor, const ModelLoadOptions &options) {
   // The weights that stream from their files read on the engine's readers.
+  const bool warmM2Qwen4 = descriptor.family() == kQwen4_35BLayout.family &&
+                           backend.capabilities().appleGpuFamily == 8;
   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
-                                   .readers = options.readers};
+                                   .elasticWhole = options.elasticWholeExperts,
+                                   .primeFreeSlots = warmM2Qwen4,
+                                   .fullPrefillStaging = warmM2Qwen4,
+                                   .readers = options.readers,
+                                   .lanes = options.lanes,
+                                   .pauseDecodeReadAhead = warmM2Qwen4 && backend.capabilities().plannedGpuCores() == 30};
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
@@ -122,7 +158,10 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
-          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+          TargetWeights target = readTarget(backend, images, descriptor, layout, std::ref(loader));
+          if (auto *qwen = std::get_if<Qwen3_6MoeWeights>(&target); qwen && options.elasticWholeExperts)
+            streamTokenEmbedding(backend, images, loader, *qwen);
+          return target;
         }
         }
         throw std::invalid_argument("unknown target source");
@@ -172,6 +211,7 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   result.target = loadTarget(backend, images, root, result.descriptor, options);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
+  result.vision.lendToText = options.elasticWholeExperts && vision != nullptr;
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
                                         result.targetFiles().end());

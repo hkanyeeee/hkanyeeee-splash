@@ -282,6 +282,26 @@ class PromptTokenizationTests(unittest.TestCase):
             len(self.tokenizer(history, add_special_tokens=False)["input_ids"]),
         )
 
+    def test_prefix_probe_reuses_only_its_salt_without_recording(self):
+        history = "<|im_start|>user\n" + "Hello world!" * 400 + "<|im_end|>"
+        suffix = "\n<|im_start|>assistant\nNoted.<|im_end|>"
+        self.assert_encoding(history, salt=41)
+        stats = self.cache.stats()
+        keys = tuple(self.cache.entries)
+        expected = self.tokenizer(history + suffix, add_special_tokens=False)[
+            "input_ids"
+        ]
+        for salt, uncached in ((41, suffix), (42, history + suffix)):
+            with self.subTest(salt=salt), mock.patch.object(
+                self.cache, "tokens", wraps=self.cache.tokens
+            ) as tokenize:
+                self.assertEqual(
+                    self.cache.encode(history + suffix, salt, record=False), expected
+                )
+                self.assertEqual(tokenize.call_args_list[0].args, (uncached,))
+                self.assertEqual(self.cache.stats(), stats)
+                self.assertEqual(tuple(self.cache.entries), keys)
+
     def test_a_shortened_history_reuses_the_conversation_that_extends_it(self):
         first = (
             "<|im_start|>user\n"

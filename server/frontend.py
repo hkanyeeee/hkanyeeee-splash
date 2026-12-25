@@ -172,6 +172,8 @@ class RenderedPrompt:
     generation_prompt_tokens: int
     # Where the head ends (_head_tokens); zero without one.
     head_tokens: int = 0
+    # Verified token prefix before the final message; zero when unavailable.
+    message_prefix_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -888,6 +890,7 @@ class Frontend:
         if alias is not None:
             self._report_effort_alias(options["reasoning_effort"], alias)
         # The text the model reads; the marks said how it encodes.
+        marked_rendered = rendered
         rendered = unquoted(rendered)
         # Text a client sent encodes as no added token, so each pad among the
         # tokens is one the template wrote for an image.
@@ -907,6 +910,33 @@ class Frontend:
                 self.chat_format,
             )
         head_tokens = _head_tokens(messages, tools, tokens, self.turn_openings)
+        message_prefix = 0
+        if (
+            add_generation_prompt
+            and not images
+            and len(tokens) >= 4096
+            and len(messages) > 1
+        ):
+            # Templates may rewrite earlier messages when the final one changes
+            # (reasoning removal, grouped tool replies). Only an exact rendered
+            # prefix is a useful hint. Verify token identity too: BPE can merge
+            # the final prefix token with the following message's first bytes.
+            try:
+                prefix, _ = self._apply_chat_template(
+                    messages[:-1], source, {**options, "add_generation_prompt": False}
+                )
+                if prefix and marked_rendered.startswith(prefix):
+                    prefix_tokens = self.prompt_tokenizer.encode(prefix, cache_salt, record=False)
+                    for previous, current in zip(prefix_tokens, tokens):
+                        if previous != current:
+                            break
+                        message_prefix += 1
+            except (TemplateError, ValueError, TypeError, IndexError):
+                # Some valid templates cannot render this partial conversation.
+                # Caching is optional; the complete prompt already rendered.
+                message_prefix = 0
+        if message_prefix >= len(tokens) - generation_prompt_tokens:
+            message_prefix = 0
         return RenderedPrompt(
             rendered,
             tokens,
@@ -916,6 +946,7 @@ class Frontend:
             thinking,
             generation_prompt_tokens,
             head_tokens,
+            message_prefix,
         )
 
     def chat_job(
@@ -1068,6 +1099,7 @@ class Frontend:
             tools_signature=tools_signature,
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,
+            message_prefix_tokens=rendered.message_prefix_tokens,
             requested_max_new_tokens=requested,
         )
 

@@ -48,7 +48,7 @@ uint64_t budgetPages(const EngineMemoryBreakdown &budget) {
 void testUnifiedElasticBudget() {
   EngineMemoryPlan plan = test::requireMemoryPlan(device(), model());
   const auto &budget = plan.breakdown();
-  require(budget.kvPageTokens == 32 && budget.maximumBatchWidth == 4 &&
+  require(budget.kvPageTokens == 32 && budget.maximumBatchWidth == model::ExecutionLimits::defaultLanes &&
               budget.kvExtentPages == 128,
           "execution geometry did not reach memory planning");
   require(budget.fixedRuntimeBytes == model().fixedRuntimeBytes(),
@@ -188,6 +188,32 @@ void testBf16BudgetAndStatus() {
           "BF16 startup admitted less than its minimum footprint");
 }
 
+// Filling the advertised KV capacity must leave room for publishing the
+// continuation state while the active lane still owns its two GDN cells.
+void testContinuationStateFitsBesideFullKv() {
+  auto profile = model();
+  profile.targetKvLayout.format = kv::Format::BFloat16;
+  const auto without = test::requireMemoryPlan(device(), profile);
+  constexpr uint64_t continuation = 128 * kMiB;
+  profile.footprint.runtime.continuationStatePlannedAllocatedBytes = continuation;
+  const auto with = test::requireMemoryPlan(device(), profile);
+  const auto &budget = with.breakdown();
+  require(budget.fixedRuntimeBytes == without.breakdown().fixedRuntimeBytes &&
+              budget.dynamicBudgetBytes == without.breakdown().dynamicBudgetBytes,
+          "continuation state was permanently charged as fixed memory");
+  require(budget.continuationStateBytes == continuation &&
+              budget.kvCapacityBytes + budget.laneStateBytes + continuation <= budget.dynamicBudgetBytes &&
+              with.maximumContextTokens() < without.maximumContextTokens(),
+          "a full KV cache left no room for its continuation state");
+  require(budget.minimumRequiredBytes == without.breakdown().minimumRequiredBytes + continuation,
+          "the minimum footprint omitted continuation state");
+  require(test::jsonOf(with).find("\"continuation_state_bytes\":134217728") != std::string::npos,
+          "continuation state was missing from memory status");
+  profile.footprint.runtime.continuationStatePlannedAllocatedBytes = std::numeric_limits<uint64_t>::max();
+  require(!evaluateEngineMemoryPlan(device(), profile, 0).plan,
+          "an overflowing continuation state budget was accepted");
+}
+
 // The memory status names the recurrent state's format, and a profile without
 // one is refused.
 void testStateFormatStatus() {
@@ -203,7 +229,7 @@ void testStateFormatStatus() {
 }
 
 // The minimum holds the KV runway, the whole smallest extents that hold the
-// pages startup warmup runs on: two of the 27B's 32-page BF16 extents.
+// pages startup warmup runs on at the compiled prefill width.
 void testMinimumHoldsTheWarmupRunway() {
   auto profile = model();
   profile.targetKvLayout.format = kv::Format::BFloat16;
@@ -211,8 +237,10 @@ void testMinimumHoldsTheWarmupRunway() {
           "the BF16 fixture's smallest extent changed");
   const EngineMemoryPlan plan = test::requireMemoryPlan(device(), profile);
   const auto &budget = plan.breakdown();
+  const uint32_t runway = model::ExecutionLimits::runwayPages(profile.targetKvLayout.minimumExtentPages(),
+                                                              budget.maximumBatchWidth, profile.targetKvLayout.blockPages());
   require(budget.minimumDynamicBytes ==
-              budget.laneStateBytes + 64 * (budget.kvPageBytes + 32 * model::kLookupIndexTokenBytes),
+              budget.laneStateBytes + runway * (budget.kvPageBytes + kv::kPageTokens * model::kLookupIndexTokenBytes),
           "the minimum does not hold the warmup runway");
   const auto refused =
       evaluateEngineMemoryPlan(device(), profile, budget.minimumRequiredBytes - 1);
@@ -437,6 +465,7 @@ void testWindowedKvCostsItsFloorWhole() {
     return layers;
   }();
   ModelMemoryProfile flint = model();
+  flint.commandPages = 64;  // This fixture prices a 2048-token command.
   flint.targetKvLayout = {49, 4, 128, kv::Format::Int8, 0, false, 512, windowedLayers};
   ModelMemoryProfile unwindowed = flint;
   unwindowed.targetKvLayout.windowTokens = 0;
@@ -707,7 +736,7 @@ void testFlashNextOnTheThreeMacs() {
                   charged == hardBudget(mac),
               std::string("Flash-Next's experts on the ") + mac.name + " do not take what the floors leave");
     const uint32_t disk = static_cast<uint32_t>(
-        std::min<uint64_t>(1'010'000, (mac.activeLimit - 4 * inputs.stateSlotBytes) / inputs.kvSlotBytes * 32));
+        std::min<uint64_t>(1'010'000, (mac.activeLimit - inputs.lanes * inputs.stateSlotBytes) / inputs.kvSlotBytes * 32));
     require(spill.memoryTokens == 1'010'000 && spill.diskTokens == disk &&
                 spill.floorTokens == std::min<uint32_t>(1'010'000, disk),
             std::string("Flash-Next's context bounds on the ") + mac.name + " are wrong");
@@ -960,8 +989,10 @@ void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
 void testEightLanesArePlannedAsEight() {
   constexpr uint64_t kDecode = 191'643'648, kPrefill = 1'015'808;
   for (const auto &[mac, target, costs] : {std::tuple{kM6, k35BQ2, true}, {kStudio, k35BQ4, false}}) {
-    const EngineMemoryPlan four = test::requireMemoryPlan(deviceOf(mac), target.profile());
-    Target wide = target;
+    Target baseline = target;
+    baseline.chunk.lanes = 4;
+    const EngineMemoryPlan four = test::requireMemoryPlan(deviceOf(mac), baseline.profile());
+    Target wide = baseline;
     wide.chunk.sharedDecodePlannedAllocatedBytes += kDecode;
     wide.chunk.sharedPrefillPlannedAllocatedBytes += kPrefill;
     wide.chunk.lanes = 8;
@@ -1099,7 +1130,7 @@ struct CappedTarget final {
       return {std::move(result), std::nullopt};
     }
     ModelMemoryProfile profile = target.profile(result.plan->expertBytes);
-    profile.commandPages = 4 * 2048 / kv::kPageTokens;
+    profile.commandPages = result.plan->expertBytes ? inputs.groupPages : 0;
     profile.footprint.cachedStatesBytes = result.plan->cachedStatesBytes;
     const EngineMemoryPlanResult engine = evaluateEngineMemoryPlan(deviceOf(k48g), profile, capBytes);
     if (!engine.plan) {
@@ -1422,11 +1453,11 @@ void testSpillHoldsTheArenasOfASpillingRuntime() {
 // keeps its first engine's context.
 void testDiskBoundsTheSpilledContext() {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
-  inputs.activeLimitBytes = 4 * inputs.stateSlotBytes + 1'000 * inputs.kvSlotBytes;
+  inputs.activeLimitBytes = inputs.lanes * inputs.stateSlotBytes + 1'000 * inputs.kvSlotBytes;
   const StreamedMemoryPlan plan = requirePlan(inputs);
   require(plan.spill.diskTokens == 32'000 && plan.spill.floorTokens == 32'000,
           "the disk bound is not the room's slots beside every lane's state");
-  inputs.activeLimitBytes = 4 * inputs.stateSlotBytes;
+  inputs.activeLimitBytes = inputs.lanes * inputs.stateSlotBytes;
   require(requirePlan(inputs).spill.diskTokens == 0, "a full SSD cache bounded nothing");
   // An explicit context is held at its own length.
   inputs = kFlashNext.inputs(kStudio);
@@ -1436,11 +1467,11 @@ void testDiskBoundsTheSpilledContext() {
   // room the volume has left since; more room serves more.
   inputs = kFlashNext.inputs(kStudio);
   inputs.relaunchContextTokens = 300'000;
-  inputs.activeLimitBytes = 4 * inputs.stateSlotBytes + 1'000 * inputs.kvSlotBytes;
+  inputs.activeLimitBytes = inputs.lanes * inputs.stateSlotBytes + 1'000 * inputs.kvSlotBytes;
   const StreamedMemoryPlan relaunched = requirePlan(inputs);
   require(relaunched.spill.diskTokens == 300'000 && relaunched.spill.floorTokens == 300'000,
           "a relaunch served less than its first engine's context for want of SSD room");
-  inputs.activeLimitBytes = 4 * inputs.stateSlotBytes + 20'000 * inputs.kvSlotBytes;
+  inputs.activeLimitBytes = inputs.lanes * inputs.stateSlotBytes + 20'000 * inputs.kvSlotBytes;
   require(requirePlan(inputs).spill.diskTokens == 640'000, "a relaunch did not take the SSD's room past its context");
 }
 
@@ -1750,16 +1781,16 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
   require(!device().validationMessage(),
           "the reference device has a validation message");
   const std::string needs =
-      "Splash needs Apple GPU family 9 or newer (M3 or later) on macOS 26.4 "
+      "Splash needs Apple GPU family 7 or newer (M1 or later) on macOS 26.4 "
       "or newer; this Mac has ";
-  DeviceCapabilities m2 = device();
-  m2.deviceName = "Apple M2 Max";
-  m2.appleGpuFamily = 8;
-  m2.macosPatch = 1;
-  require(m2.validationMessage().value_or("") ==
-              needs + "Apple M2 Max (Apple GPU family 8) on macOS 26.4.1 "
-                      "(apple_gpu_family_9_required)",
-          "a family-8 GPU was not named against the family required");
+  DeviceCapabilities a13 = device();
+  a13.deviceName = "Apple A13";
+  a13.appleGpuFamily = 6;
+  a13.macosPatch = 1;
+  require(a13.validationMessage().value_or("") ==
+              needs + "Apple A13 (Apple GPU family 6) on macOS 26.4.1 "
+                      "(apple_gpu_family_7_required)",
+          "a family-6 GPU was not named against the family required");
   DeviceCapabilities older = device();
   older.macosMinor = 3;
   require(older.validationMessage().value_or("") ==
@@ -1768,13 +1799,23 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
           "an older macOS was not named against the macOS required");
 }
 
-int main() {
+int main(int argc, char **argv) {
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "--m2") {
+      testUnifiedElasticBudget();
+      testContinuationStateFitsBesideFullKv();
+      testUserCeilingAndFailure();
+      testHardBudgetBoundaries();
+      testDeviceValidationMessageNamesWhatTheMacHas();
+      std::cout << "PASS execution width, continuation, overflow, native hard ceiling and Apple7 floor\n";
+      return 0;
+    }
     testUnifiedElasticBudget();
     testTheContextBesideMoreIsTheCapacityLessWhatItTakes();
     testAContextCappedForTheScratchItLacksIsBoundByMemory();
     testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne();
     testBf16BudgetAndStatus();
+    testContinuationStateFitsBesideFullKv();
     testStateFormatStatus();
     testMinimumHoldsTheWarmupRunway();
     testMinimumRequiredBytesIsThePlans();

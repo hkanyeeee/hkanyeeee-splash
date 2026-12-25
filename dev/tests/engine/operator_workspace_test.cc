@@ -37,7 +37,7 @@ void attention() {
     const ops::AttentionWorkspace chunk = slots(ops::kAttentionSequenceSplits);
     require(chunk.partialsBytes == (queryHeads == 24 ? 48U : 32U) * uint64_t{1024 * 1024},
             "a prompt chunk's attention workspace changed");
-    for (uint32_t rows = 1; rows <= 2048; ++rows)
+    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
       for (const uint32_t history : {0U, 65536U, 1'000'000U}) {
         const std::array sequence{ops::PagedAttention::chunkParams(history, rows, (rows + 31) / 32 * 32,
                                                                    (history + rows + 31) / 32)};
@@ -138,6 +138,14 @@ void checkMoe(splash::ops::MoeWorkspace workspace, splash::ops::MoeShape shape, 
 
 void moe() {
   using namespace splash::ops;
+  // Apple7/8 have separate 8- and 32-row MMA passes, no chained or 16-row MMA kernel.
+  MoeShape mixed{2048, 256, 8, 512};
+  const auto mma = MoE::plan(mixed, 8, {.expertTile = MoeExpertTile::M8, .simdgroupMma = true, .chainedPasses = true});
+  require(!mma.narrow() && !mma.configuration().chainedPasses && mma.workspace().tileCountBytes == sizeof(MoeTileCount),
+          "MMA passes planned a chained dispatch or narrow input");
+  mixed.trellisExperts = true;
+  const auto trellis = MoE::plan(mixed, 8, {.expertTile = MoeExpertTile::M16, .simdgroupMma = true, .narrowRows = 0});
+  require(trellis.tileRows() == 32, "mixed trellis plan selected an unavailable affine MMA tile");
   // Flint's: two ungated shared slices behind a sigmoid router.
   constexpr MoeShape kSlices{.hiddenSize = 2048,
                              .experts = 256,
@@ -147,7 +155,7 @@ void moe() {
                              .sharedSlices = 2,
                              .sharedGate = false};
   for (const MoeShape shape : {MoeShape{256, 8, 2, 512}, MoeShape{2048, 256, 8, 512}, kSlices}) {
-    for (uint32_t rows = 1; rows <= 2048; ++rows)
+    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
       checkMoe(MoE::plan(shape, rows, {MoeExpertTile::M32}).workspace(), shape, rows, 32);
     const auto single = MoE::plan(shape, 8, {MoeExpertTile::M8}).workspace();
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
@@ -188,7 +196,7 @@ void moe() {
                       {.expertTile = MoeExpertTile::M8, .gateUpPartitions = 2, .downPartitions = 1,
                        .chainedPasses = true});
     }, "invalid MoE chained passes", "chained passes of two K partition counts were planned");
-    for (const uint32_t rows : {0U, 2049U})
+    for (const uint32_t rows : {0U, SPLASH_PREFILL_TOKEN_BUDGET + 1})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");
   }

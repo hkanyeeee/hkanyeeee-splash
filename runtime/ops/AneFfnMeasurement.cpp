@@ -137,7 +137,8 @@ Timings Measurement::time() {
   const std::vector<SwiGluProjections> layers = sampled();
   std::unique_ptr<AneFfn> split;
   const uint32_t units = AneFfn::units(layers_);
-  return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split), AneFfn::limitedUnits(units));
+  return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split), AneFfn::limitedUnits(units),
+                       AneFfn::kMaximumRows >= AneFfn::kTwoStepRows);
 }
 
 Timing Measurement::time(uint32_t aneUnits) {
@@ -165,7 +166,7 @@ ChunkTimings Measurement::chunks(AneFfn::Shares shares) {
   AneFfn split(backend_, linear_, layers, shares, interrupted_, functionRows);
   constexpr uint32_t kCount = kSampledLayers - 1;
   const auto gpu = [&](uint32_t chunk) { return ChunkTimings::Gpu{chunk, layer(layers, kCount, chunk)}; };
-  ChunkTimings timings{{gpu(AneFfn::kMinimumRows), gpu(AneFfn::kMaximumRows)}, {}};
+  ChunkTimings timings{{gpu(rows.size() == 1 ? rows.front() / 2 : rows.front()), gpu(AneFfn::kMaximumRows)}, {}};
   const auto &[low, high] = timings.gpu;
   const double slope = (high.milliseconds - low.milliseconds) / (high.rows - low.rows);
   for (size_t function = rows.size(); function-- > 0;)

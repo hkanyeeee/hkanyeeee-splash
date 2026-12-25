@@ -200,6 +200,9 @@ static_assert(sizeof(ExcludedTokenParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
 // first of the partial values, and the edge tables follow the most shards'.
 struct SelectorBatchParams {
   uint32_t anchor[SPLASH_MAXIMUM_BATCH_WIDTH];
+  // Columns omitted by a lane using a smaller vocabulary than the head.
+  uint32_t skip_begin[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t skip_end[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t lanes;
   uint32_t vocabulary;
   uint32_t columns;
@@ -209,7 +212,7 @@ struct SelectorBatchParams {
   uint32_t shards;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 28 + 12 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

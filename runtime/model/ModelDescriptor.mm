@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -1364,6 +1365,10 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
+  // Select the window once so admission, disk slots and the draft agree.
+  if (draft && std::holds_alternative<Qwen4ExpLayout>(*target))
+    if (const char *value = std::getenv("SPLASH_LOCAL_BF16_DRAFT_WINDOW"); value && std::string_view(value) == "1")
+      dflashLayout.windowFormat = DraftWindowFormat::BFloat16;
   // The family's tower, projecting into its text model's width.
   const ops::VisionLayout vision = std::visit(
       [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);

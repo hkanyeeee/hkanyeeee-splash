@@ -88,6 +88,9 @@ public:
   // Zeroes everything each page holds (spans()). std::out_of_range for a
   // page past the pool.
   void clearPages(std::span<const uint32_t> pages) override;
+  // Both pages must be committed. An Index page alone cannot establish
+  // equality of the K/V that a resident request will read.
+  [[nodiscard]] bool sameFullPage(uint32_t a, uint32_t b) const;
   // Where each attention layer's K/V region sits in every extent, its slot's
   // region, by layer: a kernel reaches it through the table of the block
   // page that holds the layer (Layout::blockPage).

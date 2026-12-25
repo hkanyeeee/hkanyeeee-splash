@@ -26,6 +26,8 @@ namespace splash::engine {
 // (EngineConfig::weights) or its clocks.
 struct NativeLoopConfig {
   engine::EngineConfig engine;
+  // Maximum time an idle engine may wait for a second short prefill.
+  double prefillBatchWaitMilliseconds = 0;
   // The GPU share the engine keeps from Ready on (Engine::setGpuShare), until
   // a GpuShare frame sets another, which one before Ready replaces: the
   // start's warmup, which measures the decode steps' costs, runs at the whole
@@ -201,6 +203,7 @@ private:
   engine::Engine core_;
   std::unordered_map<uint64_t, RequestTelemetry> telemetry_;
   std::unordered_map<uint64_t, PendingMask> pendingMasks_;
+  std::optional<double> prefillBatchDeadline_;
   uint64_t nextMaskRequestId_ = 1;
   bool ready_ = false;
   bool closeConnection_ = false;

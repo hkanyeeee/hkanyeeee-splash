@@ -56,7 +56,8 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
                         const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
-                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
+                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap,
+                        std::span<const DraftVocabulary> laneVocabularies) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
   if (shards < 2 || shards > kMostShards || (shards & (shards - 1)))
@@ -66,6 +67,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   if (vocabulary.leading > vocabulary.trailing || vocabulary.trailing > vocabulary_ || !vocabulary.columns(vocabulary_))
     throw std::invalid_argument("a draft's tokens lie in its vocabulary");
   const uint32_t count = static_cast<uint32_t>(lanes.size());
+  if (!laneVocabularies.empty() && laneVocabularies.size() != count)
+    throw std::invalid_argument("a draft selector takes one vocabulary per lane");
   const uint32_t columns = vocabulary.columns(vocabulary_);
   if (stride < columns)
     throw std::invalid_argument("a draft's logits rows hold its tokens' columns");
@@ -83,6 +86,15 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   std::ranges::copy(stopTokens_.ids, tree.stop_tokens);
   for (uint32_t lane = 0; lane < count; ++lane) {
     const DraftTreeLane &l = lanes[lane];
+    if (!laneVocabularies.empty() && laneVocabularies[lane] != vocabulary) {
+      const DraftVocabulary subset = laneVocabularies[lane];
+      if (subset.leading > subset.trailing || subset.trailing > vocabulary_ || !subset.columns(vocabulary_) ||
+          (vocabulary.leading != vocabulary.trailing &&
+           (subset.leading > vocabulary.leading || subset.trailing < vocabulary.trailing)))
+        throw std::invalid_argument("a lane's draft vocabulary must lie in its head");
+      params.skip_begin[lane] = subset.leading;
+      params.skip_end[lane] = subset.trailing - (vocabulary.trailing - vocabulary.leading);
+    }
     // A tree's rows hold its anchor and every row's path below it, a verify
     // block's rows.
     if (l.depth >= SPLASH_TARGET_VERIFY_ROWS || l.chain > SPLASH_TREE_CHAIN_TOKENS ||

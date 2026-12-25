@@ -307,6 +307,7 @@ struct EngineMemoryBreakdown {
   uint32_t maximumBatchWidth = model::ExecutionLimits::defaultLanes;
   uint32_t defaultLanesContextTokens = 0;
   uint64_t laneStateBytes = 0;
+  uint64_t continuationStateBytes = 0;
   uint64_t sharedPrefillBytes = 0;
   uint64_t sharedDecodeBytes = 0;
   uint64_t pipelineReserveBytes = 0;

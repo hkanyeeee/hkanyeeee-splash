@@ -1079,15 +1079,15 @@ SERVE_OPTIONS = (
         "requests",
         dict(
             type=parse_concurrent_requests,
-            default=DEFAULT_CONCURRENT_REQUESTS,
+            default=None,
             metavar="REQUESTS",
             help="requests the engine runs at once, 1 to "
             f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
             "together, each a little slower, and take memory for their "
             "states and arenas: where that streams more of the weights or "
             "leaves less context than four would, the start logs both, and "
-            "/status reports four's context (default: "
-            f"{DEFAULT_CONCURRENT_REQUESTS})",
+            "/status reports the compiled default's context (default: "
+            f"the engine's compiled width, normally {DEFAULT_CONCURRENT_REQUESTS})",
         ),
         engine=EngineArgument("--max-concurrent-requests"),
     ),

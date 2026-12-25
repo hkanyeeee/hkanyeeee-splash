@@ -204,6 +204,10 @@ struct StagedRowGroups final {
   const StagedRowGroups groups = stagedRowGroups(rows);
   return groups.rows * groups.groups;
 }
+// The MMA prefill kernel reads and writes whole 64-row tiles.
+[[nodiscard]] constexpr uint32_t mmaPrefillStorageRows(uint32_t rows) noexcept {
+  return (rows + 63) / 64 * 64;
+}
 // The rows a staged plan of `rows` rows stores: its tile's, or 16 for a plan
 // on the 16-row tile (LinearConfig::sixteenRows); on the int8 tiles
 // (LinearConfig::decodeInt8), whose shortest height is 16 and tallest 32, at
@@ -264,6 +268,8 @@ struct LinearConfig final {
   // (gguf_decode_int8_pq20_m<rows>_*) at the plan's storage rows, splits,
   // spread and passes.
   bool decodeInt8 = false;
+  bool fp32Table = false;
+  bool mmaPrefill = false;
   [[nodiscard]] constexpr bool validSplits() const noexcept {
     return splits && splits <= kMaximumSplits && !(splits & (splits - 1));
   }
@@ -323,11 +329,12 @@ struct LinearScratchSize final {
 enum class LinearInput : uint8_t {
   Plain,        // bf16 [rows][K]
   Table16,      // the register tile's table, sums per 16 and 32 inputs (kernels/common/gguf_sgmatrix.h)
+  Table16F,     // the same tile with FP32 elements on Apple7/8
   PrefillInt8,  // the int8 prefill tile's codes and scales per 64 inputs (kernels/prefill/gguf_prefill_int8.metal)
 };
 // Scratch bytes a producer writes for `rows` rows of `width` inputs.
-[[nodiscard]] constexpr uint64_t tableBytes(uint32_t width, uint64_t rows) noexcept {
-  return uint64_t{width} * rows * 2;
+[[nodiscard]] constexpr uint64_t tableBytes(uint32_t width, uint64_t rows, LinearInput layout = LinearInput::Table16) noexcept {
+  return uint64_t{width} * rows * (layout == LinearInput::Table16F ? 4 : 2);
 }
 [[nodiscard]] uint64_t tableSumsBytes(LinearInput layout, uint32_t width, uint64_t rows) noexcept;
 // Throws unless `scratch` holds the `layout` table a producer writes for `rows`

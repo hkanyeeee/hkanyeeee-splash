@@ -135,11 +135,12 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
                               uint64_t maximumMemoryBytes, const StreamedSettings &settings,
                               model::ModelLoadOptions &options) {
   using Mode = engine::StreamedSetting::Mode;
+  options.lanes = lanes;
   if (settings.experts.mode != Mode::Auto && settings.table.mode != Mode::Auto)
     return;
   const model::StreamableWeights streamable = model::streamableWeights(
       root, descriptor,
-      {.streamExperts = true, .streamTable = settings.table.mode != Mode::Off, .weights = options.weights});
+      {.streamExperts = true, .streamTable = settings.table.mode != Mode::Off, .weights = options.weights}, lanes);
   if ((settings.experts.mode != Mode::Auto || !streamable.expertBytes) &&
       (settings.table.mode != Mode::Auto || !streamable.tableBytes))
     return;
@@ -170,7 +171,7 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
                                                                       maximumMemoryBytes, device.physicalMemoryBytes),
        .fixedBytes = streamable.loadedBytes + model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes,
        .arenaBytes = arenaBytes,
-       .laneStateBytes = states.laneBytes(),
+       .laneStateBytes = states.laneBytes() + states.cachedBytes(),
        .kvLayout = kvLayout,
        .windowTokens = descriptor.capabilities.maximumContextTokens,
        .experts = {streamable.expertBytes, streamable.expertMinimumBytes, settings.experts},

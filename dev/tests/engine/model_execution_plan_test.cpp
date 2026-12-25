@@ -1,6 +1,7 @@
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
 #include "TestModel.hpp"
+#include "model/ExpertStore.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -355,7 +356,7 @@ void checkPrefillInt8Scratch() {
 
 // Where a start gives no --activations its model's family gives the default (ModelDescriptor::activations):
 // bf16 for Inkling-2 and Qwen4-35B-A3B, auto's int8 paths for every other family. So on a GPU with int8-activation paths (Apple10,
-// Apple11) Inkling-2's plans by default run an af4g64 projection's 2048-row chunk on the bf16 prefill tile and score
+// Apple11) Inkling-2's plans by default run an af4g64 projection's full prefill chunk on the bf16 prefill tile and score
 // no INT8 queries after 32K tokens, --activations auto gives it both as it gives every family, and a Qwen
 // target's default takes both as it did.
 void checkFamilyActivations() {
@@ -383,7 +384,7 @@ void checkFamilyActivations() {
     // Whether the plans of a start that gave `given`, or nothing, take the int8 paths.
     const auto int8Paths = [&](std::optional<ops::Int8Activations> given, const model::ModelDescriptor &model) {
       const ops::ExecutionPlans plans(device, given.value_or(model.activations()));
-      const bool tile = plans.linear().plan(af4, 2048, ops::LinearEpilogue::Residual).configuration().tile ==
+      const bool tile = plans.linear().plan(af4, model::ExecutionLimits::prefillTokenBudget, ops::LinearEpilogue::Residual).configuration().tile ==
                         ops::LinearTile::GgufPrefillInt8;
       const bool queries = plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout))
                                .splitPipeline()
@@ -483,7 +484,7 @@ void checkDecodeStepMoe(const model::LoadedModel &loaded) {
 // projections, on every device family.
 void checkDecodeStepRows(const model::LoadedModel &loaded) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
     DeviceCapabilities device;
     device.appleGpuFamily = family;
     device.gpuCoreCount = 20;
@@ -508,6 +509,53 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
                                    " lanes' plans on Apple" + std::to_string(family));
     }
   }
+}
+
+// Grouped mixer and expert temporaries can share bytes only across phases.
+void checkGroupedScratchLifetimes(const model::LoadedModel &loaded) {
+  DeviceCapabilities device{};
+  device.appleGpuFamily = 8;
+  device.gpuCoreCount = 30;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::Off);
+  const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::BFloat16, ops::GdnStateFormat::BFloat16,
+                                                     {.experts = true}, 2, true);
+  auto shape = model::prefillTargetRows(geometry, plans);
+  using T = model::TargetTensor;
+  using M = ops::MoeScratch;
+  const auto phase = [](T tensor) {
+    if (tensor >= T::GdnPacked && tensor <= T::GdnHidden) return 1;
+    if (tensor >= T::FullPacked && tensor <= T::AttentionHidden) return 2;
+    for (size_t i = 0; i < ops::kMoeScratchFields.size(); ++i) {
+      const auto member = ops::kMoeScratchFields[i].buffer;
+      if (tensor == model::moeScratchTensor<T>(i) &&
+          (member == &M::groupedInput || member == &M::expertIntermediate || member == &M::expertOutput)) return 3;
+    }
+    return 0;
+  };
+  shape.groupMoe = false;
+  const auto ordinary = model::targetTensorLayout(geometry.target, shape);
+  uint64_t next = 0;
+  for (uint32_t i = 0; i < ordinary.sizes.size(); ++i) {
+    require(ordinary.offsets[i] == next, "ordinary target tensor offset changed");
+    next += alignUp(ordinary.sizes[i]);
+  }
+  require(next == ordinary.bytes, "ordinary target arena size differs from its tensors");
+  shape.groupMoe = true;
+  const auto shared = model::targetTensorLayout(geometry.target, shape);
+  require(shared.sizes == ordinary.sizes && shared.bytes < ordinary.bytes, "grouped target scratch did not share space");
+  for (uint32_t i = 0; i < shared.sizes.size(); ++i) {
+    if (!shared.sizes[i]) continue;
+    require(alignUp(shared.offsets[i]) == shared.offsets[i] &&
+            shared.offsets[i] + shared.sizes[i] <= shared.bytes, "target scratch lies outside the arena");
+    for (uint32_t j = 0; j < i; ++j) {
+      if (!shared.sizes[j] || shared.offsets[i] >= shared.offsets[j] + shared.sizes[j] ||
+          shared.offsets[j] >= shared.offsets[i] + shared.sizes[i]) continue;
+      auto left = static_cast<T>(i), right = static_cast<T>(j);
+      require(!model::targetGroupTensor(left) && !model::targetGroupTensor(right) &&
+              phase(left) && phase(right) && phase(left) != phase(right), "simultaneously live target tensors overlap");
+    }
+  }
+  std::cout << "M2 grouped target arena saves " << ordinary.bytes - shared.bytes << " bytes\n";
 }
 
 // Qwen4 oQ6h has both affine and trellis blocks. They share a plan, but
@@ -659,14 +707,14 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
-  const auto four = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts);
+  const auto four = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, 4);
   const auto eight = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, 8);
   DeviceCapabilities device;
   device.appleGpuFamily = 10;
   device.gpuCoreCount = 20;
   device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
   const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
-  require(four.target.lanes == model::ExecutionLimits::defaultLanes &&
+  require(four.target.lanes == 4 &&
               model::plannedDecodeBytes(eight, plans) > model::plannedDecodeBytes(four, plans) &&
               model::plannedPrefillBytes(eight, plans) >= model::plannedPrefillBytes(four, plans),
           std::string(name) + "'s eight lanes' arenas hold no more than four's");
@@ -676,8 +724,13 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
   for (uint32_t family : {9U, 10U, 11U}) {
     device.appleGpuFamily = family;
     const ops::ExecutionPlans familyPlans(device, ops::Int8Activations::On);
-    require(model::plannedDecodeBytes(four, familyPlans) == decode[family == 9 ? 0 : 1] &&
-                model::plannedPrefillBytes(four, familyPlans) == prefill[family - 9],
+    // The release fixture measures four lanes and a 2048-row command. Decode
+    // is independent of the prefill budget. Prefill scales with that budget.
+    const uint64_t bytes = model::plannedPrefillBytes(four, familyPlans);
+    const uint64_t reference = prefill[family - 9];
+    const bool fits = model::kPrefillRows < 2048 ? bytes < reference :
+                      model::kPrefillRows > 2048 ? bytes > reference : bytes == reference;
+    require(model::plannedDecodeBytes(four, familyPlans) == decode[family == 9 ? 0 : 1] && fits,
             std::string(name) + "'s default arenas are not the base's on Apple" + std::to_string(family) + " (" +
                 std::to_string(model::plannedDecodeBytes(four, familyPlans)) + " and " +
                 std::to_string(model::plannedPrefillBytes(four, familyPlans)) + " bytes)");
@@ -1150,8 +1203,43 @@ void checkPrefillAttentionHistory() {
   require(splitsAfter(65'536) > splitsAfter(0), "a chunk's attention plan does not follow its history");
 }
 
+void checkExpertStagingWidth() {
+  const auto shape = model::Qwen3_6MoeLayout{}.moeBlockShape();
+  model::StreamedBlocks blocks;
+  blocks.blocks.resize(2);
+  for (auto &block : blocks.blocks)
+    for (size_t i = 0; i < block.projections.size(); ++i) {
+      auto &p = block.projections[i];
+      p.format = GGUF_FMT_Q4K;
+      p.rows = shape.experts * (i == 2 ? shape.hiddenSize : shape.expertIntermediateSize);
+      p.columns = i == 2 ? shape.expertIntermediateSize : shape.hiddenSize;
+    }
+  const auto fixed = [&](uint32_t lanes) { return model::ExpertStore::fixedBytes(blocks, shape, lanes); };
+  const uint64_t extra = fixed(8) - fixed(2);
+  require(model::ExpertStore::cycleRows() == model::ExecutionLimits::defaultLanes * SPLASH_DRAFT_QUERY_ROWS &&
+              model::ExpertStore::cycleRows(8) == 8 * SPLASH_DRAFT_QUERY_ROWS &&
+              fixed(2) > fixed(1) && fixed(4) > fixed(2) && fixed(8) >= fixed(4) &&
+              model::ExpertStore::fixedBytes(blocks, shape) == fixed(model::ExecutionLimits::defaultLanes) &&
+              model::ExpertStore::minimumBytes(blocks, shape, 8) - model::ExpertStore::minimumBytes(blocks, shape, 2) == extra,
+          "expert store staging, prediction and minimum must follow the start's lane count");
+}
+
+void checkStreamedMoeGroupSize() {
+  const auto model = loadedModel<model::Qwen3_6MoeWeights>();
+  const auto chunks = [&](bool experts, bool m2Moe) {
+    return model::RuntimeGeometry::from(model, kv::Format::BFloat16, ops::GdnStateFormat::BFloat16,
+                                        {.experts = experts}, model::ExecutionLimits::defaultLanes, /*shardedSelection=*/true, m2Moe).prefillChunks;
+  };
+  require(chunks(false, true) == 1 && chunks(true, false) == model::kPrefillGroupChunks &&
+              chunks(true, true) == ((model::kPrefillRows == 512 || model::kPrefillRows == 1024)
+                                         ? 4096 / model::kPrefillRows : model::kPrefillGroupChunks),
+          "streamed MoE prefill group did not follow the GPU and row budget");
+}
+
 int main() {
   try {
+    checkExpertStagingWidth();
+    checkStreamedMoeGroupSize();
     checkPrefillAttentionHistory();
     checkUnsizedProjection();
     checkCaptureLayers();
@@ -1203,6 +1291,7 @@ int main() {
     checkDecodeStepRows(loadedModel<model::Qwen3_8Weights>());
     checkDecodeStepRows(loadedModel<model::Qwen3_6MoeWeights>());
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>());
+    checkGroupedScratchLifetimes(loadedModel<model::Qwen3_6MoeWeights>());
     checkMoeInt8Passes(loadedModel<model::Qwen3_6MoeWeights>());
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     checkDecodeStepMoe(loadedModel<model::Qwen4ExpWeights>());

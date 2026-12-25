@@ -292,6 +292,27 @@ void tooManyChunks() {
     }
 }
 
+// Borrowed slots can protect one block at a time. Smaller caller limits and
+// a floor spanning several buffers still determine their existing boundaries.
+void wholeBlockGrowth() {
+  for (const auto &[planes, name] : kLayouts) {
+    constexpr uint32_t slots = 8192, floor = 4096, experts = 256;
+    for (uint64_t largest : {chunkBytes(planes, slots), chunkBytes(planes, floor - experts)}) {
+      for (uint64_t unit : {kExpertElasticChunkBytes, chunkBytes(planes, experts / 2)}) {
+        const auto layout = [&](bool whole) {
+          return checked(streamedExpertChunkLayout(planes, slots, floor, experts, largest, unit, kExpertFloorShare,
+                                                   whole), planes, slots, largest, name);
+        };
+        const auto before = layout(false), after = layout(true);
+        require(after.first(after.floorChunks) == before.first(before.floorChunks) &&
+                    after.chunkSlots == (before.floorChunks == 1 ? std::min(before.chunkSlots, experts)
+                                                                 : before.chunkSlots),
+                std::string(name) + ": whole-block borrowing changed the floor or took the wrong unit");
+      }
+    }
+  }
+}
+
 // A size of one block keeps every expert in its floor chunk alone, taken
 // under a largest buffer of its bytes exactly and refused a byte less.
 void oneBlockSizes() {
@@ -319,6 +340,7 @@ int main() {
     largerElasticChunks();
     floorShareOfThePlan();
     tooManyChunks();
+    wholeBlockGrowth();
     oneBlockSizes();
   } catch (const std::exception &error) {
     std::cerr << "expert_chunk_layout_test: FAIL: " << error.what() << '\n';

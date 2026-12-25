@@ -400,13 +400,17 @@ void testExactCachedStatesRestoreEveryByte(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
   const test::ClaimScope start(governor, ClaimClass::Floor);
-  for (const ops::GdnStateFormat format : {ops::GdnStateFormat::Float32, ops::GdnStateFormat::BFloat16}) {
-    const std::string label = std::string(ops::formatName(format)) + " exact cached state: ";
+  for (const auto [format, window] : {std::pair{ops::GdnStateFormat::Float32, DraftWindowFormat::Q4},
+                                      std::pair{ops::GdnStateFormat::BFloat16, DraftWindowFormat::Q4},
+                                      std::pair{ops::GdnStateFormat::BFloat16, DraftWindowFormat::BFloat16}}) {
+    const std::string label = std::string(ops::formatName(format)) +
+                              (window == DraftWindowFormat::Q4 ? " Q4 window: " : " BF16 window: ");
     model::CompositeStateLayout layout = kStateLayout;
+    layout.draft.windowFormat = window;
     layout.target.format = format;
     layout.target.cachedCodes = false;
     require(layout.target.cachedCellBytes() == layout.target.cellBytes() &&
-                layout.cachedBytes() == layout.target.cellBytes() + kDraftState.windowBytes(),
+                layout.cachedBytes() == layout.target.cellBytes() + layout.draft.windowBytes(),
             label + "it is not a lane's cell and window");
     const uint64_t slotBytes = model::SlotFile::slotBytesFor(layout.cachedBytes());
     model::QwenStateStorage storage(
@@ -420,6 +424,7 @@ void testExactCachedStatesRestoreEveryByte(metal::MetalBackend &backend) {
     auto resident = storage.snapshot(0);
     require(resident && resident->residentBytes() == layout.cachedBytes(), label + "the RAM copy is not its size");
     fill(storage.current(0).stateBase, 13);
+    fill(storage.window(0), 15);
     require(!storage.beginRestore(0, *resident, true, {}, [] {}) && stateImage(storage, 0) == image,
             label + "a restore from RAM did not reproduce every byte");
     auto write = resident->offload({});
@@ -429,6 +434,7 @@ void testExactCachedStatesRestoreEveryByte(metal::MetalBackend &backend) {
     require(finishWhenReady(*write), label + "the disk write failed");
     write.reset();
     fill(storage.current(0).stateBase, 14);
+    fill(storage.window(0), 16);
     auto read = storage.beginRestore(0, *disk, true, {}, [] {});
     require(read && finishWhenReady(*read) && stateImage(storage, 0) == image,
             label + "a restore from the disk did not reproduce every byte");
@@ -1049,6 +1055,30 @@ void testKeptLaneBesideALaneInService(metal::MetalBackend &backend) {
           "the kept lane's buffers were not reclaimed");
 }
 
+void testTwoWarmLanes(metal::MetalBackend &backend) {
+  MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
+  const test::ClaimScope start(governor, ClaimClass::Floor);
+  model::QwenStateStorage storage(backend, governor.allocationAdmission(), kStateLayout, nullptr, 2);
+  require(storage.tryActivateLane(0, 1) && storage.tryActivateLane(1, 2), "two lanes could not warm");
+  storage.releaseLane(1, 2);
+  require(storage.startBytes() == 0 && storage.idleBytes(0, false, true) == 0 && !releaseAllIdle(storage, true),
+          "the unused warm lane was discarded while serving its peer");
+  metal::AllocationFailure refusal;
+  auto snapshot = storage.reserve(refusal);
+  require(snapshot && storage.startBytes() == 0, "a snapshot took the warm lane's window");
+  storage.releaseLane(0, 1);
+  require(storage.idleBytes(0, true, true) == 0 && !releaseAllIdle(storage, true),
+          "the second warm lane was counted as reclaimable after a start");
+  snapshot.reset();
+  releaseAllIdle(storage, true);
+  const uint64_t allocated = storage.actualAllocatedBytes();
+  require(storage.tryActivateLane(0, 3) && storage.tryActivateLane(1, 4) &&
+              storage.actualAllocatedBytes() == allocated, "a warm pair required another state allocation");
+  storage.releaseLane(1, 4);
+  storage.releaseLane(0, 3);
+  require(releaseAllIdle(storage, false) == allocated, "urgent reclaim could not release both warm lanes");
+}
+
 // Captures, demotions, direct writes, RAM and SSD restores, promotions and
 // drops interleaved on four lanes. Every restore reproduces the codes of the
 // state it came from; at every step the storage tracks the lanes', the
@@ -1220,6 +1250,7 @@ void run(const std::string &metallib) {
   testReservations(backend);
   testAttentionOnlyTarget(backend);
   testKeptLaneBesideALaneInService(backend);
+  testTwoWarmLanes(backend);
   testAccountingAcrossCapturesAndRestores(backend);
   testStartBytes(backend);
   MemoryGovernor governor(

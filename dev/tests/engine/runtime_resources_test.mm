@@ -281,7 +281,7 @@ void testAToolsStoreIsItsSize(const RuntimeResourcesConfig &config) {
 // holds what splash serve's start of `config` holds without an SSD cache,
 // under its --max-memory: each part loaded whole where the start loads it
 // so, and otherwise streamed through the start's store, the routed experts'
-// of its cap, all of it its floor from the load on. Returns the start.
+// at its planned size before borrowing idle KV, all of it its floor from the load on.
 StreamedStart requireAToolsStoresAreTheStarts(const RuntimeResourcesConfig &config, const std::string &budget) {
   const StreamedStart start = startStreamed(config);
   metal::MetalBackend backend(config.metallibPath.string());
@@ -295,12 +295,12 @@ StreamedStart requireAToolsStoresAreTheStarts(const RuntimeResourcesConfig &conf
   const model::ExpertStore *experts = loaded.expertStore();
   const uint64_t table = loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0;
   require((experts != nullptr) == start.experts.has_value() && table == start.table &&
-              (!experts || (experts->stats().capBytes == start.experts->capBytes &&
+              (!experts || (experts->stats().capBytes == start.experts->plannedBytes &&
                             experts->stats().floorBytes == experts->stats().capBytes)),
           config.buildId + " under " + budget + ": a tool that plans its stores streamed " +
               (experts ? std::to_string(experts->stats().capBytes) : std::string("no")) + " bytes of experts and " +
               std::to_string(table) + " of its table, where the start streams " +
-              (start.experts ? std::to_string(start.experts->capBytes) : std::string("no")) + " and " +
+              (start.experts ? std::to_string(start.experts->plannedBytes) : std::string("no")) + " and " +
               std::to_string(start.table));
   return start;
 }
@@ -313,6 +313,7 @@ StreamedStart requireAToolsStoresAreTheStarts(const RuntimeResourcesConfig &conf
 // tool that plans its stores loads what the start does, at serve's default,
 // auto, for each part, and off.
 void testAToolsStoresAreTheStarts(RuntimeResourcesConfig moe, const char *metallibPath) {
+  moe.aneFfn.enabled = false; // Profiling tools plan GPU-only arenas.
   const StreamedStart whole = requireAToolsStoresAreTheStarts(moe, "no limit");
   require(!whole.experts, "the MoE model's experts did not load whole under a roomy budget");
   const uint64_t holdsEvery = whole.minimumRequired + residentAllowanceBytes(moe);
@@ -323,6 +324,7 @@ void testAToolsStoresAreTheStarts(RuntimeResourcesConfig moe, const char *metall
   }
   const test::TemporaryDirectory root("splash-tool-table");
   RuntimeResourcesConfig flash = flashNextConfig(metallibPath, root.path(), 491'520);
+  flash.aneFfn.enabled = false;
   const model::StreamableWeights weights =
       model::streamableWeights(flash.modelRoot, flash.model, {.streamExperts = true, .streamTable = true});
   const StreamedStart roomy = requireAToolsStoresAreTheStarts(flash, "no limit");
@@ -357,7 +359,9 @@ void testAutomaticExpertMemory(RuntimeResourcesConfig config) {
   const auto streams = [&](const StreamedStart &start, const char *message) {
     require(start.experts && start.experts->slots > kMoeExperts &&
                 start.experts->slots < kMoeLayers * kMoeExperts && start.loads == 1 &&
-                start.log.find("--expert-memory auto leaves it beside the floors") != std::string::npos &&
+                start.log.find(start.experts->plannedBytes < start.experts->capBytes
+                                   ? "slots that can borrow idle KV memory"
+                                   : "--expert-memory auto leaves it beside the floors") != std::string::npos &&
                 start.context >= 65'536 && start.memory.peakAllocatedBytes < weights.loadedBytes + weights.expertBytes,
             message);
   };
@@ -374,7 +378,7 @@ void testAutomaticExpertMemory(RuntimeResourcesConfig config) {
   // the plan (testTwoLaunchesGetOneFloor).
   require(beside.experts->chunks < beside.experts->capChunks &&
               beside.experts->liveBytes == beside.experts->floorBytes &&
-              beside.heldBack == beside.experts->capBytes - beside.experts->liveBytes,
+              beside.heldBack == beside.experts->plannedBytes - beside.experts->liveBytes,
           "a streamed store did not start at its floor, the chunks above it held in the plan");
   // Short of that by the arenas too.
   config.maximumMemoryBytes = holdsEvery - whole.arenaBytes - 1;
@@ -513,11 +517,15 @@ uint64_t minimumBytes(const RuntimeResourcesConfig &config) {
   const model::ModelMemoryPlan arenas = model::plannedRuntimeMemory(
       config.model, model::plannedTargetGeometry(backend, config.modelRoot, config.model, 0, nullptr, config.weights),
       operators, config.kvFormat, config.stateFormat, {}, config.lanes);
+  // The resident lane needs room for a continuation even with the SSD tier off.
+  auto state = config.model.stateLayout;
+  state.target.format = config.stateFormat;
+  state.target.cachedCodes = !config.exactCachedStates;
   return minimumRequiredBytes(model::streamableWeights(config.modelRoot, config.model, {}).loadedBytes +
                                   arenas.sharedPrefillPlannedAllocatedBytes +
                                   arenas.sharedDecodePlannedAllocatedBytes + model::kPipelineReserveBytes +
                                   model::kRuntimeOverheadReserveBytes,
-                              config.model.stateLayout.laneBytes(),
+                              state.laneBytes() + state.cachedBytes(),
                               config.model.targetKvLayout, config.lanes)
       .value();
 }
@@ -543,6 +551,21 @@ void testPersistentCacheNamespace() {
   require(persistentCacheNamespace(identity('a', "another build", kv::Format::Int8),
                                    model.stateLayout) == name,
           "the build changed the cache namespace");
+  auto exactWindow = model.stateLayout;
+  exactWindow.draft.windowFormat = DraftWindowFormat::BFloat16;
+  const uint64_t bytes = uint64_t{SPLASH_DRAFT_SLIDING_WINDOW} * exactWindow.draft.contextWidth * 2;
+  const uint64_t extra = bytes - model.stateLayout.draft.windowBytes();
+  require(exactWindow.draft.windowBytes() == bytes && extra > 0 &&
+              exactWindow.laneBytes() == model.stateLayout.laneBytes() + extra &&
+              exactWindow.cachedBytes() == model.stateLayout.cachedBytes() + extra,
+          "BF16 draft windows are missing from the lane or cached state budget");
+  require(persistentCacheNamespace(identity('a', "build", kv::Format::Int8), exactWindow) != name,
+          "BF16 and Q4 draft windows shared a cache namespace");
+  auto replay = identity('a', "build", kv::Format::Int8);
+  const auto unsplit = persistentCacheNamespace(replay, exactWindow);
+  replay.splitPromptReplay = true;
+  require(persistentCacheNamespace(replay, exactWindow) != unsplit,
+          "a split replay reused a checkpoint from inside an unsplit prefill");
   model::CompositeStateLayout states = model.stateLayout, bfloatStates = model.stateLayout;
   ++states.draft.layers;
   bfloatStates.target.format = ops::GdnStateFormat::BFloat16;
@@ -652,7 +675,7 @@ void testWeightBudgetBeforeLoading(const char *metallibPath) {
     require(error.stage() == RuntimeResourceStage::MemoryPlanning &&
                 text.find("require " + std::to_string(minimum) + " bytes") != std::string_view::npos &&
                 text.find("budget is " + std::to_string(minimum - 1) + " bytes") != std::string_view::npos,
-            "weight loading began before checking the memory ceiling");
+            "unexpected memory refusal at " + std::to_string(minimum - 1) + " bytes: " + error.what());
     // What the start reports in place of Ready (engine::startFailedEvent).
     require(error.shortfall() == protocol::StartShortfall{.bound = protocol::ShortfallBound::MaxMemory,
                                                           .requiredBytes = minimum,
@@ -1901,7 +1924,7 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
               closed.experts->floorBytes < closed.experts->capBytes && closed.loads == 2 &&
               occurrences(closed.log, "Routed experts stream") == 1 &&
               closed.log.find(std::to_string(static_cast<int>(model::kExpertFloorShare * 100)) +
-                              "% of its slots") != std::string::npos,
+                              "% of its planned slots") != std::string::npos,
           "a store sized beside a spill the run could not make kept all of it as its floor");
   const model::StreamableWeights weights =
       model::streamableWeights(config.modelRoot, config.model, {.streamExperts = true});
@@ -1912,7 +1935,7 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   require(!smallest.tier && smallest.experts && smallest.experts->capBytes == weights.expertMinimumBytes &&
               smallest.experts->floorBytes == smallest.experts->capBytes && smallest.loads == least.loads &&
               occurrences(smallest.log, "Routed experts stream") == 1 &&
-              smallest.log.find("100% of its slots") != std::string::npos,
+              smallest.log.find("100% of its planned slots") != std::string::npos,
           "a store at its smallest size, sized beside a spill the run could not make, loaded again");
 }
 
@@ -2046,7 +2069,7 @@ void testTwoLaunchesGetOneFloor(const RuntimeResourcesConfig &config) {
               std::to_string(roomy.experts ? roomy.experts->floorBytes : 0) + " and " +
               std::to_string(held.experts ? held.experts->floorBytes : 0) + " bytes, or did not start at them");
   require(held.log.find("it starts at its floor and grows toward its cap as memory allows") != std::string::npos &&
-              held.log.find(std::to_string(static_cast<int>(model::kExpertFloorShare * 100)) + "% of its slots") !=
+              held.log.find(std::to_string(static_cast<int>(model::kExpertFloorShare * 100)) + "% of its planned slots") !=
                   std::string::npos,
           "the start did not say the store starts at the floor share of its slots");
 }
@@ -2107,6 +2130,7 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
 void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-sharded-selection");
   RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
+  config.lanes = 4; // The byte counts below include 64 verify rows.
   struct Started final {
     uint64_t planned = 0, allocated = 0, taken = 0;
     uint32_t context = 0;
@@ -2190,7 +2214,8 @@ void testDecodeArenaHoldsAStepsPackedRows(const char *metallibPath) {
   const RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "decode-rows");
   metal::MetalBackend backend(metallibPath);
   const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model);
-  const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
+  const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                                     model::StreamedParts::loaded(loaded), 4);
   const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
   const model::DecodeArena arena(backend, geometry, operators);
   constexpr uint32_t kStepRows = 64;
@@ -2249,7 +2274,8 @@ void testLedgerAccountsSumToTheBackend(const RuntimeResourcesConfig &config) {
 }
 
 // Before Ready the ledger grows the store from its floor into the room the
-// host's rule for growth leaves: on a roomy host to its cap, one logged
+// host's rule for growth leaves: on a roomy host to its cap or the limit
+// on borrowing idle KV memory, one logged
 // decision a chunk, and on a host whose spare memory keeps less than the
 // margin beyond the spare reserve not at all. The first control pass after
 // Ready gives nothing back. The starts ask for 98,304 tokens of context, KV
@@ -2269,10 +2295,13 @@ void testStartupGrowsByTheHostRule(const RuntimeResourcesConfig &config) {
     for (size_t at = log.find("Memory: experts grew"); at != std::string::npos;
          at = log.find("Memory: experts grew", at + 1))
       ++logged;
-    require(grown.chunks == grown.capChunks && grown.liveBytes == grown.capBytes &&
+    const bool full = grown.chunks == grown.capChunks && grown.liveBytes == grown.capBytes && !grown.growUnitBytes;
+    const bool limited = grown.plannedBytes < grown.capBytes && grown.chunks < grown.capChunks &&
+                         grown.liveBytes < grown.capBytes && grown.growUnitBytes > memory.headroomBytes;
+    require((full || limited) &&
                 grown.floorBytes < grown.capBytes && experts && experts->grows == grown.regrows && grown.regrows &&
                 logged == grown.regrows,
-            "a roomy host's start did not grow the store from its floor to its cap by the ledger, one logged "
+            "a roomy host's start did not grow the store as far as the ledger permits, one logged "
             "decision a chunk: " + std::to_string(grown.chunks) + " of " + std::to_string(grown.capChunks) +
                 " chunks, " + std::to_string(grown.liveBytes) + " of " + std::to_string(grown.capBytes) +
                 " bytes, " + std::to_string(experts ? experts->grows : 0) + " grows, " + std::to_string(logged) +

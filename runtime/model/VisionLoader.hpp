@@ -46,6 +46,7 @@ private:
 // A loaded vision tower: its weights, views of its image, the image's record
 // and the bytes its load allocated.
 struct VisionTowerWeights final {
+  bool lendToText = false;
   ops::VisionWeights tensors;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;

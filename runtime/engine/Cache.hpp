@@ -833,13 +833,11 @@ public:
   // before its pages go.
   [[nodiscard]] PageTableView cutPageTable(uint64_t requestId);
 
-  // Canonicalizes every newly complete Page32 block. A block whose parent,
-  // tokens and identity match a cached one swaps the request to that block's
-  // immutable page after the writer command has completed; no active command
-  // ever aliases a writable page. The cached page holds KV another command
-  // computed, which can differ from the request's own in the last bits, and
-  // the request's later commands read it. Returns the tokens of the swapped
-  // blocks.
+  // Matching tokens can produce different KV across prefill splits or verify trees.
+  // A resident writer can require identical contents before sharing a cached page.
+  void setPageComparison(std::function<bool(uint32_t, uint32_t)> same) { samePage_ = std::move(same); }
+  // Publish completed blocks after the command. Count only tokens whose
+  // pages actually switched to the immutable cached copies.
   uint32_t publishCommittedBlocks(uint64_t requestId,
                                   std::span<const uint32_t> exactTokens,
                                   uint32_t committedTokens,
@@ -2114,6 +2112,7 @@ private:
   // The copy of the K/V on an Index page.
   [[nodiscard]] model::KvPageSource sourceOf(uint32_t page) const;
   KvPool &pool_;
+  std::function<bool(uint32_t, uint32_t)> samePage_;
   KvTier *tier_;
   // The parts of every copy: each of the tier's components.
   kv::Components parts_ = 0;

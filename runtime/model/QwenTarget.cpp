@@ -1,5 +1,7 @@
+#include "model/WeightSource.hpp"
 #include "model/QwenTarget.hpp"
 
+#include "StderrLine.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
@@ -10,6 +12,7 @@
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
+#include "ops/WarmupTrace.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -93,6 +96,15 @@ void QwenTarget::requireSharedAttention() const {
     throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
 }
 
+struct QwenTarget::WarmupTrace {
+  struct Point { const char *stage; uint32_t layer, width, routes; size_t after; };
+  static constexpr uint32_t capacity = 1024;
+  const char *phase;
+  bool request = false;
+  metal::MetalBuffer results, laneRows;
+  uint32_t layer = 0;
+  std::vector<Point> points;
+};
 void QwenTarget::requireDraftRows(bool inputs, bool normedTokens) const {
   if (geometry_.draftReadsLayerInputs != inputs || geometry_.draftEmbeddingNorm != normedTokens)
     throw std::invalid_argument("the target captures and embeds other rows than its family's drafts read");
@@ -100,7 +112,132 @@ void QwenTarget::requireDraftRows(bool inputs, bool normedTokens) const {
 
 QwenTarget::~QwenTarget() = default;
 
-QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept { return {}; }
+void QwenTarget::beginWarmupTrace(const char *phase) {
+  warmupTrace_ = std::make_unique<WarmupTrace>();
+  auto &trace = *warmupTrace_;
+  trace.phase = phase;
+  trace.results = backend_.allocateBuffer(WarmupTrace::capacity * sizeof(uint32_t),
+                                          metal::BufferStorage::Shared, "B1 warmup nonfinite locations");
+  std::fill_n(static_cast<uint32_t *>(trace.results.contents()), WarmupTrace::capacity, UINT32_MAX);
+}
+
+void QwenTarget::observe(metal::CommandGraph &graph, const char *stage, const metal::MetalBuffer &buffer,
+                         uint32_t rows, uint32_t width, uint32_t bytes, uint32_t routes,
+                         const metal::MetalBuffer &routeRows, uint32_t stride) const {
+  if (!warmupTrace_) return;
+  auto &trace = *warmupTrace_;
+  if (!stride) stride = width;
+  const uint64_t count = uint64_t{rows} * routes * width;
+  const uint64_t extent = (uint64_t{rows} * routes - 1) * stride + width;
+  const auto slot = static_cast<uint32_t>(trace.points.size());
+  if (!count || count > UINT32_MAX || slot >= WarmupTrace::capacity || stride < width || extent * bytes > buffer.sizeBytes() ||
+      (routeRows && uint64_t{rows} * routes * sizeof(uint32_t) > routeRows.sizeBytes()))
+    throw std::logic_error("invalid B1 warmup trace extent");
+  trace.points.push_back({stage, trace.layer, width, routes, graph.dispatches().size()});
+  ops::addWarmupTrace(graph, buffer, trace.results, trace.laneRows, routeRows, rows, width, routes, bytes, slot, stride);
+}
+
+void QwenTarget::finishWarmupTrace() {
+  if (!warmupTrace_) return;
+  const auto trace = std::move(warmupTrace_);
+  const auto *first = static_cast<const uint32_t *>(trace->results.contents());
+  for (size_t i = 0; i < trace->points.size(); ++i) {
+    if (first[i] == UINT32_MAX) continue;
+    const auto &p = trace->points[i];
+    logLine("NAN_TRACE phase=", trace->phase, " layer=", p.layer, " stage=", p.stage, " checkpoint=", i,
+            " row=", first[i] / p.width / p.routes, " route=", first[i] / p.width % p.routes,
+            " element=", first[i] % p.width);
+    return;
+  }
+  logLine("NAN_TRACE phase=", trace->phase, " finite_checkpoints=", trace->points.size());
+}
+
+void QwenTarget::beginRequestTrace() {
+  beginWarmupTrace("cold-prefill");
+  warmupTrace_->request = true;
+}
+
+void QwenTarget::traceFinalRow(metal::CommandGraph &graph, const char *stage, const metal::MetalBuffer &row) const {
+  observe(graph, stage, row, 1, geometry_.hiddenSize);
+}
+
+std::function<void()> QwenTarget::takeRequestTrace(const metal::CommandGraph &graph, uint64_t request,
+                                                    uint32_t rows, QwenPrefillLayers layers) {
+  // The ticket owns the result and a copy of the dispatch descriptions until its command finishes.
+  std::shared_ptr<WarmupTrace> trace(std::move(warmupTrace_));
+  std::vector<std::string> dispatches;
+  for (const auto &d : graph.dispatches()) {
+    std::ostringstream line;
+    if (d.pipelineName != "warmup_first_nonfinite") {
+      line << d.pipelineName << (d.indirectThreadgroups.buffer ? " indirect_bound=" : " grid=")
+           << d.threadgroups.x << 'x' << d.threadgroups.y << 'x' << d.threadgroups.z
+           << " threads=" << d.threadsPerThreadgroup.x << 'x' << d.threadsPerThreadgroup.y << 'x' << d.threadsPerThreadgroup.z;
+      for (const auto constant : d.constants) line << " fc=" << constant;
+    }
+    dispatches.push_back(line.str());
+  }
+  return [trace = std::move(trace), dispatches = std::move(dispatches), request, rows, layers]() {
+    const auto *first = static_cast<const uint32_t *>(trace->results.contents());
+    for (size_t i = 0; i < trace->points.size(); ++i) {
+      if (first[i] == UINT32_MAX) continue;
+      const auto &point = trace->points[i];
+      logLine("PREFILL_TRACE request=", request, " rows=", rows, " layers=[", layers.first, ",", layers.end,
+              ") layer=", point.layer, " tensor=", point.stage, " checkpoint=", i, " row=",
+              first[i] / point.width / point.routes, " route=", first[i] / point.width % point.routes,
+              " element=", first[i] % point.width, " graph_position=", point.after);
+      size_t start = 0;
+      for (size_t j = 0; j < i; ++j)
+        if (trace->points[j].layer < point.layer) start = trace->points[j].after;
+      for (size_t j = start; j < point.after; ++j)
+        if (!dispatches[j].empty()) logLine("PREFILL_DISPATCH request=", request, " i=", j, " ", dispatches[j]);
+      return;
+    }
+    logLine("PREFILL_TRACE request=", request, " rows=", rows, " layers=[", layers.first, ",", layers.end,
+            ") finite_checkpoints=", trace->points.size());
+  };
+}
+
+void QwenTarget::discardWarmupTrace() { warmupTrace_.reset(); }
+
+namespace {
+struct MixerProjection {
+  uint32_t inputs, width, columns;
+};
+constexpr std::array<MixerProjection, 3> mixerProjections{{{2048, 12544, 6144}, {2048, 9216, 4096}, {4096, 2048, 1024}}};
+uint32_t offloadColumns(const MixerProjection &shape, const QwenTargetGeometry &geometry) {
+  // The 2048-row Qwen4 GDN input overlaps 5120 ANE and 2048 CPU columns with the GPU.
+  if (SPLASH_PREFILL_TOKEN_BUDGET == 2048 && geometry.hyperConnections == 4 && shape.width == 12544)
+    return 7168;
+  return shape.columns;
+}
+bool usesAneProjections(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans) {
+  return plans.m2AneProjections() && geometry.hiddenSize == 2048 && geometry.packedGdnWidth == 12544 &&
+         geometry.gdnValueHeads == 32 && SPLASH_PREFILL_TOKEN_BUDGET % 64 == 0;
+}
+bool usesAneAttention(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans) {
+  return usesAneProjections(geometry, plans) && SPLASH_PREFILL_TOKEN_BUDGET == ops::AnePagedPrefill::kRows &&
+         geometry.attentionQueryHeads == 16 && geometry.kvLayout.kvHeads == 2 &&
+         geometry.kvLayout.headDimension == 256 && geometry.kvLayout.format == kv::Format::BFloat16 &&
+         geometry.kvLayout.reads == kv::Reads::EveryPage && !geometry.kvLayout.windowTokens;
+}
+} // namespace
+
+uint64_t QwenTarget::aneProjectionBytes(const QwenTargetGeometry &geometry, const ops::ExecutionPlans &plans) {
+  uint64_t bytes = 0;
+  if (usesAneProjections(geometry, plans))
+    for (const auto &shape : mixerProjections)
+      bytes += ops::AneQ8Prefill::plannedBytes(shape.inputs, offloadColumns(shape, geometry));
+  if (usesAneAttention(geometry, plans)) bytes += ops::AnePagedPrefill::plannedBytes();
+  return bytes;
+}
+
+QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept {
+  uint64_t bytes = 0;
+  for (const auto &projection : aneQ8_)
+    if (projection) bytes += projection->allocatedBytes();
+  if (aneAttention_) bytes += aneAttention_->allocatedBytes();
+  return {.prefill = bytes};
+}
 
 const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
   return weightsBase_.logitsProjection;
@@ -116,16 +253,48 @@ std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const {
 
 void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) const {}
 
+void StreamedEmbedding::gather(const metal::MetalBuffer &tokens, uint32_t rows, uint32_t vocabulary,
+                               const metal::MetalBuffer &destination) const {
+  if (rows == 0 || !tokens.contents() || tokens.sizeBytes() < uint64_t{rows} * sizeof(uint32_t) ||
+      !destination.contents() || destination.sizeBytes() < uint64_t{rows} * rowBytes)
+    throw std::invalid_argument("invalid streamed token rows");
+  source->checkUnchanged();
+  const auto *ids = static_cast<const uint32_t *>(tokens.contents());
+  auto *out = static_cast<uint8_t *>(destination.contents());
+  for (uint32_t i = 0; i < rows; ++i) {
+    const uint64_t token = ids[i] < vocabulary ? ids[i] : 0;
+    source->readData(offset + token * rowBytes, {out + size_t{i} * rowBytes, rowBytes});
+  }
+}
+
 void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,
                               uint32_t rows) const {
+  if (auto table = weightsBase_.streamedEmbedding; table) {
+    const auto vocab = weightsBase_.tokenEmbedding.outputSize;
+    if (rows > table->staging.outputSize)
+      throw std::invalid_argument("invalid streamed token rows");
+    graph.host([table, tokens, rows, vocab] { table->gather(tokens, rows, vocab, table->staging.rows().rows); });
+    ops::Embedding::add(graph, table->indices, table->staging, std::move(hidden), rows);
+    return;
+  }
   ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden),
                       rows);
 }
 
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
                                    uint32_t rows) const {
+  // The host has already set the draft anchors and mask ids before encoding its command.
+  if (const auto &table = weightsBase_.streamedEmbedding; table) {
+    const auto &embedding = weightsBase_.tokenEmbedding;
+    const auto staging =
+        backend_.allocateBuffer(uint64_t{rows} * table->rowBytes, metal::BufferStorage::Shared, "draft token rows");
+    table->gather(tokens, rows, embedding.outputSize, staging);
+    const ops::EmbeddingWeights weights(rows, embedding.inputSize, ops::StoredRows(staging, embedding.rows().formatId));
+    ops::Embedding::add(graph, table->indices, weights, std::move(hidden), rows);
+    return;
+  }
   addEmbedding(graph, std::move(tokens), std::move(hidden), rows);
 }
 
@@ -255,15 +424,47 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
 // plan. A decode step's GDN scans each lane's rows along its tree from the
 // lane's state into its tape (ops::GDN::addDecode); a prompt sequence's scans
 // its rows in order from its states into theirs, capturing those inside.
+bool QwenTarget::addAneProjection(PrefillStep &step, const ops::Projection &projection, metal::MetalBuffer input,
+                                  metal::MetalBuffer output, metal::MetalBuffer residual) const {
+  if (step.decode || warmupTrace_ || step.rows != SPLASH_PREFILL_TOKEN_BUDGET || !usesAneProjections(geometry_, operators_))
+    return false;
+  const auto shape = std::find_if(mixerProjections.begin(), mixerProjections.end(), [&](const MixerProjection &m) {
+    return m.width == projection.outputSize && m.inputs == projection.inputSize;
+  });
+  if (shape == mixerProjections.end()) return false;
+  const auto kind = static_cast<size_t>(shape - mixerProjections.begin());
+  if (aneQ8Unavailable_[kind]) return false;
+  if (!aneQ8_[kind]) {
+    try {
+      aneQ8_[kind] = std::make_unique<ops::AneQ8Prefill>(backend_, shape->inputs, shape->width, offloadColumns(*shape, geometry_));
+    } catch (const std::exception &error) {
+      aneQ8Unavailable_[kind] = true;
+      logLine("Q8 prefill split unavailable: ", error.what());
+      return false;
+    }
+  }
+  auto *staged = step.stagedMixerWeights;
+  const bool reuse = staged && (*staged)[kind] == &projection;
+  if (!aneQ8_[kind]->add(step.graph, linear(step), input, output, projection, residual, reuse)) return false;
+  if (staged) (*staged)[kind] = &projection;
+  return true;
+}
+
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                                  BlockOutput output) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  if (!addAneProjection(step, mixer.inputProjection, b.normalized, b.gdnPacked)) {
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  }
+  if (warmupTrace_) {
+    const uint32_t live = geometry_.convolutionDimension + geometry_.attentionWidth + 2 * geometry_.gdnValueHeads;
+    observe(step.graph, "gdn_packed", b.gdnPacked, step.rows, live, 2, 1, {}, geometry_.packedGdnWidth);
+  }
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   ops::PreparedInput hidden;
@@ -274,7 +475,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
          std::span(d->gdnTapeLanes).first(d->step.lanes), b.laneRows, step.rows, d->step.laneCap, mixer.decay,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
-        operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
+        operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes),
+
+        operators_.calibration().m2Moe);
   } else {
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
@@ -289,6 +492,12 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
         captures.push_back({capture.row, capture.convolution[layer], capture.recurrent[layer]});
       if (!sequence.endCodes.empty())
         captures.push_back({sequence.rows, {}, sequence.endCodes[layer]});
+      if (warmupTrace_ && warmupTrace_->request) {
+        const auto &state = geometry_.stateLayout;
+        observe(step.graph, "gdn_conv_input", sequence.convolutionIn[layer], 1, state.convolutionHistory * state.convolutionChannels);
+        observe(step.graph, "gdn_recurrent_input", sequence.recurrentIn[layer], 1,
+                state.recurrentGroups * state.recurrentRows * state.recurrentColumns, ops::elementBytes(state.format));
+      }
       ops::GDN::addPrefill(
           step.graph, backend_,
           {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
@@ -298,13 +507,33 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
            mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
-          geometry_.stateLayout.cachedCodes);
+          geometry_.stateLayout.cachedCodes, geometry_.packedGdnWidth == 12544);
+      if (warmupTrace_) {
+        const auto &state = geometry_.stateLayout;
+        if (warmupTrace_->request) {
+          observe(step.graph, "gdn_prepare_q", b.gdnQueries, step.rows, geometry_.gdnKeyWidth());
+          observe(step.graph, "gdn_prepare_k", b.gdnKeys, step.rows, geometry_.gdnKeyWidth());
+          observe(step.graph, "gdn_prepare_v", b.gdnValues, step.rows, geometry_.attentionWidth);
+          observe(step.graph, "gdn_prepare_decay", b.gdnDecay, step.rows, geometry_.gdnValueHeads, 4);
+          observe(step.graph, "gdn_prepare_beta", b.gdnBeta, step.rows, geometry_.gdnValueHeads);
+          observe(step.graph, "gdn_scan_rows", b.recurrent, step.rows, geometry_.attentionWidth);
+        }
+        observe(step.graph, "seed_gdn_conv_state", sequence.convolutionOut[layer], 1,
+                state.convolutionHistory * state.convolutionChannels);
+        observe(step.graph, "seed_gdn_recurrent_state", sequence.recurrentOut[layer], 1,
+                state.recurrentGroups * state.recurrentRows * state.recurrentColumns, ops::elementBytes(state.format));
+      }
     }
   }
-  linear.add(step.graph,
-             {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
-              .scratch = b.linearScratch, .prepared = std::move(hidden)},
-             mixer.outputProjection, outputPlan);
+  observe(step.graph, "gdn_gated_hidden", b.gdnHidden, step.rows, geometry_.attentionWidth);
+  if (!addAneProjection(step, mixer.outputProjection, b.gdnHidden, output.rows, output.residual))
+    linear.add(step.graph,
+               {.input = b.gdnHidden,
+                .output = std::move(output.rows),
+                .residual = std::move(output.residual),
+                .scratch = b.linearScratch,
+                .prepared = std::move(hidden)},
+               mixer.outputProjection, outputPlan);
 }
 
 // A sequence with blocks attends through the lists of its tiles of rows. A
@@ -329,14 +558,18 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const std::span<const metal::MetalBuffer> pageTables =
       std::span(step.pageTables[geometry_.kvLayout.blockPage(layer)]).first(sequences.size());
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  if (!addAneProjection(step, mixer.inputProjection, b.normalized, b.fullPacked))
+    linear.add(
+        step.graph,
+        {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch, .prepared = std::move(normalized)},
+        mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  observe(step.graph, "attention_qkv_packed", b.fullPacked, step.rows, geometry_.packedFullWidth);
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
                                      geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  if (warmupTrace_ && warmupTrace_->request)
+    observe(step.graph, "attention_rotated_query", b.fullQueries, step.rows, geometry_.attentionWidth);
   std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
   if (step.decode) {
     std::array<ops::AttentionBlocks, ExecutionLimits::maximumBatchWidth> attended{};
@@ -379,12 +612,32 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::LinearPlan outputPlan =
       linear.plan(mixer.outputProjection, step.outputRows(),
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
-  const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
-      step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
-      b.attentionStatistics, sequences, std::span(histories).first(sequences.size()), rows,
-      {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
-      mixer.sinks);
+  const ops::AttentionOutputRows outputRows{b.fullPacked, b.attentionHidden,
+      lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every, b.linearScratch,
+      lastRows ? ops::LinearInput::Plain : outputPlan.input()};
+  bool hybrid = false;
+  if (!step.decode && !lastRows && !warmupTrace_ && !aneAttentionUnavailable_ && !variant.windowTokens &&
+      sequences.size() == 1 && !mixer.sinks && outputRows.input == ops::LinearInput::Plain &&
+      step.rows == ops::AnePagedPrefill::kRows && sequences.front().committed_tokens >= 4 * ops::AnePagedPrefill::kKeys &&
+      usesAneAttention(geometry_, operators_)) {
+    if (!aneAttention_) {
+      try {
+        aneAttention_ = std::make_unique<ops::AnePagedPrefill>(backend_);
+      } catch (const std::exception &error) {
+        aneAttentionUnavailable_ = true;
+        logLine("Could not prepare ANE attention: ", error.what());
+      }
+    }
+    if (aneAttention_)
+      hybrid = aneAttention_->add(step.graph, operators_, plan, sequences.front(), histories.front(), rows,
+                                  outputRows, b.fullQueries, b.attentionPartials, b.attentionStatistics);
+  }
+  ops::PreparedInput hidden{};
+  if (!hybrid)
+    hidden = ops::PagedAttention::addAttention(step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan,
+        b.fullQueries, b.attentionPartials, b.attentionStatistics, sequences,
+        std::span(histories).first(sequences.size()), rows, outputRows, mixer.sinks);
+  observe(step.graph, "attention_gated_hidden", b.attentionHidden, step.outputRows(), geometry_.attentionWidth);
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.
   metal::MetalBuffer residual = std::move(output.residual);
@@ -394,10 +647,14 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
                         {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);
     residual = b.normalized;
   }
-  linear.add(step.graph,
-             {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
-              .scratch = b.linearScratch, .prepared = hidden},
-             mixer.outputProjection, outputPlan);
+  if (lastRows || !addAneProjection(step, mixer.outputProjection, b.attentionHidden, output.rows, residual))
+    linear.add(step.graph,
+               {.input = b.attentionHidden,
+                .output = std::move(output.rows),
+                .residual = std::move(residual),
+                .scratch = b.linearScratch,
+                .prepared = hidden},
+               mixer.outputProjection, outputPlan);
 }
 
 // The norm writes the rows as the FFN's first plan takes them (swiGluInput):
@@ -429,12 +686,15 @@ void QwenTarget::addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights 
                                       metal::MetalBuffer output) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, step.outputRows());
+  observe(step.graph, "moe_norm", b.normalized, step.outputRows(), geometry_.hiddenSize);
   step.ffn = {.input = b.normalized, .residual = std::move(residual), .output = std::move(output), .scratch = b.moe};
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     step.ffn.lanes = d->step.lanes;
     step.ffn.laneRows = b.laneRows;
   }
+  if (step.grouped) return;
   ops::MoE::addRouting(step.graph, step.ffn, ffn, *step.moe);
+  observe(step.graph, "moe_route_weights", b.moe.routingWeights, step.outputRows(), step.moe->shape().routesPerToken(), 4);
 }
 
 void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear,
@@ -443,7 +703,9 @@ void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear
                                    ops::LinearScratch scratch) const {
   const ops::PreparedInput normalized = ops::Normalization::addRms(
       graph, std::move(hidden), finalNorm, finalHidden, geometry_.hiddenSize, rows, scratch, headInput(linear, rows));
-  addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized);
+  observe(graph, "head_norm", finalHidden, rows, geometry_.hiddenSize);
+  addHead(graph, linear, finalHidden, logits, rows, scratch, normalized);
+  observe(graph, "target_logits", logits, rows, geometry_.vocabularySize, 4);
 }
 
 ops::LinearInput QwenTarget::headInput(const ops::Linear &linear, uint32_t rows) const {
@@ -556,23 +818,39 @@ private:
     const Layer &layer = weights_.layers[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
     const metal::MetalBuffer input = b.hidden[index & 1];
+    if (warmupTrace_) {
+      warmupTrace_->layer = index;
+      warmupTrace_->laneRows = step.decode ? b.laneRows : metal::MetalBuffer{};
+      observe(step.graph, "layer_input", input, step.rows, geometry_.hiddenSize);
+    }
     planOutputRows(step, index);
     const metal::MetalBuffer residual = std::visit(
         [&](const auto &mixer) {
           const ops::PreparedInput normalized = ops::Normalization::addRms(
               step.graph, input, layer.inputNorm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
               linear(step).plan(mixer.inputProjection, step.rows).input());
+          observe(step.graph, "mixer_norm", b.normalized, step.rows, geometry_.hiddenSize);
           const BlockOutput block{mixerOutput(b, mixer), input};
           addPrefillMixer(step, mixer, normalized, block);
           return block.rows;
         },
         layer.mixer);
+    observe(step.graph, "mixer_residual", residual, step.outputRows(), geometry_.hiddenSize);
     addPrefillFfn(step, index, layer, residual, step.readRows.empty() ? b.hidden[(index & 1) ^ 1] : input);
   }
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const { return qwenMoeBlock(weights_.layers[index]); }
   void addPrefillExperts(PrefillStep &step, uint32_t index) const {
     const QwenTargetPrefillBuffers &b = step.buffers;
-    if (const ops::BlockMoeWeights *ffn = moe(index)) ops::MoE::addRouted(step.graph, step.ffn, *ffn, *step.moe);
+    if (const ops::BlockMoeWeights *ffn = moe(index); ffn && !step.grouped)
+      ops::MoE::addRouted(step.graph, step.ffn, *ffn, *step.moe);
+    if (warmupTrace_ && step.moe) {
+      const auto shape = step.moe->shape();
+      const auto routes = shape.routesPerToken(), rows = step.outputRows();
+      observe(step.graph, "moe_grouped_input", b.moe.groupedInput, rows, shape.hiddenSize, 2, routes, b.moe.routeRows);
+      observe(step.graph, "moe_gate_up", b.moe.expertIntermediate, rows, shape.expertIntermediateSize, 2, routes, b.moe.routeRows);
+      observe(step.graph, "moe_down", b.moe.expertOutput, rows, shape.hiddenSize, 2, routes, b.moe.routeRows);
+      observe(step.graph, "moe_combine", step.ffn.output, rows, shape.hiddenSize);
+    }
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
     // The draft reads its layers' output rows.
     addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);

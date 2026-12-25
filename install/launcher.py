@@ -206,7 +206,7 @@ def _ensure_runtime():
             for command in (
                 ["make", "platform-check"],
                 ["make", "install-environment"],
-                ["make", "-j4", "all"],
+                ["make", "-j2" if os.environ.get("SPLASH_RUNTIME_LANES") == "2" else "-j4", "all"],
             ):
                 if subprocess.run(
                     command, cwd=ROOT, pass_fds=(lock.fileno(),)

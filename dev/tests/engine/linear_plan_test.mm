@@ -116,15 +116,15 @@ void floatOutputPlans() {
     }
   const Linear linear = gpu(10, 20);
   const Projection p = blockProjection(5120, 2048, 1);
-  const LinearWorkload chunk{{5120, 2048}, 2048, LinearEpilogue::None};
+  const LinearWorkload chunk{{5120, 2048}, SPLASH_PREFILL_TOKEN_BUDGET, LinearEpilogue::None};
   const LinearPlan chunkHead = linear.plan(chunk, fp32(p));
   if (chunkHead.configuration() != linear.plan(chunk, p).configuration() ||
       chunkHead.destination() != FloatOutput::Float32)
     broke("a chunk's fp32 plan differs from its bf16 plan", 10, 20, chunk);
   const std::initializer_list<LinearWorkload> others{
       {{5120, 2048}, 8, LinearEpilogue::Residual},      {{5120, 2048}, 8, LinearEpilogue::GateUp},
-      {{5120, 2048}, 8, LinearEpilogue::UpWithGate},    {{5120, 2048}, 2048, LinearEpilogue::Residual},
-      {{5120, 2048}, 2048, LinearEpilogue::UpWithGate}};
+      {{5120, 2048}, 8, LinearEpilogue::UpWithGate},    {{5120, 2048}, SPLASH_PREFILL_TOKEN_BUDGET, LinearEpilogue::Residual},
+      {{5120, 2048}, SPLASH_PREFILL_TOKEN_BUDGET, LinearEpilogue::UpWithGate}};
   for (const LinearWorkload &w : others) {
     (void)linear.plan(w, p);
     rejects([&] { (void)linear.plan(w, fp32(p)); }, "an fp32 destination takes a plain projection",
@@ -233,7 +233,7 @@ void chunkRowPlans() {
       const Linear linear = gpu(family, cores);
       for (const Projection *weights : {&q4k, &af4})
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
-          for (const uint32_t chunk : {1U, 7U, 32U, 33U, 64U, 65U, 300U, 2048U})
+          for (const uint32_t chunk : {1U, 7U, 32U, 33U, 64U, 65U, 300U, SPLASH_PREFILL_TOKEN_BUDGET})
             for (const uint32_t rows : {1U, 4U, chunk}) {
               if (rows > chunk) continue;
               const LinearPlan whole = linear.plan(*weights, chunk, epilogue),
@@ -286,7 +286,7 @@ void loraSums() {
   for (const uint32_t family : {9U, 10U, 11U})
     for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
       const Linear linear = gpu(family, 16, step);
-      for (const uint32_t rows : {1U, 8U, 24U, 32U, 33U, 64U, 65U, 128U, 200U, 2048U}) {
+      for (const uint32_t rows : {1U, 8U, 24U, 32U, 33U, 64U, 65U, 128U, 200U, SPLASH_PREFILL_TOKEN_BUDGET}) {
         if (step == StepKind::Decode && rows > kMaximumStagedRows) continue;
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate}) {
           const LinearPlan plan = linear.plan(one, rows, epilogue), sums = plan.sums();
@@ -320,7 +320,7 @@ void sideBySidePlans() {
         for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U})
           for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
             const Linear linear(simulatedDevice(family, cores), Int8Activations::On, step);
-            for (const uint32_t rows : {1U, 2U, 3U, 8U, 9U, 16U, 24U, 32U, 33U, 48U, 64U, 65U, 96U, 128U, 129U, 2048U}) {
+            for (const uint32_t rows : {1U, 2U, 3U, 8U, 9U, 16U, 24U, 32U, 33U, 48U, 64U, 65U, 96U, 128U, 129U, SPLASH_PREFILL_TOKEN_BUDGET}) {
               const LinearPlan own = linear.plan(tensor, rows), plan = linear.plan(*side, rows);
               const LinearScratchSize needed = plan.scratchSize(), bound = linear.scratchSize(side->shape(), rows);
               if (plan.configuration() != own.configuration() || plan.storageRows() != own.storageRows() ||
@@ -365,10 +365,10 @@ void prefillInt8Rule() {
     require(law.prefillInt8 == int8 && bf16.calibration().projection.prefillInt8 == int8,
             "the int8 prefill tile takes Apple10's chunks past the staged tile and no Apple9 chunk, in the device's "
             "row whatever the setting");
-    const LinearWorkload noFormats{{5120, 17408}, 2048, LinearEpilogue::None};
+    const LinearWorkload noFormats{{5120, 17408}, SPLASH_PREFILL_TOKEN_BUDGET, LinearEpilogue::None};
     require(linear.plan(noFormats).configuration() == bf16.plan(noFormats).configuration(),
             "int8 activations changed a prefill plan of no formats");
-    for (const uint32_t rows : {33U, 64U, 65U, 128U, 2048U})
+    for (const uint32_t rows : {33U, 64U, 65U, 128U, SPLASH_PREFILL_TOKEN_BUDGET})
       for (const auto &[p, epilogue] : {std::pair{&af4, LinearEpilogue::Residual}, {&af5, LinearEpilogue::None},
                                         {&af4, LinearEpilogue::UpWithGate}, {&q80, LinearEpilogue::None},
                                         {&q80, LinearEpilogue::Residual}, {&mixed, LinearEpilogue::None}}) {
@@ -552,7 +552,8 @@ void ggufPlans() {
           "GGUF matrix three-lane plans run two fragments");
   for (const auto [rows, storage] :
        {std::pair{1U, 16U}, {8U, 16U}, {9U, 16U}, {17U, 32U}, {25U, 32U}, {32U, 32U}, {33U, 48U}, {48U, 48U},
-        {49U, 64U}, {64U, 64U}, {65U, 128U}, {100U, 128U}, {129U, 256U}, {2048U, 2048U}}) {
+        {49U, 64U}, {64U, 64U}, {65U, 128U}, {100U, 128U}, {129U, 256U},
+        {SPLASH_PREFILL_TOKEN_BUDGET, SPLASH_PREFILL_TOKEN_BUDGET}}) {
     const LinearPlan prefill = linear.plan({{5120, 17408}, rows, LinearEpilogue::UpWithGate},
                                            blockProjection(5120, 17408, 1));
     // Plans of up to 64 rows take the decode tiles, here the matrix tile (an
@@ -979,14 +980,14 @@ void decodeTileRows() {
 }
 
 // A rotated projection's scratch holds the bf16 rotated rows of the decode
-// tiles' most (64 rows) in decode and of the token budget (2048) in prefill;
+// tiles' most (64 rows) in decode and of the compiled token budget in prefill;
 // an unrotated one's holds none.
 void scratchBoundsRotated() {
   const Linear linear = gpu(10, 16);
   for (const bool rotated : {false, true}) {
     const ProjectionShape shape{5120, 17408, rotated};
     require(linear.scratchSize(shape, kMaximumDecodeTileRows).rotated == (rotated ? uint64_t{17408} * 64 * 2 : 0) &&
-                linear.scratchSize(shape, SPLASH_PREFILL_TOKEN_BUDGET).rotated == (rotated ? uint64_t{17408} * 2048 * 2 : 0),
+                linear.scratchSize(shape, SPLASH_PREFILL_TOKEN_BUDGET).rotated == (rotated ? uint64_t{17408} * SPLASH_PREFILL_TOKEN_BUDGET * 2 : 0),
             "rotated scratch bounds");
   }
 }
@@ -1162,7 +1163,7 @@ void ggufCoreLaws() {
         for (const uint32_t family : {10U, 11U}) {
           const Linear linear = gpu(family, cores), more = gpu(family, cores + 1);
           bool accelerator = false;
-          for (uint32_t rows = 1; rows <= 2048; ++rows) {
+          for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
             const bool now = linear.ggufFloatTile(rows, n, format) == FloatTile::NeuralAccelerator;
             require((!accelerator || now) && (!now || rows >= 16) &&
                         (more.ggufFloatTile(rows, n, format) == FloatTile::Simdgroup || now) &&
@@ -1259,6 +1260,16 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m16",
           "the fp32 block projection did not encode its fp32 kernel (" +
               (graph.dispatches().empty() ? std::string("none") : std::string(graph.dispatches()[0].pipelineName)) + ")");
+  {
+    const Linear m2 = gpu(8, 30);
+    const auto chunk = m2.plan({{5120, 17408}, 129}, head);
+    LinearBuffers b{.input = allocate(backend, chunk.storageRows() * 17408 * 2),
+                    .output = allocate(backend, chunk.storageRows() * 5120 * sizeof(float))};
+    metal::CommandGraph prefill;
+    (void)m2.add(prefill, b, head, chunk);
+    require(prefill.dispatches().size() == 1 && prefill.dispatches()[0].pipelineName == "gguf_prefill_mma_q4k_a_f32",
+            "M2 prefill must write fp32 projection sums without bf16 rounding");
+  }
   for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufStaged}, {.tile = LinearTile::GgufRegister}}) {
     const LinearPlan plan = Linear::plan({{5120, 17408}, 8}, config, FloatOutput::Float32);
     const LinearScratchSize size = plan.scratchSize();

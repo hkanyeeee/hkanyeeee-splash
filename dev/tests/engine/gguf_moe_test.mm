@@ -943,6 +943,12 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
                bool twoPasses = true, uint32_t polls = MOE_CHAINED_POLLS) {
   const uint32_t rows = plan.rows();
   allocate(backend, b, plan);
+  const uint64_t outputBytes = b.moe.scratch.expertOutput.sizeBytes();
+  const uint64_t guardBytes = uint64_t{plan.tileRows()} * kHidden * 2;
+  if (plan.configuration().simdgroupMma) {
+    b.moe.scratch.expertOutput = zeros(backend, outputBytes + guardBytes, "moe-down-with-guard");
+    std::memset(static_cast<uint8_t *>(b.moe.scratch.expertOutput.contents()) + outputBytes, kCanary, guardBytes);
+  }
   std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
   for (const MetalBuffer *buffer : {&b.moe.scratch.groupedRoutes, &b.moe.scratch.groupedInput})
     std::memset(buffer->contents(), kCanary, buffer->sizeBytes());
@@ -959,6 +965,9 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
       dispatch.bytes[0].data = &chained;
     }
   static_cast<void>(backend.submitCommandAsync(step).wait());
+  if (plan.configuration().simdgroupMma)
+    require(untouched(static_cast<const uint8_t *>(b.moe.scratch.expertOutput.contents()) + outputBytes, guardBytes),
+            label + ": expert down wrote past the last packed row");
   const auto *selected = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
   const auto *routing = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
   const auto *routeRows = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
@@ -986,6 +995,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
                            grid[2] == 1)),
             label + ": " + dispatch.pipelineName + " runs another grid than its live tiles");
     const std::string_view pass = withoutSlices(dispatch.pipelineName);
+    if (grid && plan.configuration().kquantColumns && b.moe.lanes)
+      require(pass.find("_columns_") != std::string_view::npos, label + ": missing verified column kernel");
     gateUpPasses += pass.ends_with("_gate_up") || pass.ends_with("_gate_up_mixed") || chainedGrid;
     downPasses += pass.ends_with("_down") || chainedGrid;
     int8Passes += pass.starts_with("moe_expert_int8_");
@@ -1151,7 +1162,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     require(!std::memcmp(result.output.data(), output, result.output.size() * 2),
             label + ": the output differs from a repeat of the run");
   }
-  if (!twoPasses) return result;
+  // The two-pass reference below uses the MPP tile's accumulation order.
+  if (!twoPasses || plan.configuration().simdgroupMma) return result;
   std::deque<MoeGgufExpertParams> passes;
   const MetalBuffer gate = zeros(backend, b.moe.scratch.expertIntermediate.sizeBytes(), "moe-two-pass-gate");
   // The grouped rows of the steps' tiles, as many as a gather writes into a grouped input.
@@ -1444,7 +1456,50 @@ void sharedOutputScatter(MetalBackend &backend) {
   }
 }
 
-int moe(MetalBackend &backend) {
+// Force every input row to select the same experts, then compare distinct
+// rows in each lane with those rows alone. Both small lanes, or just one,
+// need the column kernel even when their combined count exceeds two.
+void checkPairedColumns(MetalBackend &backend, const Model &m, const Buffers &source) {
+  auto weights = m.weights;
+  weights.router = floatSegment(backend, std::vector<float>(uint64_t{kExperts} * kHidden, 0), kExperts, kHidden);
+  const auto run = [&](uint32_t start, uint32_t a, uint32_t b) {
+    const uint32_t rows = a + b;
+    MoeConfig config{MoeExpertTile::M8};
+    config.simdgroupMma = config.kquantColumns = true;
+    const auto plan = MoE::plan(kShape, rows, config);
+    Buffers buffers;
+    allocate(backend, buffers, plan);
+    auto &io = buffers.moe;
+    const auto slice = [&](const std::vector<float> &values) {
+      const auto first = values.begin() + start * kHidden;
+      return bfloatBuffer(backend, std::vector<float>(first, first + rows * kHidden), "paired-rows");
+    };
+    io.input = slice(source.input);
+    io.residual = slice(source.residual);
+    io.output = zeros(backend, rows * kHidden * 2, "paired-output");
+    const SplashLaneRows layout[] = {{0, a}, {a, b}};
+    io.lanes = b ? 2 : 1;
+    io.laneRows = upload(backend, layout, sizeof(layout), "paired-lanes");
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, io, weights, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto column = columnRoutes(io.scratch, plan, "paired columns");
+    for (uint32_t row = 0; row < rows; ++row)
+      for (uint32_t rank = 0; rank < kTopK; ++rank)
+        require(column[row * kRoutes + rank] == ((row < a ? a : b) <= GGUF_COLUMN_ROWS),
+                "another lane changed the expert kernel");
+    const auto *output = static_cast<const uint16_t *>(io.output.contents());
+    return std::vector<uint16_t>(output, output + rows * kHidden);
+  };
+  for (uint32_t a : {1u, 2u, 3u}) {
+    auto expected = run(0, a, 0);
+    const auto second = run(a, 4 - a, 0);
+    expected.insert(expected.end(), second.begin(), second.end());
+    require(run(0, a, 4 - a) == expected, "paired K-quant output differs from the two serial lanes");
+  }
+}
+
+int moe(MetalBackend &backend, bool packedMma = false) {
   int failures = 0;
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
   Buffers b;
@@ -1454,6 +1509,31 @@ int moe(MetalBackend &backend) {
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
+  if (packedMma) {
+    const Model m = makeModel(backend, kShape, Q4K, true);
+    std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
+    Stats stats;
+    for (const uint32_t rows : {1u, 8u, 17u, 33u}) {
+      MoeConfig config{rows <= 8 ? MoeExpertTile::M8 : MoeExpertTile::M32};
+      config.simdgroupMma = true;
+      runPlan(backend, m, b, MoE::plan(kShape, rows, config), products, stats, "packed MMA rows=" + std::to_string(rows));
+    }
+    if constexpr (kSharedSlices == 1) {
+      checkPairedColumns(backend, m, b);
+      for (const uint32_t rows : {1u, 2u, 8u}) {
+        const SplashLaneRows lane{0, rows};
+        b.moe.lanes = 1;
+        b.moe.laneRows = upload(backend, &lane, sizeof(lane), "verified-column-rows");
+        MoeConfig config{MoeExpertTile::M8};
+        config.simdgroupMma = true;
+        config.kquantColumns = true;
+        runPlan(backend, m, b, MoE::plan(kShape, rows, config), products, stats,
+                "verified K-quant columns rows=" + std::to_string(rows));
+      }
+    }
+    std::cout << "packed Apple7/8 MMA tail guard, intermediates, down and residual: PASS\n";
+    return 0;
+  }
   const MoeShape shape = kShape;
   // A model's prefill on the staged 32-row tiles, whose live-row matmuls
   // (moe_live_rows) differ by chunk, with the router on each float tile: a
@@ -2328,13 +2408,15 @@ int chainedStress(MetalBackend &backend, int iterations) {
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
+    const bool packedMma = argc == 3 && std::string(argv[2]) == "m2-packed";
     const bool chained = argc == 4 && std::string(argv[2]) == "chained-stress";
-    if (argc != 2 && !stress && !chained) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress|chained-stress <iterations>]\n";
+    if (argc != 2 && !stress && !chained && !packedMma) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> [m2-packed | float-stress|chained-stress <iterations>]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
+      if (packedMma) return moe(backend, true);
       if (chained || argc == 2) partialExpertInput(backend);
       if (chained) return chainedStress(backend, std::atoi(argv[3])) ? 1 : 0;
       if (stress) {

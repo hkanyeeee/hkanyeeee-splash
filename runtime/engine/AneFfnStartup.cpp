@@ -180,7 +180,7 @@ ops::AneFfn::Rows rowsOf(const Calibration &record) {
 // none beside two steps.
 bool takeable(const Calibration &record, uint32_t maxAneUnits) {
   const ops::AneFfn::Shares shares{record.aneUnits, record.twoStepUnits};
-  return shares.most() <= maxAneUnits &&
+  return shares.most() <= maxAneUnits && (!record.twoStepUnits || ops::AneFfn::kMaximumRows >= ops::AneFfn::kTwoStepRows) &&
          (!record.aneUnits || (!record.minimumRows && record.twoStepUnits) ||
           (record.minimumRows >= ops::AneFfn::kMinimumRows &&
            record.minimumRows < (record.twoStepUnits ? ops::AneFfn::kTwoStepRows : ops::AneFfn::kMaximumRows + 1)));
@@ -412,15 +412,16 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     // Two steps from the same fit, whatever one step's: the ANE's evaluation
     // of a half beside the mixer of the other (ane_ffn::twoSteps), against
     // the GPU alone's whole layer.
-    const ane_ffn::Model pipelined = ane_ffn::twoSteps(fitted, timings);
-    const std::optional<uint32_t> two = ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two)
+    const bool fitsTwo = ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two);
+    const auto pipelined = fitsTwo ? ane_ffn::twoSteps(fitted, timings) : fitted;
+    const std::optional<uint32_t> two = fitsTwo
                                             ? choice(pipelined, timings.gpuAlone + timings.mixer)
                                             : std::nullopt;
     if (!first && !two)
       return noGain("no Neural Engine split beats its " + fixed(timings.gpuAlone) + layer + " by enough");
     // One step's units name the program, two steps' where one step's fit
     // chooses none: its one-step functions then serve where their chunks gain.
-    const uint32_t units = first.value_or(*two);
+    const uint32_t units = first ? *first : *two;
     // One program serves both kinds of command (ops::AneFfn::programRows),
     // its one-step functions timed on it before its split is made.
     const auto sharesAt = [&](uint32_t aneUnits) {

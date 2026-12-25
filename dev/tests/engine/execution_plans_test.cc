@@ -1,6 +1,7 @@
 #include "TestChecks.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
+#include "ops/Sampling.hpp"
 #include "TestFamilies.hpp"
 
 #include <algorithm>
@@ -100,7 +101,7 @@ void baselinePlans() {
       require(plans.gateUpWorkspace(gateUp(matrix), kMaximumDecodeTileRows) == gateBound &&
                   gateBound == uint64_t{kMaximumDecodeTileRows} * matrix.outputSize * 2,
               "gate/up workspace disagrees with the baseline's gate pass");
-      for (uint32_t rows : {1U, 17U, 2048U})
+      for (uint32_t rows : {1U, 17U, SPLASH_PREFILL_TOKEN_BUDGET})
         for (auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual,
                               LinearEpilogue::UpWithGate}) {
           const LinearWorkload w{matrix, rows, epilogue};
@@ -111,7 +112,7 @@ void baselinePlans() {
     }
     for (const auto &[queryHeads, kvLayout] : attentionShapes) {
       const auto chunk = plans.sequenceAttentionWorkspace(queryHeads, kvLayout);
-      for (uint32_t rows = 1; rows <= 2048; ++rows)
+      for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
         for (const uint32_t history : {0U, 32768U, 1'000'000U}) {
           const std::array sequence{sequenceOf(history, rows)};
           covers(chunk, plans.attention(sequence, queryHeads, kvLayout, chunk).workspace(), 1, attentionFields);
@@ -142,7 +143,7 @@ void baselinePlans() {
     for (auto shape : moeShapes) {
       // A bound holds the plan of every step up to its rows: a decode step's
       // and a prompt chunk's.
-      for (const uint32_t most : {kStepRows, 2048U}) {
+      for (const uint32_t most : {kStepRows, SPLASH_PREFILL_TOKEN_BUDGET}) {
         const auto bound = plans.moeWorkspace(shape, kRouterFormat, most, StepKind::Prefill);
         for (uint32_t rows = 1; rows <= most; ++rows)
           covers(bound, plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).workspace(), 1, kMoeWorkspaceFields);
@@ -187,7 +188,7 @@ void int8ActivationsSetting() {
             "the int8-activation setting did not reach the plans' Linear, or moved the device's row");
     const bool int8 = family >= 10;
     const auto tile = [&](const ExecutionPlans &plans) {
-      return plans.linear().plan(af4, 2048, LinearEpilogue::Residual).configuration().tile;
+      return plans.linear().plan(af4, SPLASH_PREFILL_TOKEN_BUDGET, LinearEpilogue::Residual).configuration().tile;
     };
     require(tile(on) == (int8 ? LinearTile::GgufPrefillInt8 : LinearTile::GgufPrefill) &&
                 tile(off) == LinearTile::GgufPrefill,
@@ -217,10 +218,10 @@ void draftPlans() {
       const ExecutionPlans plans(device(family), setting);
       const Linear &draft = plans.draftLinear(), &target = plans.linear();
       require(draft.int8Activations() == Int8Activations::Off, "a draft's plans took int8 activations");
-      for (uint32_t rows : {1U, 64U, 2048U}) {
+      for (uint32_t rows : {1U, 64U, SPLASH_PREFILL_TOKEN_BUDGET}) {
         const LinearConfig own = draft.plan(context, rows, LinearEpilogue::None).configuration(),
                            targets = target.plan(context, rows, LinearEpilogue::None).configuration();
-        const bool int8 = family >= 10 && setting == Int8Activations::On && rows == 2048;
+        const bool int8 = family >= 10 && setting == Int8Activations::On && rows == SPLASH_PREFILL_TOKEN_BUDGET;
         require((targets.tile == LinearTile::GgufPrefillInt8) == int8 &&
                     own == (int8 ? LinearConfig{.tile = LinearTile::GgufPrefill} : targets),
                 "a draft's prefill chunk took the int8 prefill tile or left the target's bf16 plan");
@@ -297,8 +298,9 @@ void ggufMoePlans() {
     for (const auto [routerFormat, first] :
          {std::pair{uint32_t{GGUF_FMT_BF16}, 321U}, std::pair{QuantizedSegment::kFloat32, 449U},
           std::pair{uint32_t{GGUF_FMT_AF8G64}, 705U}}) {
-      const MoeWorkspace bound = plans.moeWorkspace(shape, routerFormat, 2048, StepKind::Prefill);
-      for (uint32_t rows : {1U, 8U, 17U, 32U, 33U, 100U, 256U, 257U, 320U, 321U, 448U, 449U, 704U, 705U, 2048U}) {
+      const MoeWorkspace bound = plans.moeWorkspace(shape, routerFormat, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill);
+      for (uint32_t rows : {1U, 8U, 17U, 32U, 33U, 100U, 256U, 257U, 320U, 321U, 448U, 449U, 704U, 705U, SPLASH_PREFILL_TOKEN_BUDGET}) {
+        if (rows > SPLASH_PREFILL_TOKEN_BUDGET) continue;
         const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Prefill);
         const FloatTile router = family != 9 && rows >= first ? FloatTile::NeuralAccelerator : FloatTile::Simdgroup;
         require(plan.tileRows() == (rows <= 32 ? 8U : 32U) && plan.configuration().ggufRouterTile == router,
@@ -309,11 +311,11 @@ void ggufMoePlans() {
     // The prefill bound is the bound of the device's plans: from 33 rows
     // their 32-row tiles (26624 grouped rows at 2048 rows).
     MoeWorkspace devicePlans;
-    for (uint32_t rows = 1; rows <= 2048; ++rows) {
+    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
       const MoeWorkspace workspace = plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).workspace();
       for (const auto field : kMoeWorkspaceFields) devicePlans.*field = std::max(devicePlans.*field, workspace.*field);
     }
-    require(plans.moeWorkspace(shape, kRouterFormat, 2048, StepKind::Prefill) == devicePlans,
+    require(plans.moeWorkspace(shape, kRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill) == devicePlans,
             "GGUF MoE prefill bound is not the bound of the device's plans");
   }
   // The M5 Pro (Apple10, 16 to 31 cores) runs a prefill chunk whose routes
@@ -339,13 +341,15 @@ void ggufMoePlans() {
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
     const bool pro = family == 10 && cores >= 16 && cores < 32, sixtyFour = pro && cores >= 20;
-    for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
+    for (const uint32_t rows : {33U, 1024U, 2047U, 2048U}) {
+      if (rows > SPLASH_PREFILL_TOKEN_BUDGET) continue;
       for (const auto &[block, wide] : {std::pair{shape, sixtyFour && rows == 2048},
                                         {eightOf128, (sixtyFour && rows >= 1024) || (pro && rows == 2048)}})
         require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == (wide ? 64U : 32U),
                 "GGUF MoE prefill plan of " + std::to_string(block.experts) + " experts on Apple" +
                     std::to_string(family) + ", " + std::to_string(cores) + " cores, at " + std::to_string(rows) +
                     " rows left its tiles");
+    }
     for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
       require(plans.moe(flint, kRouterFormat, rows, StepKind::Prefill).tileRows() <= 32,
               "Flint's MoE prefill plan on Apple" + std::to_string(family) + ", " + std::to_string(cores) +
@@ -354,12 +358,12 @@ void ggufMoePlans() {
       for (uint32_t lanes = 1; lanes <= 4; ++lanes)
         require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode).tileRows() <= 32,
                 "a GGUF MoE decode plan runs 64-row tiles");
-      const MoePlan widest = plans.moe(block, kRouterFormat, 2048, StepKind::Prefill);
-      covers(plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill), widest.workspace(), 1,
+      const MoePlan widest = plans.moe(block, kRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill);
+      covers(plans.moeWorkspace(block, kRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill), widest.workspace(), 1,
              kMoeWorkspaceFields);
     }
   }
-  rejects([&] { (void)MoE::plan(flint, 2048, MoeConfig{MoeExpertTile::M64}); },
+  rejects([&] { (void)MoE::plan(flint, SPLASH_PREFILL_TOKEN_BUDGET, MoeConfig{MoeExpertTile::M64}); },
           "no 64-row passes for two shared slices", "a MoE plan of two shared slices on 64-row tiles was accepted");
 }
 
@@ -527,6 +531,58 @@ void invalidLookupsAndContextEdges() {
   rejects([&] { (void)lanesAfter(edge); }, "context_out_of_range",
           "decode rows past the physical context were accepted");
 }
+// Qwen3.6-35B-A3B on a family-8, 30-core device. Exercise the same
+// factories the target uses, with synthetic capabilities and no Metal device.
+void m2Plans() {
+  for (uint32_t family : {7u, 8u, 9u, 10u, 11u}) {
+    DeviceCapabilities device;
+    device.appleGpuFamily = family;
+    device.gpuCoreCount = 30;
+    const ExecutionPlans plans(device, Int8Activations::Off);
+    const bool legacy = family <= 8;
+    const uint32_t threads = Sampling::vocabularyThreads(device.gpuClass());
+    require(threads == (legacy ? 512u : 1024u), "sampled vocabulary threadgroup width");
+    require(SPLASH_TARGET_VOCABULARY_RANGES / (threads / 32) == (legacy ? 16u : 8u),
+            "sampled draw must cover every vocabulary range");
+    const Linear &linear = plans.linear();
+    for (uint32_t rows : {1u, 8u, 9u, 16u, 17u, 24u, 32u, 33u, 64u, 512u}) {
+      const LinearPlan projection = linear.plan({{6144, 2048}, rows});
+      const LinearConfig config = projection.configuration();
+      require(!config.decodeInt8 && config.tile != LinearTile::GgufPrefillInt8, "BF16 activations");
+      if (legacy && rows <= 32) {
+        require(config.tile == LinearTile::GgufRegister && projection.input() == LinearInput::Table16F &&
+                    projection.scratchSize().input == uint64_t{2048} * projection.storageRows() * sizeof(float),
+                "Apple7/8 register projection must hold a whole FP32 activation table");
+      }
+      require(config.mmaPrefill == (legacy && rows > 32), "Apple7/8 32-row prefill crossover");
+      ProjectionShape rotated{.outputSize = 6144, .inputSize = 2048, .rotated = true};
+      require(linear.scratchSize(rotated, rows).rotated >= uint64_t{2048} * projection.storageRows() * 2,
+              "rotation scratch does not cover the selected projection's storage rows");
+      require(plans.moe(routedShape, kRouterFormat, rows, StepKind::Prefill).configuration().simdgroupMma == legacy,
+              "Qwen3.6 experts must use the device tile");
+    }
+    for (uint32_t rows : {33u, 48u, 49u, 64u, 65u, 96u, 97u, 128u}) {
+      const auto decode = plans.decodeLinear().plan({{16640, 2048}, rows});
+      const bool wholeTiles = (rows > 48 && rows <= 64) || rows > 96;
+      require(decode.configuration().mmaPrefill == (legacy && wholeTiles) &&
+                  decode.storageRows() <= stagedTileRows(rows),
+              "decode projection exceeds its row group or missed a whole MMA tile");
+    }
+    auto layout = attentionShapes[1].layout;
+    layout.format = kv::Format::BFloat16;
+    const auto attention = plans.attention(std::array{sequenceOf(4096, 32)}, 16, layout,
+                                           plans.sequenceAttentionWorkspace(16, layout));
+    require(attention.splitPipeline() == (legacy ? "attention_bf16_split_sgf_kv2_g8" : "attention_bf16_split_kv2_g8"),
+            "Qwen3.6 BF16 attention dispatch");
+    if (legacy) {
+      const auto classes = plans.prefillRowClasses(std::pair{routedShape, kRouterFormat});
+      for (uint32_t first : {1u, 9u, 17u, 25u, 33u})
+        require(std::ranges::find(classes, first) != classes.end(), "a short prefill class is missing from warmup");
+    }
+  }
+  std::cout << "PASS Apple7/8 projection, FP32 table bytes, short warmup, BF16 attention and MoE selection; Apple9-11 guards\n";
+
+}
 
 // A draft's gate and up, af4g64 planes (DraftCheckpoint), run as one pair
 // over its block's rows, 8 a lane, on the tile their format takes, which the
@@ -583,7 +639,7 @@ void draftGateUpScratch() {
 // The start's precision line (activationsDescription) names, of each family
 // the goldens know on Apple9, Apple10 and Apple11 rows, only what its plans
 // select: no projection path before a plan took one; the prefill clause once
-// its attention input's 2048-row chunk took the int8 prefill tile in af4g64,
+// its attention input's full prefill chunk took the int8 prefill tile in af4g64,
 // as Apple10 and Apple11 do; INT8 queries where its own attention, paged or
 // relative over its pages, scores them in a chunk of 8 or 64 rows after
 // 128K tokens: never for a block-sparse target, nor over BF16 pages, nor on
@@ -651,20 +707,22 @@ void precisionLineNamesWhatThePlansSelect() {
                              BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, model.packedFullWidth,
                                                                     model.hiddenSize, {}, {}, {})}});
         const bool tile =
-            plans.linear().plan(af4, 2048, LinearEpilogue::None).configuration().tile == LinearTile::GgufPrefillInt8;
-        static_cast<void>(off.linear().plan(af4, 2048, LinearEpilogue::None));
+            plans.linear().plan(af4, SPLASH_PREFILL_TOKEN_BUDGET, LinearEpilogue::None).configuration().tile == LinearTile::GgufPrefillInt8;
+        static_cast<void>(off.linear().plan(af4, SPLASH_PREFILL_TOKEN_BUDGET, LinearEpilogue::None));
         const std::string after = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
         require(tile == (family >= 10) && names(after, "prefill chunks of more than 64 rows") == tile &&
                     !names(after, "PQ2_0") && off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
-                where + "the precision line's prefill clause is not the 2048-row plan's tile: " + after);
+                where + "the precision line's prefill clause is not the full prefill chunk's tile: " + after);
       }
     });
   }
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
+    m2Plans();
+    if (argc == 2 && std::string_view(argv[1]) == "--m2") return 0;
     baselinePlans();
     int8ActivationsSetting();
     precisionLineNamesWhatThePlansSelect();

@@ -15,9 +15,9 @@
 // thread of the first HeadDim / 2 a pair of the row's elements, whole
 // simdgroups a 64-element span, from `pairs`, which holds every thread's
 // element. `writes` is the threadgroup's, which every thread reaches.
-template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, bool Table>
+template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, bool Table, class Element>
 inline void splash_attention_output_row(bfloat value, device const bfloat *packed_qkv, device bfloat *hidden,
-                                        device bfloat *table, device float *sums, ulong packed, ulong output,
+                                        device Element *table, device float *sums, ulong packed, ulong output,
                                         uint query_head, uint dimension, bool writes, threadgroup bfloat *pairs) {
   constexpr uint Width = QHeads * HeadDim;
   static_assert(HeadDim % 64 == 0, "a head's elements fill whole simdgroups of pairs");
@@ -36,7 +36,7 @@ inline void splash_attention_output_row(bfloat value, device const bfloat *packe
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (writes && dimension < HeadDim / 2) {
       const uint first = query_head * HeadDim + 2 * dimension;
-      gguf_sg::Table16::write(table + output / 8 * Width * 8,
+      gguf_sg::Table16Of<Element>::write(table + output / 8 * Width * 8,
                               sums + output / 8 * gguf_sg::Table16::sums_per_tile(Width), Width, first / 64,
                               output % 8, dimension % 32, pairs[2 * dimension], pairs[2 * dimension + 1]);
     }

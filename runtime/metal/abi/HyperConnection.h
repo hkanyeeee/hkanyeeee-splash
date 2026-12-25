@@ -38,6 +38,7 @@ inline constexpr bool hyper_connection_norm_compiled(uint32_t hidden) {
 // their threadgroups takes. An injecting mix of theirs binds a row's parts of
 // its injection dots, fp32 [rows][streams][streams], and a counter for each
 // group of rows (uint32, zero before and after).
+#define HYPER_CONNECTION_NORM_QUARTER_THREADS (HYPER_CONNECTION_MAXIMUM_STREAMS * HYPER_CONNECTION_ROW_THREADS)
 #define HYPER_CONNECTION_NORM_STREAM_ROWS 64u
 #define HYPER_CONNECTION_NORM_GROUP_ROWS 2u
 

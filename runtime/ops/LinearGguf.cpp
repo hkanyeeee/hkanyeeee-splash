@@ -29,12 +29,12 @@ static_assert(QUANT_TILE_ROWS % GGUF_TILE_COLUMNS == 0, "an int8 prefill column 
 
 // A staged decode kernel of a format at `rows` rows: gguf_decode_<format>_m<rows>_<suffix>, in int8 activations
 // (LinearConfig::decodeInt8) gguf_decode_int8_<format>_m<rows>_<suffix>.
-std::string decodeKernel(bool int8, const char *format, uint32_t rows, std::string_view suffix) {
-  return std::string(int8 ? "gguf_decode_int8_" : "gguf_decode_") + format + "_m" + std::to_string(rows) + "_" +
+std::string decodeKernel(bool int8, const char *format, uint32_t rows, std::string_view suffix, bool mma = false) {
+  return std::string(mma ? "gguf_decode_mma_" : int8 ? "gguf_decode_int8_" : "gguf_decode_") + format + "_m" + std::to_string(rows) + "_" +
          std::string(suffix);
 }
-std::string prefillKernel(const char *format, char epilogue) {
-  return std::string("gguf_prefill_") + format + "_" + epilogue;
+std::string prefillKernel(const char *format, char epilogue, bool mma = false) {
+  return std::string(mma ? "gguf_prefill_mma_" : "gguf_prefill_") + format + "_" + epilogue;
 }
 
 // The projection is the plan's matrix, and each of its segments (which tile
@@ -246,6 +246,7 @@ uint32_t LinearPlan::storageRows() const noexcept {
   if (config_.tile == LinearTile::GgufColumn) return workload_.rows;
   if (config_.tile == LinearTile::GgufMatrix) return matrixStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
+  if (config_.tile == LinearTile::GgufPrefill && config_.mmaPrefill) return mmaPrefillStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8)
     return (workload_.rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   return stagedStorageRows(workload_.rows, config_.sixteenRows, config_.decodeInt8);
@@ -282,7 +283,7 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   // lane.
   if (config_.tile == LinearTile::GgufRegister) {
     const uint64_t rows = storageRows();
-    return {tableBytes(k, rows), tableSumsBytes(LinearInput::Table16, k, rows),
+    return {tableBytes(k, rows, config_.fp32Table ? LinearInput::Table16F : LinearInput::Table16), tableSumsBytes(LinearInput::Table16, k, rows),
             config_.splits > 1 ? config_.splits * rows * n * sizeof(float) : 0,
             config_.splits > 1 ? uint64_t{n / GGUF_TILE_COLUMNS} * sizeof(uint32_t) : 0};
   }
@@ -445,7 +446,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
             throw std::invalid_argument("the int8 tiles take segments of one format, whole blocks of it per split");
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    graph.add(kernelInstance(decodeKernel(config.decodeInt8, s.name(), height, std::string_view(&epilogue, 1)),
+    graph.add(kernelInstance(decodeKernel(config.decodeInt8, s.name(), height, std::string_view(&epilogue, 1), calibration_.simdgroupMma),
                              plan.destination()),
               {b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
               GgufDecodeParams{k, splits, n, s.columnOffset, config.spread},
@@ -466,9 +467,9 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
       graph.specialize(std::array<uint32_t, 4>{0, 0, 0, groups});
       return;
     }
-    graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params, tileGrid(segmentColumns(p)),
+    graph.add(std::string(calibration_.simdgroupMma ? "gguf_decode_mma_fused_m" : "gguf_decode_fused_m") + std::to_string(height), std::move(bindings), params, tileGrid(segmentColumns(p)),
               {GGUF_STAGED_THREADS, 1, 1});
-    specializeFormats(graph, order);
+    if (!calibration_.simdgroupMma) specializeFormats(graph, order);
   };
   if (config.oneGateUpPass) {
     const auto [g, u] = onePassTensors(p, *gate);
@@ -514,8 +515,9 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
   const LinearWorkload w = plan.workload();
   const auto [n, k] = w.matrix;
   const char epilogue = epilogueSuffix(w.epilogue);
-  const uint32_t rowTiles = plan.storageRows() / GGUF_PREFILL_ROWS;
-  if (w.epilogue == LinearEpilogue::None && !p.planeInputs()) {
+  const bool mma = calibration_.simdgroupMma;
+  const uint32_t rowTiles = mma ? (w.rows + 63) / 64 : plan.storageRows() / GGUF_PREFILL_ROWS;
+  if (!mma && w.epilogue == LinearEpilogue::None && !p.planeInputs()) {
     const std::vector<QuantizedSegment> &segments = p.blocks().segments;
     std::vector<uint32_t> formats;
     for (const QuantizedSegment &s : segments)
@@ -554,7 +556,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
       throw std::invalid_argument("hyper-connection mix takes a single quantized segment of whole rows");
     const QuantizedSegment &s = segments.front();
     // A threadgroup's 64 columns are 16 hidden columns of each stream.
-    graph.add("gguf_prefill_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
+    graph.add(mma ? "gguf_prefill_mma_u" : "gguf_prefill_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
               GgufColumnParams{w.rows, k, n, s.columnOffset, s.formatId, 1}, {rowTiles, n / GGUF_TILE_COLUMNS, 1},
               {GGUF_PREFILL_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
@@ -566,10 +568,11 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     const GgufPrefillParams params{k, w.rows, n, s.columnOffset};
     const metal::DispatchSize groups{rowTiles, s.outputSize / GGUF_TILE_COLUMNS, 1};
     if (p.planeInputs())
-      graph.add(leadingInputsInstance(prefillKernel(s.name(), epilogue)), std::move(bindings),
+      graph.add(leadingInputsInstance(prefillKernel(s.name(), epilogue, mma)), std::move(bindings),
                 GgufPrefillLeadingParams{params, p.planeInputs()}, groups, {GGUF_PREFILL_THREADS, 1, 1});
     else
-      graph.add(prefillKernel(s.name(), epilogue), std::move(bindings), params, groups, {GGUF_PREFILL_THREADS, 1, 1});
+      graph.add(kernelInstance(prefillKernel(s.name(), epilogue, mma), plan.destination()), std::move(bindings),
+                params, groups, {GGUF_PREFILL_THREADS, 1, 1});
   }
 }
 
@@ -626,14 +629,14 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
                                       std::to_string(config.splits) + " splits of " + s.name() + " weights of " +
                                       std::to_string(s.inputSize) + " inputs");
       }
-  if (b.prepared.layout != LinearInput::Table16 || !b.prepared.source.sameView(b.input))
-    graph.add("decode_linear_gguf_prepare", {b.input, b.scratch.input, b.scratch.sums}, k,
+  if (b.prepared.layout != (config.fp32Table ? LinearInput::Table16F : LinearInput::Table16) || !b.prepared.source.sameView(b.input))
+    graph.add(config.fp32Table ? "decode_linear_gguf_prepare_f" : "decode_linear_gguf_prepare", {b.input, b.scratch.input, b.scratch.sums}, k,
               {k / 32, lanes, 1}, {128, 1, 1});
   const std::string suffix = "_l" + std::to_string(lanes);
   const auto [partials, counters] = splitScratch(b, config.splits);
   // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
   // tensors run each tensor's own fp32 dispatch.
-  if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
+  if (!config.fp32Table && segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
     std::vector<const QuantizedSegment *> order;
     for (const QuantizedSegment &s : segments) order.push_back(&s);
     std::vector<metal::MetalBuffer> bindings{b.scratch.input, b.scratch.sums};
@@ -645,7 +648,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    graph.add(kernelInstance(std::string("gguf_decode_sg_") + s.name() + suffix + "_" + epilogue, plan.destination()),
+    graph.add(kernelInstance(std::string(config.fp32Table ? "gguf_decode_sgf_" : "gguf_decode_sg_") + s.name() + suffix + "_" + epilogue, plan.destination()),
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
               GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
               {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});

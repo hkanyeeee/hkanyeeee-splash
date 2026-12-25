@@ -283,6 +283,43 @@ void run(MetalBackend &backend, const DraftSelector &selector, const Fixture &f,
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 }
 
+// A lane keeps its own top-16 even if another lane requires a wider head.
+// The highest score in the gap must reach only the wider lane. The last
+// token remains available to both, including through a compact head.
+void mixedVocabularies(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 1003;
+  constexpr DraftVocabulary narrow{257, 960};
+  const DraftSelector selector(vocabulary);
+  const std::array<DraftTreeLane, 2> trees{{{1, kBlock - 1, 0, 1}, {1, kBlock - 1, 0, 1}}};
+  Random random(471);
+  for (const DraftVocabulary head : {DraftVocabulary{}, DraftVocabulary{512, 960}}) {
+    Fixture f = makeFixture(backend, vocabulary, 2, random, std::array{Pattern::Uniform}, 0.1F, head, 3);
+    for (uint32_t row = 0; row < 2 * kRows; ++row) {
+      float *data = static_cast<float *>(f.logits.contents()) + row * f.stride;
+      std::fill_n(data, head.columns(vocabulary), 0.0F);
+      data[narrow.leading] = 3.0F;
+      data[head.columns(vocabulary) - 1] = 2.0F;
+      data[narrow.leading - 1] = 1.0F;
+    }
+    for (const uint32_t shards : {2U, kMostShards})
+      for (const auto &choices : {std::array{narrow, head}, std::array{head, narrow}}) {
+        CommandGraph graph;
+        selector.add(graph, f.buffers, f.codebooks, head, f.stride, trees, shards, 0.0F, choices);
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        for (uint32_t lane = 0; lane < 2; ++lane)
+          for (uint32_t position = 0; position < kPositions; ++position) {
+            const auto *ids = f.candidates(lane) + position * kCandidates;
+            const uint32_t first = choices[lane] == narrow ? 0 : 1;
+            require((!first || ids[0] == narrow.leading) && ids[first] == vocabulary - 1 &&
+                        ids[first + 1] == narrow.leading - 1,
+                    "a lane's candidates changed with a wider head");
+            for (uint32_t rank = first + 2; rank < kCandidates; ++rank)
+              require(ids[rank] == rank - first - 2, "a lane's candidate tie order changed");
+          }
+      }
+  }
+}
+
 // A lane's candidates as the selector scored them: their ids, each one's
 // fp32 score after each predecessor (unary plus edge, as the kernel adds
 // them, softcapped at `softcap` where it is not 0), its probability in
@@ -1626,6 +1663,7 @@ int main(int argc, char **argv) {
     invalidRequests(backend);
     bufferExtents(backend);
     shardLaw();
+    mixedVocabularies(backend);
     for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
       chainCase(backend, 248320, lanes, kShards);
     // Every shard count, over rows of many chunks a shard, of fewer columns

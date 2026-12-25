@@ -57,6 +57,9 @@ public:
   // followed the match's occurrence, at most as far as the latest token.
   // Empty without a match.
   [[nodiscard]] std::span<const uint32_t> proposals(uint32_t count) const noexcept;
+  // The shortest period of the last window tokens, aligned to continue
+  // after the anchor. Require a match and at least three complete repeats.
+  [[nodiscard]] std::span<const uint32_t> repeatingSuffix(uint32_t window) const noexcept;
 
 private:
   static constexpr uint32_t kNone = UINT32_MAX;
