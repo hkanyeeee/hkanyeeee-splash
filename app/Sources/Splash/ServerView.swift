@@ -4,20 +4,16 @@ import UniformTypeIdentifiers
 /// The width of the Server screen's column.
 private let column: CGFloat = 640
 
-/// The Server screen, where the window opens: the models on this Mac to pick from, how they
-/// start, the suggested ones this Mac can run to download, and, under them all, what runs with
-/// Start, Stop and Switch. Models start and change here, from the menu bar's panel
-/// (`MenuBarPanel`) and from the composer (`EngineSlot`), with the same launch options and by the
-/// same rule (`AppState.canStart`).
+/// The models on this Mac, how they start, the suggested ones to download, and what runs.
 struct ServerView: View {
     @Environment(AppState.self) private var state
-    @State private var customModel = false
+    @State private var download: DownloadTarget?
     /// For pictures of the screen: the launch options' Advanced group and the request log open.
     var advanced = false
 
     var body: some View {
         GroupedPage(column: column) {
-            ServerSections(advanced: advanced, customModel: $customModel)
+            ServerSections(advanced: advanced, download: $download)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !state.installed.isEmpty || state.server.running {
@@ -29,25 +25,23 @@ struct ServerView: View {
             }
         }
         .onAppear { state.refresh() }
-        .sheet(isPresented: $customModel) { CustomModelSheet() }
+        .sheet(item: $download) { DownloadSheet(target: $0) }
     }
 }
 
-/// The Server screen's sections, in the hierarchy of its page (`GroupedPage`), where they change
-/// shape as one: rows and sections fade in and out as the models, downloads and options change, the
-/// rows after them moving along; as the server's stage changes too, as the rest of the window does
-/// (`MainView`).
+/// The sections change shape as one: rows fade in and out, and the rows after them move along.
 private struct ServerSections: View {
     @Environment(AppState.self) private var state
     let advanced: Bool
-    /// Whether the sheet for another model from Hugging Face shows.
-    @Binding var customModel: Bool
+    @Binding var download: DownloadTarget?
 
     var body: some View {
         let suggestions = state.catalog.suggestions(memory: Catalog.memory)
         let installedNames = Set(state.installed.map { state.catalog.name(of: $0.id) })
-        let available = suggestions.filter {
-            !installedNames.contains($0.name) && $0.id != state.installer.model && $0.id != state.arriving
+        let incomplete = state.incomplete
+        let available = suggestions.filter { variant in
+            !installedNames.contains(variant.name) && variant.id != state.installer.model && variant.id != state.arriving
+                && !incomplete.contains { $0.id == variant.id }
         }
         let first = state.installed.isEmpty
         let failed = if case .failed = state.server.phase { true } else { false }
@@ -56,10 +50,11 @@ private struct ServerSections: View {
             if state.server.phase == .ready {
                 ActivitySection(advanced: advanced)
             }
-            // A model its check for updates is giving its tower says so in the download's row.
+            // A model its check for updates is giving its tower or draft says so in the download's row.
             let awaitingVision = state.awaitingVision.filter { $0.id != state.installer.model }
+            let awaitingDraft = state.awaitingDraft.filter { $0.id != state.installer.model }
             if first || failed || warming || state.installer.failure != nil || state.installer.finished != nil
-                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty {
+                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty {
                 GroupedSection {
                     if let problem = state.keyProblem {
                         NoticeRow(title: "Splash can’t use its API key",
@@ -67,9 +62,7 @@ private struct ServerSections: View {
                                   action: ("Try Again", state.retryKey))
                     }
                     if case .failed(let message) = state.server.phase, let model = state.server.model {
-                        // What its failure says would help: a start that would fit, or, for files on
-                        // this Mac Splash can't serve, the start without the projector or draft
-                        // chosen for them, else taking them off the list.
+                        // Offers what its failure says would help.
                         NoticeRow(title: "\(state.displayName(of: model)) ran into a problem", message: message,
                                   log: .server, dismiss: state.server.dismissFailure,
                                   action: state.server.remedy.map { remedy in (remedy.title, { state.retry(model, with: remedy) }) })
@@ -80,15 +73,21 @@ private struct ServerSections: View {
                         switch state.installer.work {
                         case .download:
                             NoticeRow(title: "\(name) couldn’t download", message: failure.message, log: .downloads,
-                                      dismiss: state.installer.dismissFailure,
+                                      dismiss: state.installer.dismiss,
                                       action: ("Download Again", { state.download(failure.model) }))
+                        case .component(let kind, let model):
+                            NoticeRow(title: "Couldn’t download \(failure.model) for \(state.displayName(of: model))",
+                                      message: failure.message, log: .downloads, dismiss: state.installer.dismiss,
+                                      action: state.isInstalled(model) ? ("Download Again", {
+                                          state.downloadComponent(kind, repo: failure.model, for: model)
+                                      }) : nil)
                         case .check:
                             NoticeRow(title: "Splash couldn’t check \(name) for updates", message: failure.message,
-                                      log: .downloads, dismiss: state.installer.dismissFailure,
+                                      log: .downloads, dismiss: state.installer.dismiss,
                                       action: ("Check Again", { state.checkForUpdates(failure.model) }))
                         case .removal:
                             NoticeRow(title: "Splash couldn’t delete \(name)", message: failure.message, log: .downloads,
-                                      dismiss: state.installer.dismissFailure)
+                                      dismiss: state.installer.dismiss)
                         }
                     }
                     if let finished = state.installer.finished {
@@ -96,26 +95,41 @@ private struct ServerSections: View {
                     }
                     ForEach(awaitingVision) { model in
                         // One download at a time, and the model that runs is updated once stopped.
-                        let serving = state.serving(model.id)
+                        let serving = state.serving(model.id), update = serving ? "Stop it, then update" : "Update"
+                        // Whether these towers read the one an earlier release refused shows once it is inspected.
                         NoticeRow(quietSymbol: "photo", title: "\(state.displayName(of: model.id)) is installed text only",
-                                  message: "Splash serves its images now. \(serving ? "Stop it, then update" : "Update") it to add its vision tower.",
+                                  message: model.refusedTowerSources == nil
+                                      ? "Splash serves its images now. \(update) it to add its vision tower."
+                                      : "Splash reads more vision towers now. \(update) it to check whether it can serve images.",
+                                  action: serving || !state.ready || state.installer.running
+                                      ? nil : ("Update", { state.checkForUpdates(model.id) }))
+                    }
+                    ForEach(awaitingDraft) { model in
+                        let serving = state.serving(model.id)
+                        NoticeRow(quietSymbol: "hare", title: "\(state.displayName(of: model.id)) uses an older draft",
+                                  message: "Splash has a new draft for it that accepts more tokens a step. \(serving ? "Stop it, then update" : "Update") it to download the draft.",
                                   action: serving || !state.ready || state.installer.running
                                       ? nil : ("Update", { state.checkForUpdates(model.id) }))
                     }
                     if state.installer.running { DownloadRow() }
                 } header: {
-                    if first { welcome }
+                    if first && state.findingCachedModels { findingModels }
                 }
             }
-            if !first {
+            if !first || !incomplete.isEmpty {
                 GroupedSection {
-                    ForEach(state.installed) { ModelRow(model: $0) }
+                    ForEach(state.installed) { model in
+                        ModelRow(model: model) { download = .component($0, model: model.id) }
+                    }
+                    ForEach(incomplete) { IncompleteRow(model: $0) }
                 } header: {
                     SectionTitle(text: "Models on This Mac")
                 } footer: {
-                    otherModels
+                    if !first { otherModels }
                 }
-                LaunchOptions(advanced: advanced)
+            }
+            if !first {
+                LaunchOptions(advanced: advanced, expanded: advanced ? Set(LaunchOption.Section.allCases) : [])
             }
             GroupedSection {
                 ForEach(available, id: \.id) { variant in
@@ -125,14 +139,14 @@ private struct ServerSections: View {
             } header: {
                 if !available.isEmpty { SectionTitle(text: "Available to Download") }
             } footer: {
-                if suggestions.isEmpty, let minimum = state.catalog.minimumMemory {
-                    Text("The suggested models need a Mac with at least \(minimum) GB of memory; this one has \(Catalog.memory) GB.")
+                if !state.catalog.suggestsForThisMac, let minimum = state.catalog.minimumMemory {
+                    Text("The models Splash suggests need at least \(minimum) GB of memory, and this Mac has \(Catalog.memory) GB. A smaller model may still run here: download one by its Hugging Face ID, or add model files from this Mac.")
                 }
                 if first { otherModels }
             }
         }
         .transition(Motion.comingAndGoing)
-        .animation(Motion.settle, value: Layout(installed: state.installed.map(\.id), downloading: state.installer.running,
+        .animation(Motion.settle, value: Layout(installed: (state.installed + incomplete).map(\.id), downloading: state.installer.running,
                                                 warming: warming, failure: state.installer.failure?.message,
                                                 finished: state.installer.finished != nil,
                                                 keyProblem: state.keyProblem, finding: state.findingCachedModels,
@@ -140,10 +154,7 @@ private struct ServerSections: View {
         .animation(Motion.settle, value: state.server.stage)
     }
 
-    /// What the screen holds besides the server's stage: the models, a download, a start's warm-up,
-    /// a problem or what a check or a deletion did, and the launch options, those the family of the
-    /// model picked uses; the model picked is not in it, so that picking one of the same family is
-    /// immediate.
+    /// Not the model picked, so that picking one of the same family is immediate.
     private struct Layout: Equatable {
         var installed: [String]
         var downloading: Bool
@@ -159,9 +170,12 @@ private struct ServerSections: View {
     /// Ways to models the list doesn't offer: one from Hugging Face by its ID, or files on this Mac.
     private var otherModels: some View {
         HStack(spacing: 4) {
-            Button("Download Another Model…") { customModel = true }
+            // "Another" only beside the suggested models.
+            Button(state.catalog.suggestsForThisMac ? "Download Another Model…" : "Download a Model…") {
+                download = .model
+            }
                 .disabled(state.installer.running || !state.ready)
-            Button("Add Model from This Mac…", action: addLocal)
+            Button("Add Local Model…", action: addLocal)
                 .disabled(!state.ready)
         }
         .buttonStyle(.hover)
@@ -181,35 +195,22 @@ private struct ServerSections: View {
         state.addLocal(url)
     }
 
-    /// The screen's heading before a model is on this Mac, while the ones other tools left are
-    /// looked for and after.
-    private var welcome: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Welcome to Splash")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(.primary)
-            if state.findingCachedModels {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("Looking for models already on this Mac…")
-                }
-                .font(.body)
-                .foregroundStyle(.secondary)
-            } else {
-                Text("Splash runs AI models privately on this Mac. Download one to get started.")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-            }
+    /// While the first run looks for the models other tools left on this Mac, before it lists what
+    /// to download.
+    private var findingModels: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("Looking for models already on this Mac…")
         }
+        .font(.body)
+        .foregroundStyle(.secondary)
         .textCase(nil)
         .padding(.top, 12)
         .padding(.bottom, 16)
     }
 }
 
-/// Under the screen, in two lines: the model running, or the one picked, and what it does, with
-/// what to do next: start it or try again, cancel, stop, switch to the one picked, restart with
-/// changed options, open a coding agent, or chat.
+/// Under the screen: the model that runs or is picked, what it does, and what to do next.
 private struct ControlBar: View {
     @Environment(AppState.self) private var state
 
@@ -403,10 +404,7 @@ struct RequestLog: View {
         }
     }
 
-    /// How many requests the model answered, as the status counts them and the menu bar's panel
-    /// says, the tokens they wrote and read, those taken from the cache, and the rows of `requests`
-    /// running; none before the first. The rows are no count of the requests answered: they keep
-    /// the latest 1,000 (`ServedRequest.kept`), and those refused too.
+    /// Nil before the first request. The rows are no count of the answered: they keep the latest 1,000 (`ServedRequest.kept`).
     static func totals(_ activity: Server.Activity, requests: [ServedRequest]) -> String? {
         guard activity.served > 0 || !requests.isEmpty else { return nil }
         let running = requests.count(where: \.running)
@@ -417,11 +415,7 @@ struct RequestLog: View {
     }
 }
 
-/// A request as a line: when it came; while it runs, a spinner and how far it has got, reading
-/// its prompt or answering, or why it waits; once it ended, the tokens it wrote, how fast, how soon
-/// and from how much prompt, or that it was cancelled, or why it failed, or that it runs again on
-/// the restarted engine, in a row of its own, the server's line a hover away, or that it ended,
-/// where that line never came.
+/// How far a request has got or why it waits; once it ended, its tokens and speed, or why it failed or runs again.
 private struct RequestRow: View {
     let request: ServedRequest
 
@@ -528,8 +522,7 @@ struct SectionTitle: View {
     }
 }
 
-/// Something that ended: why it failed, or how it went, in a line or three, with any log and a way
-/// out.
+/// Something that ended: why it failed, or how it went, with any log and a way out.
 private struct NoticeRow: View {
     @Environment(AppState.self) private var state
     /// In place of the warning sign, the quieter symbol of something that only says how it went.
@@ -555,7 +548,7 @@ private struct NoticeRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
-                    .lineLimit(3)
+                    .lineLimit(4)
                     .help(message)
             }
             Spacer(minLength: 12)
@@ -605,8 +598,11 @@ private struct DownloadRow: View {
     private var caption: String {
         let installer = state.installer
         guard let progress = installer.progress else {
+            if let draft = installer.draftProgress {
+                return "Downloading its draft: \(Format.size(draft.done)) of \(Format.size(draft.total))"
+            }
             switch installer.work {
-            case .download: return "Preparing download…"
+            case .download, .component: return "Preparing download…"
             case .check: return "Asking Hugging Face…"
             case .removal: return "Removing its files…"
             }
@@ -645,12 +641,11 @@ private struct WarmupRow: View {
     }
 }
 
-/// A model on this Mac, to pick for Start: its name, and under it its Hugging Face ID, which tells its
-/// variants apart, and its size; what the server does with it and the check of the one picked at
-/// the right.
+/// A model to pick for Start, with its Hugging Face ID, which tells its variants apart.
 private struct ModelRow: View {
     @Environment(AppState.self) private var state
     let model: InstalledModel
+    let download: (ModelComponent) -> Void
     @State private var hovering = false
     /// Whether the question to delete the model asks.
     @State private var deleting = false
@@ -661,7 +656,8 @@ private struct ModelRow: View {
         // A projector, which Text only leaves out of the start, says so.
         let projector = files?.projector.map { _ in state.settings(for: model.id).textOnly ? "projector off (Text only)" : "with projector" }
         let detail = ([model.id, model.missing ? "Not found" : model.bytes.map(Format.size), projector,
-                       files?.draft.map { _ in "with draft" }] as [String?])
+                       files?.draft.map { _ in "with draft" }, files?.lora.map { _ in "LoRA" },
+                       files?.chatTemplate.map { _ in "custom template" }] as [String?])
             .compactMap { $0 }.joined(separator: " · ")
         Button { state.selection = model.id } label: {
             HStack(spacing: 8) {
@@ -685,12 +681,7 @@ private struct ModelRow: View {
                     .opacity(selected ? 1 : 0)
                     .animation(selected ? Motion.quick : nil, value: selected)
             }
-            // Its words change in place, and the room they take from the name and the ID with
-            // them: animated with the page, a phrase that came or grew (Starting…, Warming up ·
-            // 3 of 10) slid in over the check, the ID's line, cut anew, morphed off its row over
-            // the next one, and a phrase that faded drew over the rows moving past it. The row
-            // moves with the page as one (`geometryGroup`), its content laid out in it at once;
-            // without the group, its content would leave the row for where it ends up.
+            // Its words change in place and the row moves as one: animated apart, a phrase would slide over the check.
             .transaction { $0.animation = nil }
             .geometryGroup()
         }
@@ -707,38 +698,24 @@ private struct ModelRow: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(state.catalog.about(of: model.id) ?? model.id)
         .contextMenu { actions }
-        // The question goes where its answer no longer could, as a start begun from the menu bar.
-        .onChange(of: state.canDelete(model.id)) { _, can in if !can { deleting = false } }
-        .confirmationDialog("Delete \(state.displayName(of: model.id))?", isPresented: $deleting) {
-            Button("Delete", role: .destructive) { state.delete(model.id) }
-        } message: {
-            Text("Its files\(model.bytes.map { ", \(Format.size($0))," } ?? "") go from the Hugging Face cache, where the splash "
-                + "command and other apps may use them too, unless another model on this Mac uses them.")
-        }
+        .modifier(Deletion(model: model, asks: $deleting))
     }
 
-    /// What can be done with the model, as its menu's button and a right click on its row give it.
-    /// Model files on this Mac: choose a vision projector, a GGUF's alone, and a draft in place of
-    /// their family's, show them in the Finder or take them off the list. A model Splash installed:
-    /// check it for updates, which its starts don't ask the Hub for, copy its ID or delete it.
+    /// The row menu and right click offer the same per-model choices.
     @ViewBuilder private var actions: some View {
+        if model.gguf && model.local {
+            fileChoice("Vision Projector", \.projector, reset: "Remove Vision Projector",
+                       message: "Choose the GGUF vision projector for this model, such as mmproj-BF16.gguf.")
+        }
+        componentMenu(.draft)
+        componentMenu(.lora)
+        fileChoice("Chat Template", \.chatTemplate, reset: "Use Default Chat Template",
+                   message: "Choose a Jinja template for this model. It takes effect the next time the model starts.")
+        Divider()
         if model.local {
-            let files = state.modelFiles[model.id] ?? AppState.ModelFiles()
-            if model.gguf {
-                Button(files.projector == nil ? "Choose Vision Projector…" : "Change Vision Projector…") { chooseProjector() }
-                if files.projector != nil {
-                    Button("Remove Vision Projector") { state.modelFiles[model.id, default: files].projector = nil }
-                }
-            }
-            Button(files.draft == nil ? "Choose Draft Model…" : "Change Draft Model…") { chooseDraft() }
-            if files.draft != nil {
-                Button("Use the Family’s Draft") { state.modelFiles[model.id, default: files].draft = nil }
-            }
-            Divider()
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: model.id)]) }
             Button("Remove from List") { state.removeLocal(model.id) }
         } else {
-            // One download at a time; the model that runs is checked or deleted once stopped.
             let busy = !state.ready || state.installer.running || state.serving(model.id)
             Button("Check for Updates") { state.checkForUpdates(model.id) }
                 .disabled(busy)
@@ -749,28 +726,75 @@ private struct ModelRow: View {
         }
     }
 
-    /// Asks for the GGUF vision projector the model files start with, from their folder.
-    private func chooseProjector() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = UTType(filenameExtension: "gguf").map { [$0] } ?? []
-        panel.directoryURL = model.id.hasSuffix(".gguf") ? URL(filePath: model.id).deletingLastPathComponent() : URL(filePath: model.id)
-        panel.prompt = "Choose"
-        panel.message = "Choose the GGUF vision projector of this model, such as mmproj-BF16.gguf."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        state.modelFiles[model.id, default: AppState.ModelFiles()].projector = url.path
+    /// Keep the current folder in the menu even when it came from this Mac, outside the Hub cache.
+    private func componentMenu(_ kind: ModelComponent) -> some View {
+        let selection = Binding(get: { state.componentPath(kind, for: model.id) },
+                                set: { state.setComponent(kind, path: $0, for: model.id) })
+        let changing = state.installer.running && state.installer.work == .component(kind, model: model.id)
+        // A nested inline Picker in this context menu produces disabled items on macOS.
+        func option(_ label: String, _ path: String?) -> some View {
+            Button { selection.wrappedValue = path } label: {
+                if selection.wrappedValue == path {
+                    Label(label, systemImage: "checkmark")
+                } else {
+                    Text(verbatim: label)
+                }
+            }
+        }
+        return Menu(kind.title) {
+            let installed = state.components(kind)
+            option(kind == .draft ? "Automatic" : "None", nil)
+            if let current = selection.wrappedValue, !installed.contains(where: { $0.path == current }) {
+                option(URL(filePath: current).lastPathComponent, current).help(current)
+            }
+            ForEach(installed, id: \.path) { item in
+                option(item.repo, item.path).help(item.path)
+            }
+            Divider()
+            Button("Choose Local Folder…") {
+                let message = kind == .draft ? "Choose the folder of a DFlash2 draft for this model."
+                    : "Choose a PEFT folder containing adapter_config.json and adapter_model.safetensors."
+                choose(selection, directory: true, message: message)
+            }
+            Button("Download from Hugging Face…") { download(kind) }
+                .disabled(state.installer.running || !state.ready)
+        }
+        .disabled(changing || state.removing(model.id))
     }
 
-    /// Asks for the folder of the DFlash2 draft the model files start with.
-    private func chooseDraft() {
+    /// A projector or template only needs a submenu once there is a file to change or clear.
+    @ViewBuilder private func fileChoice(_ title: String, _ key: WritableKeyPath<AppState.ModelFiles, String?>,
+                                         reset: String, message: String) -> some View {
+        let file = Binding(get: { state.modelFiles[model.id]?[keyPath: key] },
+                           set: { state.modelFiles[model.id, default: AppState.ModelFiles()][keyPath: key] = $0 })
+        if let path = file.wrappedValue {
+            Menu(title) {
+                Text(URL(filePath: path).lastPathComponent).help(path)
+                Button("Change…") { choose(file, projector: key == \.projector, message: message) }
+                Button(reset) { file.wrappedValue = nil }
+            }
+        } else {
+            Button("Choose \(title)…") { choose(file, projector: key == \.projector, message: message) }
+        }
+    }
+
+    private func choose(_ file: Binding<String?>, directory: Bool = false, projector: Bool = false, message: String) {
         let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
+        panel.canChooseFiles = !directory
+        panel.canChooseDirectories = directory
+        if projector {
+            panel.allowedContentTypes = UTType(filenameExtension: "gguf").map { [$0] } ?? []
+        }
+        if let path = file.wrappedValue {
+            panel.directoryURL = URL(filePath: path).deletingLastPathComponent()
+        } else if model.local {
+            let url = URL(filePath: model.id)
+            panel.directoryURL = model.id.hasSuffix(".gguf") ? url.deletingLastPathComponent() : url
+        }
         panel.prompt = "Choose"
-        panel.message = "Choose the folder of a DFlash2 draft for this model."
+        panel.message = message
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        state.modelFiles[model.id, default: AppState.ModelFiles()].draft = url.path
+        file.wrappedValue = url.path
     }
 
     /// What the server does with this model, if anything.
@@ -781,6 +805,59 @@ private struct ModelRow: View {
         // Switched away from, it says Stopping…: the next model's own row says Up next.
         if server.phase == .stopping, server.next != model.id { return "Stopping…" }
         return state.serverStatus.phrase
+    }
+}
+
+/// The question to delete a model, asked of its row.
+private struct Deletion: ViewModifier {
+    @Environment(AppState.self) private var state
+    let model: InstalledModel
+    @Binding var asks: Bool
+
+    func body(content: Content) -> some View {
+        content
+            // The question goes where its answer no longer could, as a start begun from the menu bar.
+            .onChange(of: state.canDelete(model.id)) { _, can in if !can { asks = false } }
+            .confirmationDialog("Delete \(state.displayName(of: model.id))?", isPresented: $asks) {
+                Button("Delete", role: .destructive) { state.delete(model.id) }
+            } message: {
+                let files = model.missingFrom == nil ? "the model’s files\(model.bytes.map { " (\(Format.size($0)))" } ?? "")"
+                    : "what is left of the model’s files"
+                Text("This removes \(files) from the Hugging Face cache "
+                    + "used by the splash command and other apps. Splash keeps files shared with other models "
+                    + "and any drafts or LoRA adapters downloaded separately.")
+            }
+    }
+}
+
+/// A model installed here whose files are gone, to download again.
+struct IncompleteRow: View {
+    @Environment(AppState.self) private var state
+    let model: InstalledModel
+    @State private var deleting = false
+
+    func words(_ catalog: Catalog) -> (title: String, message: String) {
+        let folder = ((model.missingFrom ?? "") as NSString).abbreviatingWithTildeInPath
+        return ("\(catalog.name(of: model.id)) · Files missing",
+                "\(model.id): files are gone from \(folder). Download it again, or connect the disk it was on.")
+    }
+
+    var body: some View {
+        let words = words(state.catalog)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            NoticeRow(title: words.title, message: words.message,
+                      action: state.ready && !state.installer.running ? ("Download Again", { state.download(model.id) }) : nil)
+            RowMenuButton(trailing: 0) { actions }
+        }
+        .contextMenu { actions }
+        .modifier(Deletion(model: model, asks: $deleting))
+    }
+
+    @ViewBuilder private var actions: some View {
+        CopyModelID(id: model.id)
+        Divider()
+        Button("Delete…", role: .destructive) { deleting = true }
+            .disabled(!state.canDelete(model.id))
     }
 }
 
@@ -811,10 +888,7 @@ private struct SuggestedRow: View {
     }
 }
 
-/// What a check for updates or a deletion did, as the installer reported it: the model downloaded
-/// what had moved on, which its next start uses, had it all, couldn't be checked or updated, where
-/// the log says why, or was deleted, freeing the space its files took unless other models or tools
-/// use them.
+/// What a check for updates or a deletion did, as the installer reported it.
 private struct FinishedRow: View {
     @Environment(AppState.self) private var state
     let model: String
@@ -823,7 +897,7 @@ private struct FinishedRow: View {
     var body: some View {
         let words = Installer.words(result, name: state.displayName(of: model))
         NoticeRow(quietSymbol: words.done ? "checkmark.circle.fill" : "exclamationmark.circle.fill", title: words.title,
-                  message: words.detail, log: words.done ? nil : .downloads, dismiss: state.installer.dismissFinished)
+                  message: words.detail, log: words.done ? nil : .downloads, dismiss: state.installer.dismiss)
     }
 }
 
@@ -835,24 +909,66 @@ private struct CopyModelID: View {
     }
 }
 
-/// Downloads any model `splash serve --model` takes.
-private struct CustomModelSheet: View {
+/// Bind a component download to the row that opened the sheet, regardless of which model is selected.
+private enum DownloadTarget: Hashable, Identifiable {
+    case model
+    case component(ModelComponent, model: String)
+
+    var id: Self { self }
+}
+
+/// A model may specify a variant after the colon, a LoRA a folder within its repository.
+private func repository(_ input: String, acceptingSuffix: (Substring) -> Bool) -> String? {
+    let text = String(input.trimmingCharacters(in: .whitespaces).trimmingPrefix("https://huggingface.co/"))
+    let parts = text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+    guard let id = parts.first,
+          id.wholeMatch(of: /[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?\/[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,94}[A-Za-z0-9_])?/) != nil,
+          !id.contains(".."), !id.contains("--"), !id.hasSuffix(".git") else { return nil }
+    if let suffix = parts.dropFirst().first, !acceptingSuffix(suffix) { return nil }
+    return text
+}
+
+extension ModelComponent {
+    nonisolated func repositoryID(_ input: String) -> String? {
+        repository(input) { folder in
+            // Match the installer's relative path rules, including empty and whitespace-only parts.
+            let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "\\:*?[]"))
+            return self == .lora && folder.rangeOfCharacter(from: forbidden) == nil &&
+                folder.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+                    $0 != "." && $0 != ".." && !$0.allSatisfy(\.isWhitespace)
+                }
+        }
+    }
+}
+
+private struct DownloadSheet: View {
     @Environment(AppState.self) private var state
     @Environment(\.dismiss) private var dismiss
-    @State private var model = ""
+    let target: DownloadTarget
+    @State private var input = ""
     @FocusState private var focused: Bool
 
     var body: some View {
         Form {
             Section {
-                TextField("Model", text: $model, prompt: Text("owner/model or owner/model:variant"))
+                TextField(target == .model ? "Model" : "Repository", text: $input, prompt: Text(prompt))
                     .monospaced()
                     .focused($focused)
                     .onSubmit(download)
             } header: {
-                Text("Download Another Model").font(.headline)
+                switch target {
+                case .model:
+                    Text(state.catalog.suggestsForThisMac ? "Download Another Model" : "Download a Model")
+                        .font(.headline)
+                case .component(let kind, _): Text("Download \(kind.title)").font(.headline)
+                }
             } footer: {
-                Text("Any Hugging Face model Splash runs, such as unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M.")
+                switch target {
+                case .model:
+                    Text("Any Hugging Face model Splash runs, such as unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M.")
+                case .component(_, let model):
+                    Text("Takes effect the next time \(state.displayName(of: model)) starts.")
+                }
             }
         }
         .formStyle(.grouped)
@@ -866,19 +982,32 @@ private struct CustomModelSheet: View {
         }
     }
 
-    /// The model typed or pasted, its Hugging Face address too, if `splash serve --model` takes it
-    /// (`serve_options.parse_model_id`'s rules).
+    private var prompt: String {
+        switch target {
+        case .model: "owner/model or owner/model:variant"
+        case .component(.draft, _): "owner/name"
+        case .component(.lora, _): "owner/name or owner/name:de/peft"
+        }
+    }
+
     private var id: String? {
-        let text = model.trimmingCharacters(in: .whitespaces).trimmingPrefix("https://huggingface.co/")
-        guard let match = text.wholeMatch(of: /([A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?\/[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,94}[A-Za-z0-9_])?)(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63})?/),
-              !text.contains(".."), !match.1.contains("--"), !match.1.hasSuffix(".git")
-        else { return nil }
-        return String(text)
+        guard state.ready, !state.installer.running else { return nil }
+        switch target {
+        case .model:
+            return repository(input) { variant in
+                !variant.contains("..") && variant.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._-]{0,63}/) != nil
+            }
+        case .component(let kind, let model):
+            return state.isInstalled(model) ? kind.repositoryID(input) : nil
+        }
     }
 
     private func download() {
         guard let id else { return }
-        state.download(id)
+        switch target {
+        case .model: state.download(id)
+        case .component(let kind, let model): state.downloadComponent(kind, repo: id, for: model)
+        }
         dismiss()
     }
 }

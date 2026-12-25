@@ -79,8 +79,10 @@ ACCEPTANCE_TOLERANCE = 0.02
 BENCHMARK = Path("build/engine-tests/backend-benchmark")
 METALLIB = Path("build/splash.metallib")
 PARTIAL = ("partial_4k_cold", "partial_4k_seed", "partial_4k_hit")
-# The rows of the short scenario's cold prefills, one chunk each.
-SHORT = (480, 512, 544, 640, 672, 1024, 1536, 2016)
+# The short scenario's cold prefills, by the rows of their one chunk.
+SHORT = tuple(
+    f"short_{rows}_rows" for rows in (480, 512, 544, 640, 672, 1024, 1536, 2016)
+)
 # The transcripts scenario's requests, one per case of the benchmark's.
 TRANSCRIPTS = tuple(f"transcript_{case}" for case in range(8))
 # The memory plan a load served, as the benchmark reports it.
@@ -117,7 +119,7 @@ def split_options(args) -> list[str]:
     """The benchmark options of the split every round runs: the given or the
     calibrated share and least chunk rows. None where the calibration ran no
     split: --ane-ffn-share 0 would plan another context, so every round runs
-    as it starts and must report no split."""
+    as it starts, and all must report the same."""
     if args.ane_ffn_share is None:
         return []
     options = ["--ane-ffn-share", repr(args.ane_ffn_share)]
@@ -170,9 +172,16 @@ def parse_document(stdout: str, returncode: int) -> dict:
         document = json.loads(stdout)
     except json.JSONDecodeError as error:
         raise RegressionError(f"benchmark exited {returncode} without JSON") from error
-    if not isinstance(document, dict) or "performance_pass" not in document:
+    if not isinstance(document, dict) or not isinstance(
+        document.get("performance_failures"), list
+    ):
         raise RegressionError(f"benchmark exited {returncode} with incomplete JSON")
-    if returncode not in (0, 1) or (returncode == 1) == document["performance_pass"]:
+    passed = not document["performance_failures"]
+    if document.get("performance_pass") is not passed:
+        raise RegressionError(
+            "benchmark performance result disagrees with its failures"
+        )
+    if returncode != (0 if passed else 1):
         raise RegressionError(
             f"benchmark exit status {returncode} disagrees with its document"
         )
@@ -257,14 +266,12 @@ def run_round(tree: Path, model_root: Path, round_index: int, version: str, args
     return document
 
 
-def round_record(version: str, document: dict) -> dict:
-    """What one round measured: decode samples per width, partial and
-    transcript requests per scenario and short requests per chunk, with the
-    identity and memory plan its load reported."""
+def round_record(version: str, document: dict, samples: int) -> dict:
+    """What one round measured: decode samples per width and the other
+    scenarios' requests by name, with the identity and memory plan its load
+    reported."""
     decode = {width: [] for width in WIDTHS}
-    partial = {scenario: [] for scenario in PARTIAL}
-    short = {rows: [] for rows in SHORT}
-    transcripts = {name: [] for name in TRANSCRIPTS}
+    requests = {name: [] for name in (*PARTIAL, *SHORT, *TRANSCRIPTS)}
     for sample in document["decode_throughput"]["samples"]:
         decode[sample["width"]].append(
             {
@@ -280,30 +287,31 @@ def round_record(version: str, document: dict) -> dict:
             }
         )
     for measurement in document["measurements"]:
-        request = {
-            "sample": measurement["sample"],
-            "output_tokens": measurement["output_tokens"],
-            "prefill_gpu_ms": measurement["prefill_gpu_ms"],
-            "ttft_ms": measurement["ttft_ms"],
-            "wall_ms": measurement["wall_ms"],
-        }
-        if measurement["scenario"] in partial:
-            partial[measurement["scenario"]].append(request)
-        elif measurement["scenario"] in transcripts:
-            transcripts[measurement["scenario"]].append(request)
-        elif measurement["scenario"] == "short":
-            if measurement["prompt_tokens"] in short:
-                short[measurement["prompt_tokens"]].append(request)
-    measured = {
-        "decode": decode,
-        "partial": partial,
-        "short": short,
-        "transcripts": transcripts,
-    }
-    if lacking := [name for name, found in measured.items() if not all(found.values())]:
-        raise RegressionError(
-            f"a {version} round lacks {' and '.join(lacking)} samples"
-        )
+        name = measurement["scenario"]
+        if name == "short":
+            name = f"short_{measurement['prompt_tokens']}_rows"
+        if name in requests:
+            requests[name].append(
+                {
+                    key: measurement[key]
+                    for key in (
+                        "sample",
+                        "output_tokens",
+                        "prefill_gpu_ms",
+                        "ttft_ms",
+                        "wall_ms",
+                    )
+                }
+            )
+    measured = {"decode": decode, "requests": requests}
+    expected = list(range(samples))
+    for scenario, groups in measured.items():
+        for key, records in groups.items():
+            ids = [record["sample"] for record in records]
+            if any(type(i) is not int for i in ids) or sorted(ids) != expected:
+                raise RegressionError(
+                    f"{version} {scenario} {key}: expected samples {expected}, got {ids}"
+                )
     return {
         "version": version,
         "identity": {**document["identity"], "build_id": document["build_id"]},
@@ -320,38 +328,28 @@ def round_record(version: str, document: dict) -> dict:
 
 def metrics(rounds: list[dict]) -> dict:
     """Each speed metric's samples per round, in ABBA order."""
-    result = {}
-    for width in WIDTHS:
-        result[f"decode_B{width}_gpu_ms_per_step"] = [
-            [sample["gpu_ms_per_step"] for sample in record["decode"][width]]
-            for record in rounds
-        ]
-        result[f"decode_B{width}_wall_ms_per_token"] = [
-            [sample["wall_ms_per_token"] for sample in record["decode"][width]]
-            for record in rounds
-        ]
-    result["partial_4k_cold_prefill_gpu_ms"] = [
-        [request["prefill_gpu_ms"] for request in record["partial"]["partial_4k_cold"]]
-        for record in rounds
+    fields = [
+        (f"decode_B{width}_{field}", "decode", width, field)
+        for width in WIDTHS
+        for field in ("gpu_ms_per_step", "wall_ms_per_token")
     ]
-    result["partial_4k_cold_wall_ms"] = [
-        [request["wall_ms"] for request in record["partial"]["partial_4k_cold"]]
-        for record in rounds
+    fields += [
+        (f"{name}_{field}", "requests", name, field)
+        for name, field in (
+            ("partial_4k_cold", "prefill_gpu_ms"),
+            ("partial_4k_cold", "wall_ms"),
+            ("partial_4k_hit", "ttft_ms"),
+            *(
+                (name, field)
+                for name in SHORT
+                for field in ("prefill_gpu_ms", "ttft_ms")
+            ),
+        )
     ]
-    result["partial_4k_hit_ttft_ms"] = [
-        [request["ttft_ms"] for request in record["partial"]["partial_4k_hit"]]
-        for record in rounds
-    ]
-    for rows in rounds[0]["short"]:
-        result[f"short_{rows}_rows_prefill_gpu_ms"] = [
-            [request["prefill_gpu_ms"] for request in record["short"][rows]]
-            for record in rounds
-        ]
-        result[f"short_{rows}_rows_ttft_ms"] = [
-            [request["ttft_ms"] for request in record["short"][rows]]
-            for record in rounds
-        ]
-    return result
+    return {
+        metric: [[sample[field] for sample in record[group][key]] for record in rounds]
+        for metric, group, key, field in fields
+    }
 
 
 def outputs(record: dict) -> dict:
@@ -365,17 +363,7 @@ def outputs(record: dict) -> dict:
                 sample["accepted_draft_tokens"],
                 sample["drafted_tokens"],
             )
-    for scenario, requests in record["partial"].items():
-        for request in requests:
-            result[f"{scenario} sample {request['sample']}"] = tuple(
-                request["output_tokens"]
-            )
-    for rows, requests in record["short"].items():
-        for request in requests:
-            result[f"short {rows} rows sample {request['sample']}"] = tuple(
-                request["output_tokens"]
-            )
-    for name, requests in record["transcripts"].items():
+    for name, requests in record["requests"].items():
         for request in requests:
             result[f"{name} sample {request['sample']}"] = tuple(
                 request["output_tokens"]
@@ -436,15 +424,6 @@ def summarize(rounds: list[dict], expect_output_change: bool) -> dict:
         failures.append(
             f"the baseline has the candidate's build_id {builds['baseline']}"
         )
-    splits = {
-        (record["ane_ffn"]["share"], record["ane_ffn"]["minimum_rows"])
-        for record in rounds
-    }
-    if len(splits) != 1:
-        failures.append(
-            f"rounds ran different Neural Engine splits (share, least rows): "
-            f"{sorted(splits)}"
-        )
     places = {
         (record["identity"].get("model_root"), record["identity"].get("device"))
         for record in rounds
@@ -479,9 +458,7 @@ def summarize(rounds: list[dict], expect_output_change: bool) -> dict:
         {f for record in candidate for f in record["performance_failures"]}
     ):
         failures.append(f"candidate benchmark invariants failed: {invariants}")
-    speed = {
-        name: abba.compare_samples(samples) for name, samples in metrics(rounds).items()
-    }
+    speed = {name: abba.compare(samples) for name, samples in metrics(rounds).items()}
     for name, result in speed.items():
         if not result["pass"]:
             failures.append(f"{name}: {abba.describe(result)}")
@@ -544,7 +521,8 @@ def parse_args(argv=None):
         type=ane_ffn_share,
         metavar="SHARE",
         help="the prefill FFN's Neural Engine share in [0, 1) every round runs "
-        "(0: the GPU alone; default: the first share a round reports)",
+        "(0: the GPU alone; default: the split a start of the candidate "
+        "calibrates)",
     )
     parser.add_argument(
         "--expert-memory",
@@ -561,12 +539,11 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.samples < 1:
         parser.error("--samples must be positive")
-    for name, tree in (("baseline", args.baseline), ("candidate", args.candidate)):
-        for path in (tree / BENCHMARK, tree / METALLIB):
+    for tree in (args.baseline, args.candidate):
+        digests = tree / "build" / weights.WEIGHT_DIGESTS
+        for path in (tree / BENCHMARK, tree / METALLIB, digests):
             if not path.is_file():
-                parser.error(f"missing retained benchmark or library: {path}")
-        if not weights.loads_in_memory(tree / "build"):
-            parser.error(f"the {name} build has no {weights.WEIGHT_DIGESTS}")
+                parser.error(f"missing retained benchmark, library or tool: {path}")
     args.weight_digest_options = [
         word
         for option, value in (
@@ -589,13 +566,18 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     smoke.hold_model_root(args)
+    with args.held_record:
+        return compare_builds(args)
+
+
+def compare_builds(args) -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     trees = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
     args.ane_ffn_minimum_rows = None
     args.ane_ffn_split = None
     args.prompt_options = []
     document = {
-        "schema_version": 2,
+        "schema_version": 3,
         "timing": "native GPU time and TTFT; ABBA rule of dev/benchmarks/abba.py",
         "model_root": str(args.model_root),
         "trees": {name: str(tree) for name, tree in trees.items()},
@@ -618,6 +600,7 @@ def main(argv=None) -> int:
             round_record(
                 version,
                 run_round(trees[version], args.model_root, index, version, args),
+                args.samples,
             )
             for index, version in enumerate(ROUNDS)
         ]

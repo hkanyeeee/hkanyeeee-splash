@@ -13,6 +13,14 @@ not templates distributed with the runtime.
 - `qwen38_gguf.jinja`: embedded `tokenizer.chat_template` of
   `Qwen3.8-27B-UD-Q4_K_M.gguf` in `unsloth/Qwen3.8-27B-GGUF`,
   file SHA-256 `322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482`.
+- `qwen4.jinja`: [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c06f0c19d9411aba77f8d5948f69ae825c7161cb/tokenizer-compat/chat_template.jinja)'s
+  `tokenizer-compat/chat_template.jinja`, revision `c06f0c19d9411aba77f8d5948f69ae825c7161cb`,
+  which [mlx-community/Qwen4-35B-A3B-4bit](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/blob/8f55c0174eea7d6ee46ccaefdc1b59b219800209/chat_template.jinja)
+  (revision `8f55c0174eea7d6ee46ccaefdc1b59b219800209`) holds with CRLF line ends.
+- `qwen4_gguf.jinja`: embedded `tokenizer.chat_template` of
+  `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` in `unsloth/Qwen4-35B-A3B-GGUF`
+  (revision `a1d33fca9a3f7cab8a959f600ff3afb9a02d3aa3`), file SHA-256
+  `e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76`.
 - `flint.jinja`: [RecursiveSI/flint](https://huggingface.co/RecursiveSI/flint/blob/2a247be0c0aec895ccb0ac7ca92229ec6df37288/chat_template.jinja),
   revision `2a247be0c0aec895ccb0ac7ca92229ec6df37288`, which the
   `tokenizer.chat_template` of `flint-UD-Q4_K_XL.gguf` in `unsloth/flint-GGUF`
@@ -24,3 +32,8 @@ not templates distributed with the runtime.
   `Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file` in
   `unsloth/Inkling-2-Mini-GGUF` (revision
   `ae9327c5fbc7333116ba32eee78bb5d2bbefae4f`) holds byte for byte.
+- `muse_glimmer.jinja`: [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja),
+  revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` (17,034 bytes, SHA-256
+  `ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3`), released under Apache 2.0.
+  The chat format tests (`dev/tests/server/test_chat_formats.py`) render it
+  too.

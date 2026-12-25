@@ -2,6 +2,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,6 +37,9 @@ class LocalServeTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("SPLASH_PORT", None)
         os.environ["HF_HUB_CACHE"] = str(self.root / "cache")
+        # Pin records go to the home's Application Support: the test's, not the
+        # account's.
+        os.environ["HOME"] = str(self.root / "home")
         keep_stop_signals(self)
         self.enterContext(mock.patch.object(launcher, "RUNTIME_DIR", self.root / "run"))
         self.enterContext(
@@ -46,9 +50,7 @@ class LocalServeTests(unittest.TestCase):
 
     @staticmethod
     def prepared_towers():
-        """The preparation helper as the launcher runs it, but for the
-        engine's vision-check, which refuses the fixtures' towers
-        (installer_fixtures.prepared_towers)."""
+        """The engine's vision-check refuses the fixtures' towers."""
         run = launcher._run_held
         helper = (
             "import runpy; from unittest import mock; from install import upstream; "
@@ -93,6 +95,38 @@ class LocalServeTests(unittest.TestCase):
             )
         setup.assert_called_once_with()
         return result, execute
+
+    def test_desktop_prepares_the_same_local_selection_before_fetching_options(self):
+        target = self.gguf()
+        draft = draft_dir(self.root / "my draft", MOE)
+        result = subprocess.run(
+            [
+                str(launcher.paths.PYTHON),
+                "-I",
+                "-B",
+                "-u",
+                str(launcher.ROOT / "install/local.py"),
+                "--models",
+                str(launcher.paths.MODELS),
+                "--draft-model",
+                str(draft),
+                "--",
+                str(target),
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        selection = Path(result.stdout.strip())
+        record = assembly.verify(selection, full=True)
+        self.assertEqual(record["family"], MOE.name)
+        self.assertIn("quantizable_weights", record)
+        self.assertIn("reasoning", record)
+        _, execute = self.serve(target, "--draft-model", str(draft))
+        self.assertEqual(
+            Path(server_arguments(execute.call_args.args[1])[0]), selection
+        )
 
     def test_local_gguf_is_prepared_by_splash_python_and_served_without_the_hub(self):
         target = self.gguf()
@@ -247,6 +281,8 @@ class LocalPreparationCommandTests(unittest.TestCase):
                     "/draft",
                     "--mmproj",
                     "/projector",
+                    "--lora",
+                    "/adapter",
                     "--models",
                     "/models",
                 ]
@@ -255,13 +291,10 @@ class LocalPreparationCommandTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "/prepared/model with spaces\n")
         self.assertEqual(progress.getvalue(), "Preparing the model...\n")
         prepare_model.assert_called_once_with(
-            Path("/target"), "/draft", "/projector", False, Path("/models")
+            Path("/target"), "/draft", "/projector", "/adapter", False, Path("/models")
         )
 
     def test_helper_reports_refusals_and_interruptions_without_a_traceback(self):
-        """A refusal reaches the launcher as a serve record failure, which it
-        reports and records as its own: the reason alone, as the app names the
-        files."""
         for failure, status, refusal in (
             (
                 local.ModelError("bad model"),

@@ -109,11 +109,16 @@ class FakeServer:
 
 class SmokeRealTests(unittest.TestCase):
     def test_status_checks_selected_kv_format(self):
-        for format in ("int8", "bf16"):
+        for format, quantization, scale_type in (
+            ("int8", "symmetric_int8", "float32"),
+            ("bf16", "none", "none"),
+            ("nvfp4", "e2m1_block16", "float8_e4m3"),
+            ("q4_gs32_zpf16", "affine_int4_group32", "float16"),
+        ):
             kv = {
                 "format": format,
-                "quantization": "symmetric_int8" if format == "int8" else "none",
-                "scale_type": "float32" if format == "int8" else "none",
+                "quantization": quantization,
+                "scale_type": scale_type,
             }
             status = {
                 "ready": True,
@@ -126,10 +131,19 @@ class SmokeRealTests(unittest.TestCase):
                 smoke_real.validate_status(
                     status, "bf16" if format == "int8" else "int8"
                 )
-            if format == "bf16":
-                kv["scale_type"] = "float32"
-                with self.assertRaises(smoke_real.SmokeFailure):
-                    smoke_real.validate_status(status, "bf16")
+            for field, wrong in (
+                (
+                    "quantization",
+                    "none" if quantization != "none" else "symmetric_int8",
+                ),
+                ("scale_type", "none" if scale_type != "none" else "float32"),
+            ):
+                with (
+                    self.subTest(format=format, field=field),
+                    mock.patch.dict(kv, {field: wrong}),
+                    self.assertRaises(smoke_real.SmokeFailure),
+                ):
+                    smoke_real.validate_status(status, format)
         status["identity"] = {"cache": {"block_tokens": 32}}
         with self.assertRaises(smoke_real.SmokeFailure):
             smoke_real.validate_status(status)
@@ -414,11 +428,8 @@ class SmokeRealTests(unittest.TestCase):
                     smoke_real.require_closed_cache(Path(temporary))
 
     def run_persistent_cache(self, changes=(), switch=True, source="disk"):
-        """Runs the scenario against scripted servers of a model whose
-        reasoning a request's effort switches or not, each change (read,
-        section, key, value) setting a key of one status read. Returns the
-        bodies both turns sent, the directory each start was given and the
-        closed-cache check."""
+        """The scenario on scripted servers, each change setting a key of one status
+        read: the bodies sent, each start's directory and the closed-cache check."""
         statuses = [
             {
                 "disk": {"persistent": True, "taken_back": {"states": 0}},
@@ -633,11 +644,8 @@ class SmokeRealTests(unittest.TestCase):
         }
 
     def run_images(self, output, reused=None, switch=True):
-        """run_images over canned answers: the red image encoded once, its
-        repeat a prefix hit and, behind another system prompt, its cached rows
-        reused, or the image telemetry `reused` after that request. Returns
-        each request's output limit, for a model whose effort switches its
-        reasoning off or not (`switch`)."""
+        """run_images over canned answers, with the image telemetry `reused` after the
+        third; returns each request's output limit."""
         red = {"choices": [{"message": {"content": "red"}}]}
         repeat = {
             **red,
@@ -876,12 +884,7 @@ class SmokeRealTests(unittest.TestCase):
                 )
 
     def test_a_model_that_reasons_by_itself_has_room_to_answer(self):
-        # Where a request's effort leaves the model reasoning, each request
-        # whose answer is checked has room for its reasoning, the JSON asked
-        # for is named, the inline instruction may show in the reasoning and
-        # no thinking budget is checked, which caps nothing for such a model;
-        # where the effort turns reasoning off, the requests and checks are
-        # the ones a model without reasoning takes.
+        # An effort that does not reach its reasoning leaves room for it.
         stream = (
             200,
             "text/event-stream",

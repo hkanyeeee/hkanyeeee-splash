@@ -3,9 +3,15 @@ import unittest
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest import mock
 
 from llguidance import LLMatcher
 
+from dev.tests.server.test_chat_formats import (
+    inkling2_call,
+    inkling2_format,
+    inkling2_tokenizer,
+)
 from dev.tests.server_fixtures import (
     FOREVER,
     FakeConstraintFactory,
@@ -19,16 +25,16 @@ from dev.tests.server_fixtures import (
     rich_weather_tool,
 )
 from dev.tests.tool_output import (
+    Reader,
     argument_grammar,
-    project,
-    put,
+    read_output,
     streamed_text,
     tool_policy,
 )
 from server import backend as backend_api
-from server import output as model_output
+from server import constraints, tool_schema
+from server import protocol as wire
 from server import server as api
-from server import tool_schema
 from server.chat_format import QWEN, QWEN_XML, TOOL_CALL_OPEN
 
 TOOLS = [
@@ -58,6 +64,18 @@ CALL = (
     "</parameter>\n</function>\n</tool_call>"
 )
 OTHER_CALL = "<tool_call>\n<function=finish>\n</function>\n</tool_call>"
+
+# Parameters that describe no object: nothing, only annotations, or only
+# identifiers and definitions that nothing refers to.
+NO_ARGUMENT_PARAMETERS = (
+    {},
+    True,
+    {"description": "no args"},
+    {"$defs": {"args": {}}, "$ref": "#/$defs/args"},
+    {"definitions": {"args": True}, "$ref": "#/definitions/args"},
+    {"$defs": {"args": {"$ref": "#/$defs/empty"}, "empty": {}}, "$ref": "#/$defs/args"},
+    {"$defs": {"unused": {"allOf": [{"type": "string"}]}}},
+)
 
 
 def policy(choice="auto", parallel=True, tools=TOOLS):
@@ -100,10 +118,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
         self.assertFalse(self.accepts(text, **settings), text)
 
     def test_a_grammar_applies_by_choice_and_strict_tools(self):
-        # An auto choice of parallel tools none of which is strict leaves the
-        # output free; a choice that requires a call, one that allows a single
-        # call, and a strict tool need the call envelope, and strict tools
-        # have their arguments pinned.
+        # An auto choice of parallel tools that are not strict leaves the output free.
         named = {"type": "function", "function": {"name": "finish"}}
         cases = (
             ({}, frozenset(), False),
@@ -194,9 +209,8 @@ class StructuredToolGrammarTest(unittest.TestCase):
         self.assert_not_complete(CALL + "\n" + CALL, choice=named, schema=None)
 
     def test_a_call_with_too_many_parameters_fails_where_it_begins(self):
-        # The grammar compiles, but the parser cannot admit every parameter
-        # name of a strict tool at once: requests check each strict call's
-        # opening before prefill.
+        # The grammar compiles, but the parser cannot admit every name at once: checked
+        # before prefill.
         properties = {f"p{index}": {"type": "string"} for index in range(1100)}
         tools = strict_tools(
             {"function": {"name": "wide", "parameters": {"properties": properties}}}
@@ -336,6 +350,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                                 {"type": "null"},
                             ]
                         },
+                        "price": {"type": "number", "minimum": 0, "maximum": 99.99},
                         "limit": {
                             "anyOf": [
                                 {"enum": ["auto"]},
@@ -355,6 +370,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
             "</function>\n</tool_call>"
         )
         for name, taken, refused in (
+            ("price", ("99.9", "99.99", "0"), ("99.991", "100")),
             ("unit", ("celsius", "null"), ("fahrenheit", '"celsius"')),
             ("limit", ("auto", "5"), ("banana", "0")),
             ("count", ("3",), ("abc", "-1")),
@@ -466,10 +482,10 @@ class StructuredToolGrammarTest(unittest.TestCase):
 
     def test_none_keeps_the_tools_but_lets_no_call_start(self):
         # The prompt renders the tools as for any choice; only output changes.
-        tools, none = tool_schema.normalize_tools(TOOLS, "none", True)
+        lists, none = tool_schema.normalize_tools(TOOLS, "none", True)
         self.assertEqual(
-            (tools, none.schemas, none.required, none.strict, none.constrained),
-            (TOOLS, {}, False, frozenset(), True),
+            (lists, none.schemas, none.required, none.strict, none.constrained),
+            ([TOOLS], {}, False, frozenset(), True),
         )
         self.assert_complete(ANSWER, choice="none")
         for text in (CALL, ANSWER + CALL, "plain answer"):
@@ -517,10 +533,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 self.assert_not_complete(text, **settings)
 
     def test_what_the_grammar_writes_reads_back_whole(self):
-        # A value may hold the tags in any order but its own close followed by
-        # a tag, and a JSON value any text in its strings; a name neither
-        # starts nor ends with the space reading strips, and is no longer than
-        # reading takes.
+        # A value may hold the tags in any order but its own close before a tag.
         note = {
             "type": "function",
             "function": {
@@ -555,7 +568,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 with self.subTest(strict=strict, value=value):
                     text = call.format(name, value)
                     self.assert_complete(text, **settings)
-                    _, calls, _ = project(text, policy("required", tools=tools))
+                    _, calls, _ = read_output(text, policy("required", tools=tools))
                     read = json.loads(calls[0]["function"]["arguments"])
                     expected = json.loads(value) if name == "lines" else value
                     self.assertEqual(read, {name: expected})
@@ -571,10 +584,8 @@ class StructuredToolGrammarTest(unittest.TestCase):
                     self.assert_not_complete(call.format(name, "1"), **settings)
 
     def test_a_tool_with_an_invalid_schema_takes_free_arguments(self):
-        # Its schema, which breaks its dialect's meta-schema, builds no
-        # grammar: a grammar holds its calls to the tags alone, beside a
-        # strict tool or a response format too. Its values still convert by
-        # the types it declares, n as an integer.
+        # A grammar holds its calls to the tags alone; its values still convert by the
+        # types it declares.
         invalid = {
             "type": "function",
             "function": {
@@ -598,7 +609,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 self.assert_complete(
                     call, choice="required", schema=schema, tools=tools
                 )
-                _, calls, _ = project(call, policy("required", tools=tools))
+                _, calls, _ = read_output(call, policy("required", tools=tools))
                 self.assertEqual(
                     json.loads(calls[0]["function"]["arguments"]), {"n": 7}
                 )
@@ -619,7 +630,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
         for name in names:
             with self.subTest(name=name):
                 self.assert_complete(call.format(name), **settings)
-                _, calls, _ = project(
+                _, calls, _ = read_output(
                     call.format(name), policy("required", tools=tools)
                 )
                 self.assertEqual([call["function"]["name"] for call in calls], [name])
@@ -651,7 +662,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 self.assert_not_complete(text, thinking=True)
 
     def test_thinking_cannot_spell_its_close_in_text(self):
-        # The reasoning splitter ends thinking at the first decoded
+        # The reader ends thinking at the first decoded
         # "</think>", so an ordinary-token spelling must not stay in thinking.
         close = self.tokenizer.token_to_id("</think>")
         chat_format = replace(QWEN, think_end_id=close)
@@ -704,7 +715,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                     "<tool_call>\n<function=echo>\n<parameter=text>\nx\ny\n"
                     "</parameter>\n</function>\n</tool_call>"
                 )
-                _, calls, _ = project(text, tool_policy({"echo": schema}))
+                _, calls, _ = read_output(text, tool_policy({"echo": schema}))
                 self.assertEqual(
                     json.loads(calls[0]["function"]["arguments"]), {"text": "x\ny"}
                 )
@@ -751,6 +762,110 @@ class StructuredToolGrammarTest(unittest.TestCase):
         self.assertEqual(matcher.validate_tokens(encode(" ").ids), 0)
         self.assertTrue(matcher.consume_tokens(encode("</function>\n</tool_call>").ids))
         self.assertTrue(matcher.is_accepting())
+
+    def test_a_strict_tool_whose_parameters_say_nothing_takes_no_arguments(self):
+        # Only annotations and identifiers: strict mode reads an object without
+        # properties.
+        for parameters in NO_ARGUMENT_PARAMETERS:
+            with self.subTest(parameters=parameters):
+                tools = strict_tools(
+                    {"function": {"name": "ping", "parameters": parameters}}
+                )
+                self.assertEqual(
+                    policy("required", tools=tools).argument_schemas["ping"],
+                    {
+                        "properties": {},
+                        "required": [],
+                        "additionalProperties": False,
+                        "type": "object",
+                    },
+                )
+                grammar = tool_schema.tool_grammar(
+                    policy("required", tools=tools), False, chat_format=QWEN
+                )
+                encode = self.tokenizer.encode
+                opening = encode("<tool_call>\n<function=ping>\n").ids
+                matcher = LLMatcher(self.guidance, grammar)
+                self.assertTrue(matcher.consume_tokens(opening))
+                # Only the call's close may follow: of the parameter's tokens
+                # the opening "<" is the close's own, and "p" is refused.
+                extra = encode("<parameter=extra>\n1\n</parameter>\n").ids
+                self.assertLess(matcher.validate_tokens(extra), 2)
+                matcher = LLMatcher(self.guidance, grammar)
+                self.assertTrue(matcher.consume_tokens(opening))
+                self.assertTrue(
+                    matcher.consume_tokens(encode("</function>\n</tool_call>").ids)
+                )
+                self.assertTrue(matcher.is_accepting())
+
+    def test_a_strict_json_tool_takes_an_object_its_parameters_close(self):
+        # Though they name no type.
+        tokenizer = inkling2_tokenizer()
+        chat_format = inkling2_format(tokenizer)
+        eos_id = tokenizer.convert_tokens_to_ids("<|content_model_end_sampling|>")
+        ready = wire.ReadyEvent(4, 4096, False, len(tokenizer), 9, (eos_id,))
+        factory = constraints.ConstraintFactory(
+            constraints.ConstraintFactory.table(
+                tokenizer, chat_format, ready.vocabulary_size
+            ),
+            ready,
+        )
+        cases = [(parameters, {}) for parameters in NO_ARGUMENT_PARAMETERS]
+        fields = {"properties": {"q": {"type": "string"}}}
+        cases.append((fields, {"q": "x"}))
+        cases.append(({"$defs": {"args": fields}, "$ref": "#/$defs/args"}, {"q": "x"}))
+        cases.append(
+            (
+                {
+                    "type": "object",
+                    "properties": {"q": {"allOf": [{"type": "string"}]}},
+                },
+                {"q": "x"},
+            )
+        )
+        for parameters, arguments in cases:
+            with self.subTest(parameters=parameters):
+                tools = strict_tools(
+                    {"function": {"name": "ping", "parameters": parameters}}
+                )
+                grammar = tool_schema.tool_grammar(
+                    policy("required", tools=tools), False, chat_format=chat_format
+                )
+                call = inkling2_call("ping", arguments)
+                body = '"args":' + json.dumps(arguments, separators=(",", ":"))
+                for text, accepted in (
+                    (call, True),
+                    (inkling2_call("ping", {**arguments, "extra": 1}), False),
+                    (inkling2_call("ping", {"extra": 1}), False),
+                    (call.replace(body, '"args":"x"'), False),
+                    (call.replace(body, '"args":1'), False),
+                ):
+                    matcher = factory.create(grammar).matcher
+                    tokens = tokenizer.encode(text, add_special_tokens=False)
+                    self.assertEqual(
+                        matcher.consume_tokens(tokens) and matcher.is_accepting(),
+                        accepted,
+                    )
+
+    def test_strict_closing_reads_only_the_definitions_a_reference_reaches(self):
+        # An allOf in a definition nothing refers to extends no schema that applies.
+        for keyword in ("$defs", "definitions"):
+            with self.subTest(keyword=keyword):
+                unused = {"u": {"allOf": [{"type": "string"}]}}
+                schema = {"type": "object", "properties": {"q": {}}, keyword: unused}
+                strict = tool_schema._strict_schema(schema)
+                self.assertIs(strict.get("additionalProperties"), False)
+                reached = {
+                    "type": "object",
+                    "properties": {"q": {"$ref": f"#/{keyword}/u"}},
+                    keyword: unused,
+                }
+                self.assertIs(tool_schema._strict_schema(reached), reached)
+                # A nested pointer names the same definition, including
+                # escaped names and percent-encoded fragments.
+                reached[keyword] = {"u/v ~": unused["u"]}
+                reached["properties"]["q"]["$ref"] = f"#/{keyword}/u~1v%20~0/allOf/0"
+                self.assertIs(tool_schema._strict_schema(reached), reached)
 
     def test_control_tokens_are_masked_inside_json_strings(self):
         grammar = tool_schema.json_grammar(SCHEMA, False, chat_format=QWEN)
@@ -839,26 +954,32 @@ class StructuredToolProjectionTest(unittest.TestCase):
             {"type": "json_schema", "json_schema": {"schema": SCHEMA}}
         )
         return SimpleNamespace(
-            public_id="request", tool_policy=policy(), response_validator=validator
+            public_id="request",
+            chat_format=QWEN,
+            tool_policy=policy(),
+            response_validator=validator,
+            thinking=False,
+            answering=False,
+            reasoning_withheld=False,
         )
 
     def finalize(self, text, job, incomplete=False, size=None, stop_sequence=None):
-        """Project `text` as a request does, whole or in chunks of `size`
-        characters, and finalize it as the token limit or `stop_sequence`
-        ended it. Returns the content, the calls and the text the stream
-        sends, the finish's owed text included."""
-        projector = model_output.StreamingToolCallProjector(
-            job.tool_policy, job.public_id, True, syntax=QWEN_XML
-        )
-        events = put(projector, text, size)
+        """What a request collects of `text`, whole or in chunks of `size`, as the limit or
+        `stop_sequence` ended it: the content, the calls and the text streamed."""
+        size = size or len(text)
         result = SimpleNamespace(
-            reason="length" if incomplete else "stop", stop_sequence=stop_sequence
+            reason="length" if incomplete else "stop",
+            stop_sequence=stop_sequence,
+            text_starts=(),
         )
-        cut_in_call = projector.in_call and (incomplete or stop_sequence is not None)
-        content, calls, owed = api.FrontendHandler._finalize_content(
-            None, "", job, result, projector, cut_in_call
+        events = [("text", text[at : at + size]) for at in range(0, len(text), size)]
+        handler = mock.Mock()
+        handler.next_event.side_effect = [*events, ("done", result)]
+        streamed = []
+        collected = api.FrontendHandler.collect(
+            handler, job, on_text=lambda _, piece: streamed.append(piece)
         )
-        return content, calls, streamed_text(events + owed)
+        return collected.content, collected.tool_calls, "".join(streamed)
 
     def test_json_tool_spellings_stream_as_text_at_every_split(self):
         text = json.dumps({"answer": 42, "marker": CALL})
@@ -866,11 +987,9 @@ class StructuredToolProjectionTest(unittest.TestCase):
         self.assertEqual(self.finalize(text, job), (text, [], text))
         for split in range(len(text) + 1):
             with self.subTest(split=split):
-                projector = model_output.StreamingToolCallProjector(
-                    job.tool_policy, job.public_id, True, syntax=QWEN_XML
-                )
-                events = projector.put(text[:split]) + projector.put(text[split:])
-                content, calls, owed = projector.finish(False)
+                reader = Reader(job.tool_policy, job.public_id, True, syntax=QWEN_XML)
+                events = reader.put(text[:split]) + reader.put(text[split:])
+                content, calls, owed = reader.finish(False)
                 self.assertEqual((content, calls), (text, []))
                 self.assertTrue(all(kind == "content" for kind, _ in events + owed))
                 self.assertEqual(streamed_text(events + owed), text)
@@ -923,13 +1042,11 @@ class StructuredToolProjectionTest(unittest.TestCase):
         payload = ' \n{"text":"<tool_call>\\n<function=weather> and </think>"}'
         for width in (1, 2, 7, len(payload)):
             with self.subTest(width=width):
-                projector = model_output.StreamingToolCallProjector(
-                    policy, "test", structured=True, syntax=QWEN_XML
-                )
+                reader = Reader(policy, "test", structured=True, syntax=QWEN_XML)
                 events = []
                 for start in range(0, len(payload), width):
-                    events.extend(projector.put(payload[start : start + width]))
-                content, _, owed = projector.finish(False)
+                    events.extend(reader.put(payload[start : start + width]))
+                content, _, owed = reader.finish(False)
                 self.assertEqual(content, payload)
                 self.assertTrue(all(kind == "content" for kind, _ in events + owed))
                 self.assertEqual("".join(value for _, value in events + owed), payload)

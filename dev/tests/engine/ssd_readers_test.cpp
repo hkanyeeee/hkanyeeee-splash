@@ -7,7 +7,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -16,6 +18,7 @@
 
 using namespace splash::model;
 using splash::test::require;
+using splash::test::timeBound;
 
 namespace {
 
@@ -208,11 +211,41 @@ void haltLeavesTheTakenRunning() {
   for (size_t index = 0; index < taken; ++index)
     require(!batch->ended(index) && !runs.counts[index].load(), "a halted batch waited for a task a reader took");
   gate.open();
-  for (size_t index = 0; index < taken; ++index)
-    while (!batch->ended(index)) std::this_thread::yield();
+  for (size_t index = 0; index < taken; ++index) batch->wait(index);
   require(runs.eachOnce(0, taken), "a task a reader took did not end after halt()");
   pool.stop(*batch);
   require(batch->taken() == taken && runs.noneFrom(taken), "a halted batch ran more tasks, or stop() changed it");
+}
+
+// The last task may end before stop() lowers the count that finish() waits for.
+void finishReturnsOnceStopped() {
+  SsdReaders pool(0);
+  for (int round = 0; round < 100; ++round) {
+    std::atomic<bool> began = false;
+    const auto batch = pool.start(1 << 20, [&](size_t) { began.store(true, std::memory_order_relaxed); }, 1);
+    std::promise<void> ran, waited;
+    std::thread runner([&] {
+      pool.finish(*batch);
+      ran.set_value();
+    });
+    while (!began.load()) std::this_thread::yield();
+    std::thread waiter([&] {
+      pool.finish(*batch);
+      waited.set_value();
+    });
+    // Time for the waiter to wait.
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(timeBound(0.2)));
+    pool.stop(*batch);
+    const std::chrono::duration<double, std::milli> bound(timeBound(1000));
+    if (ran.get_future().wait_for(bound) != std::future_status::ready ||
+        waited.get_future().wait_for(bound) != std::future_status::ready) {
+      // The thread that still waits can be neither joined nor destroyed.
+      std::cerr << "ssd_readers_test: FAIL: a finish() still waited after stop() returned\n";
+      std::_Exit(EXIT_FAILURE);
+    }
+    runner.join();
+    waiter.join();
+  }
 }
 
 void runNowPassesTheBackground() {
@@ -235,9 +268,7 @@ void runNowPassesTheBackground() {
   });
   const int during = backgroundStarted.load() - before;
   require(now.eachOnce(0, now.counts.size()), "a batch run beside a background batch did not run every task once");
-  // A reader starts at most the background task it was about to take as the
-  // batch began and one as it ended; waiting behind the background, the batch
-  // would see hundreds start.
+  // A reader finishes the task it was about to take; waiting behind the background, it would start hundreds.
   require(during <= 8, "a batch run now waited behind a background batch (" + std::to_string(during) +
                            " background tasks started while it ran)");
   pool.stop(*batch);
@@ -245,7 +276,7 @@ void runNowPassesTheBackground() {
           "a background batch ran a task other than once");
 }
 
-// One reader runs background batches in the order they came, batch by batch.
+// One reader runs background batches in the order they came, batch by batch, and an idle one last.
 void backgroundRunsTheOldestFirst() {
   SsdReaders pool(1);
   Gate gate;
@@ -262,7 +293,7 @@ void backgroundRunsTheOldestFirst() {
   std::vector<size_t> order;
   std::atomic<size_t> ran = 0;
   std::vector<std::shared_ptr<SsdReaders::Batch>> batches;
-  for (size_t batch = 0; batch < 3; ++batch)
+  for (const size_t batch : {2, 0, 1})
     batches.push_back(pool.start(
         4,
         [&, batch](size_t index) {
@@ -270,7 +301,7 @@ void backgroundRunsTheOldestFirst() {
           order.push_back(batch * 4 + index);
           ++ran;
         },
-        1));
+        1, {}, batch == 2));
   gate.open();
   while (ran.load() < 12) std::this_thread::yield();
   for (const auto &batch : batches) pool.stop(*batch);
@@ -339,6 +370,7 @@ int main() {
     finishWaitsForTheEnd();
     stopLeavesTheRestUnread();
     haltLeavesTheTakenRunning();
+    finishReturnsOnceStopped();
     runNowPassesTheBackground();
     backgroundRunsTheOldestFirst();
     criticalBusyWhileABatchRunsNow();

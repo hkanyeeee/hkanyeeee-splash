@@ -4,6 +4,7 @@
 // would a real installation's, and the volumes their SSD caches find.
 
 #include "GgufFixtures.hpp"
+#include "MuseGlimmerFixtures.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
 #include "TestGguf.hpp"
@@ -27,18 +28,16 @@
 
 namespace splash::test {
 
-// A small model whose weights load and whose geometry the runtime plans:
-// four target and two draft layers of the 2048-wide hidden state a compiled
-// draft attention takes, the draft reading a GDN layer and the attention
-// layer, with Qwen3.8-27B's attention and GDN heads and a two-block vision
-// tower.
+// A small model whose weights load: four target and two draft layers of the 2048-wide hidden state a compiled draft
+// attention takes, with Qwen3.8-27B's heads and a two-block vision tower.
 struct PlannedModel final {
   model::Qwen3_8Layout target;
   model::DFlashDraftLayout draft;
   ops::VisionLayout vision;
 };
 
-inline PlannedModel plannedModel() {
+// Its draft's attention heads are `draftHeads`, 32 over 8 by default.
+inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   PlannedModel result;
   model::Qwen3_8Layout &target = result.target;
   target.layers = 4;
@@ -47,9 +46,12 @@ inline PlannedModel plannedModel() {
   target.stopTokens = {1022, 1023};
   // Not the Qwen tokenizer's 248,320 tokens: its draft proposes from all of them.
   target.draftVocabulary = {};
+  target.narrowDraftVocabulary = {};
   target.intermediateSize = 1024;
   constexpr std::array<uint32_t, 2> draftReads{1, 3};
-  result.draft = model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads);
+  result.draft =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads, draftHeads,
+                         target.rmsEpsilon);
   ops::VisionLayout &vision = result.vision;
   vision.depth = 2;
   vision.hiddenSize = 128;
@@ -64,12 +66,13 @@ inline PlannedModel plannedModel() {
   return result;
 }
 
-// A model under root whose weights load, which nothing but the host
-// refuses: `name` names its descriptor and build.
+// A model under root whose weights load, which nothing but the host refuses.
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
-                                                     const std::string &name) {
-  const PlannedModel planned = plannedModel();
-  static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision));
+                                                     const std::string &name,
+                                                     model::DraftAttentionHeads draftHeads = {},
+                                                     SyntheticFill fill = SyntheticFill::Zeros) {
+  const PlannedModel planned = plannedModel(draftHeads);
+  static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
   config.modelRoot = root;
@@ -81,12 +84,8 @@ inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, c
   config.hostMemory = [] {
     return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
   };
-  // The tests of this model check the start's memory and context rules, not
-  // the Neural Engine split, which takes its 2048-wide FFN: it stays off. The
-  // split fails at every start here (its check against the GPU alone is 0/0
-  // on these zero weights), so a start would serve the GPU alone at the
-  // split's smaller context, after freeing the prefill arena its setup
-  // borrowed just before the KV runway.
+  // The split would fail at every start here, as its check against the GPU is 0/0 on zero weights, and the start would
+  // then serve a smaller context.
   config.aneFfn.enabled = false;
   return config;
 }
@@ -107,20 +106,19 @@ reading(std::optional<engine::DiskVolume> volume) {
 inline constexpr uint32_t kMoeExperts = 128;
 inline constexpr uint32_t kMoeLayers = 8;
 
-// A MoE model under root whose weights load: the planned model's draft and
-// vision tower beside kMoeLayers layers of Qwen3.6-35B-A3B's geometry, each
-// with kMoeExperts routed experts, eight a token. Its experts above their
-// smallest store, a layer's, take more than the arenas of its prefill groups
-// and the first 64K tokens of its KV.
-inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const std::filesystem::path &root) {
+// A MoE model under root whose weights load, of Qwen3.6-35B-A3B's geometry. Its experts above their smallest store take
+// more than its prefill groups' arenas and the KV of 64K tokens.
+inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                SyntheticFill fill = SyntheticFill::Zeros) {
   const PlannedModel planned = plannedModel();
   model::Qwen3_6MoeLayout target;
   target.layers = kMoeLayers;
   target.vocabularySize = planned.target.vocabularySize;
   target.stopTokens = planned.target.stopTokens;
   target.draftVocabulary = planned.target.draftVocabulary;
+  target.narrowDraftVocabulary = planned.target.narrowDraftVocabulary;
   target.experts = kMoeExperts;
-  static_cast<void>(test::writeSyntheticModel(root, target, planned.draft, planned.vision));
+  static_cast<void>(test::writeSyntheticModel(root, target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
   config.modelRoot = root;
@@ -134,13 +132,8 @@ inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const 
   return config;
 }
 
-// A Qwen3.8-Flash-Next model under root whose weights load, a block-sparse
-// target whose KV spills: a GGUF of its family's tensors
-// (gguf_fixtures::targetTensors) with its attention, GDN, indexer and PLE
-// heads but a hidden state of 256 values, a vocabulary of 256 tokens, eight
-// layers, every second one full attention, and four routed experts a layer,
-// a PLE table of `pleRows` rows, and a draft of one layer that reads four of
-// them; no vision tower.
+// A Qwen3.8-Flash-Next model under root whose weights load, whose K/V spills: its family's heads, but a hidden state of
+// 256, eight layers and a PLE table of `pleRows` rows; no vision tower.
 inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, const std::filesystem::path &root,
                                                       uint64_t pleRows = gguf_fixtures::kPleTableRows) {
   model::Qwen4ExpLayout target;
@@ -152,6 +145,7 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   target.stopTokens = {250, 251};
   // Not the Qwen tokenizer's 248,320 tokens: its draft proposes from all of them.
   target.draftVocabulary = {};
+  target.narrowDraftVocabulary = {};
   target.pleEosToken = 250;
   target.pleImageToken = 253;
   target.experts = 4;
@@ -180,7 +174,8 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
                   test::gguf::file(keys, gguf_fixtures::targetTensors(target, types, pleRows)));
   constexpr std::array<uint32_t, 4> draftReads{1, 3, 5, 7};
   const model::DFlashDraftLayout draft =
-      model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads);
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads, {},
+                         target.rmsEpsilon);
   test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
@@ -190,6 +185,38 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
                                             model::VisionSource::None);
   config.model.sourceIdentity = "synthetic";
   config.buildId = "flash-next-test";
+  config.hostMemory = [] {
+    return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
+  };
+  return config;
+}
+
+// A Muse Glimmer model under root whose weights load: its family's heads and window, but a hidden state of 2048 and
+// four layers; no vision tower. Hashed weights are the GGUF's random values.
+inline engine::RuntimeResourcesConfig museGlimmerConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                        SyntheticFill fill = SyntheticFill::Zeros) {
+  const model::MuseGlimmerLayout target = gguf_fixtures::museGlimmerLayout(2048, 1024, 1024);
+  std::filesystem::create_directories(root / "target");
+  const gguf_fixtures::TensorTypes types = gguf_fixtures::museGlimmerTypes();
+  gguf_fixtures::writeMuseGlimmerGguf(root / "target" / "model.gguf",
+                                      fill == SyntheticFill::Hashed
+                                          ? gguf_fixtures::museGlimmerRandomTensors(target, types, 2400)
+                                          : gguf_fixtures::museGlimmerTensors(target, types),
+                                      target);
+  constexpr std::array<uint32_t, 2> draftReads{1, 3};
+  const model::DFlashDraftLayout draft =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, target.rotaryTheta, draftReads,
+                         {.longestBlock = SPLASH_DRAFT_LONG_QUERY_ROWS},
+                         target.rmsEpsilon);
+  test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft), fill);
+  engine::RuntimeResourcesConfig config;
+  config.metallibPath = metallibPath;
+  config.modelRoot = root;
+  config.model = model::makeModelDescriptor("muse-glimmer-test", target, draft,
+                                            ops::visionLayout(target.visionTower, target.hiddenSize),
+                                            model::TargetSource::Gguf, model::VisionSource::None);
+  config.model.sourceIdentity = "synthetic";
+  config.buildId = "muse-glimmer-test";
   config.hostMemory = [] {
     return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
   };

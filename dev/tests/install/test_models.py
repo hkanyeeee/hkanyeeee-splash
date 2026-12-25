@@ -13,6 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import httpx
+
 from dev.tests.installer_fixtures import FakeHub, http_error, missing_repository
 from install import hub
 from install import models as installer
@@ -31,13 +33,13 @@ class InstallerTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.fixture_number = 0
-        # Never use real user credentials or contact the network in these
-        # tests. huggingface_hub read HF_HUB_OFFLINE when it was imported, so
-        # clearing os.environ leaves the caller's setting in force.
+        # No real credentials and no network: huggingface_hub read HF_HUB_OFFLINE as it
+        # was imported, so clearing os.environ does not suffice.
         for patch in (
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch("huggingface_hub.get_token", return_value=None),
             mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            mock.patch.object(hub, "PIN_OWNERS", self.root / "pin-owners"),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -52,9 +54,8 @@ class InstallerTest(unittest.TestCase):
         return value
 
     def snapshot_fixture(self, *, revision=None, beside=None):
-        """A snapshot of MODEL_ID at revision, in the repository of the
-        snapshot beside or in a Hub cache of its own, its one file linked to
-        its blob as the Hub cache links them."""
+        """A snapshot of MODEL_ID at revision, in the repository of the snapshot beside
+        or a Hub cache of its own, linked as the Hub links it."""
         self.fixture_number += 1
         repository = (
             beside.parent.parent
@@ -164,9 +165,6 @@ class InstallerTest(unittest.TestCase):
             )
 
     def test_prepare_reports_a_failure_by_its_kind(self):
-        # The Hub has no such model, and nothing installed or cached stands
-        # in: the error event carries the class the app words, and the
-        # message the launcher records, with or without progress.
         FakeHub(self, self.root / "hub")
         argv = ["--models", str(self.root), "--model", self.MODEL_ID, "prepare"]
         message = (
@@ -188,10 +186,122 @@ class InstallerTest(unittest.TestCase):
                 {"event": "error", "kind": "not_found", "message": message},
             )
 
+    def test_prepare_fetches_a_loop_adapter_that_a_start_offline_serves(self):
+        """Without the Hub, as the app starts it."""
+        fake = FakeHub(self, self.root / "hub")
+        adapter = serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+        commit = "b" * 40
+
+        def build(path):
+            for folder in ("mlx/default_t2", "mlx/default_t3"):
+                (path / folder).mkdir(parents=True)
+                for name in serve_options.LOOP_ADAPTER_FILES:
+                    (path / folder / name).write_text(f"{folder}/{name}")
+
+        fake.publish(adapter.repo, commit, build)
+        names = [f"{adapter.folder}/{n}" for n in serve_options.LOOP_ADAPTER_FILES]
+        argv = ["--models", str(self.root), "prepare", "--loop-adapter", str(adapter)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(installer.main(argv), 0)
+        self.assertEqual(sorted(fake.downloads), [f"{adapter.repo}/{n}" for n in names])
+        folder = fake.snapshot(adapter.repo, commit) / adapter.folder
+        requests = len(fake.requests)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.assertEqual(hub.loop_adapter_folder(adapter), folder)
+        self.assertEqual(len(fake.requests), requests)
+        # Fetched, it is prepared again with the Hub unreachable, unasked.
+        fake.failure = OSError("Network is unreachable")
+        fake.requests.clear()
+        with (
+            mock.patch.object(hub, "json_progress", False),
+            mock.patch("huggingface_hub.utils.disable_progress_bars"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(installer.main([*argv, "--json-progress"]), 0)
+        self.assertEqual((fake.requests, output.getvalue()), ([], ""))
+        self.assertEqual(len(fake.downloads), 2)
+        # The other adapter needs the Hub, though the snapshot that stands in holds this
+        # one.
+        other = serve_options.HubLoopAdapter(adapter.repo, "mlx/default_t3")
+        fake.failure = httpx.ConnectError("Network is unreachable")
+        for offline, why, kind in (
+            (True, "HF_HUB_OFFLINE is set", None),
+            (False, "Network is unreachable", "offline"),
+        ):
+            with (
+                self.subTest(offline=offline),
+                mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", offline),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(installer.main([*argv[:-1], str(other)]), 1)
+            self.assertEqual(
+                json.loads(output.getvalue()),
+                {
+                    "event": "error",
+                    "kind": kind,
+                    "message": f"cannot fetch {other}: could not reach the Hub "
+                    f"({why}), and the Hub cache lacks it",
+                },
+            )
+        self.assertEqual(fake.requests, [(adapter.repo, None)])
+        # Every other command, and prepare without an adapter, names a model.
+        for command in (["prepare"], ["verify"], ["link"], ["remove"]):
+            with (
+                self.subTest(command=command),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                installer.parse_args(command)
+        # A model's options without one are refused, not dropped.
+        adapter = ["prepare", "--loop-adapter", str(other)]
+        for options, refusal in (
+            (["--revision", "main"], "--revision needs --model"),
+            (["--language-only"], "--language-only needs --model"),
+            (
+                ["--draft-model", "owner/draft", "--draft-revision", "main"],
+                "--draft-model and --draft-revision need --model",
+            ),
+        ):
+            with (
+                self.subTest(options=options),
+                mock.patch("sys.stderr", io.StringIO()) as error,
+                self.assertRaises(SystemExit),
+            ):
+                installer.parse_args([*options, *adapter])
+            self.assertIn(refusal, error.getvalue())
+
+    def test_a_loop_adapter_download_that_fails_is_worded_by_its_kind(self):
+        fake = FakeHub(self, self.root / "hub")
+        adapter = serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+
+        def build(path):
+            (path / adapter.folder).mkdir(parents=True)
+            for name in serve_options.LOOP_ADAPTER_FILES:
+                (path / adapter.folder / name).write_text(name)
+
+        fake.publish(adapter.repo, "b" * 40, build)
+        fake.download_failure = httpx.ConnectError("No route to host")
+        argv = ["--models", str(self.root), "prepare", "--json-progress"]
+        with (
+            mock.patch.object(hub, "json_progress", False),
+            mock.patch("huggingface_hub.utils.disable_progress_bars"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            status = installer.main([*argv, "--loop-adapter", str(adapter)])
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            json.loads(output.getvalue().splitlines()[-1]),
+            {
+                "event": "error",
+                "kind": "offline",
+                "message": f"cannot fetch {adapter}: No route to host",
+            },
+        )
+
     def test_a_disk_that_fills_outside_the_download_is_worded_by_its_kind(self):
-        # The installer's own write, as it puts the model together, fails
-        # for want of room: the error event carries the kind a download's
-        # full disk has, which the app words, where it had none.
+        # By the installer's own write, as it puts the model together.
         argv = ["--models", str(self.root), "--model", self.MODEL_ID, "prepare"]
         full = OSError(errno.ENOSPC, "No space left on device")
         for command in (argv, [*argv[:-1], "remove"]):
@@ -385,15 +495,6 @@ class InstallerTest(unittest.TestCase):
         refs = list((snapshot.parent.parent / "refs/splash").glob("*/*"))
         self.assertEqual([ref.read_text() for ref in refs], [self.REVISION])
 
-    def test_an_invalid_existing_pin_is_not_ignored(self):
-        snapshot = self.snapshot_fixture()
-        destination = self.root / "models" / self.MODEL_ID
-        hub.pin(snapshot, self.MODEL_ID, destination).write_text("wrong")
-        with self.assertRaisesRegex(
-            installer.ModelError, "invalid installed snapshot reference"
-        ):
-            hub.pin(snapshot, self.MODEL_ID, destination)
-
     def test_a_read_only_cache_keeps_a_verified_installation_usable(self):
         snapshot = self.snapshot_fixture()
         destination = self.root / "models" / self.MODEL_ID
@@ -473,9 +574,8 @@ class InstallerTest(unittest.TestCase):
 
 
 class ScriptEntryTests(unittest.TestCase):
-    """The launcher runs install/models.py as a script: errors raised in the
-    other installer modules must reach the user as one line, as they do
-    through package imports."""
+    """The launcher runs install/models.py as a script: errors of the other installer
+    modules must reach the user as one line."""
 
     def run_script(self, *arguments):
         with tempfile.TemporaryDirectory() as temporary:

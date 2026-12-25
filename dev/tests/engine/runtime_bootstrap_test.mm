@@ -8,6 +8,7 @@
 #include "TestModel.hpp"
 #include "ane/Program.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -151,11 +152,17 @@ public:
 
   std::vector<uint32_t> prefillRowClasses() const override { return {}; }
   std::string activationsDescription(uint32_t) const override { return "bf16"; }
-  model::WarmupStepResult warmupPrefill(uint32_t rows) override {
+  model::WarmupStepResult warmupPrefill(uint32_t rows, model::PrefillWarmup warmupKind) override {
     if (!rows || rows > model::ExecutionLimits::prefillTokenBudget)
       throw std::invalid_argument("invalid prefill warmup rows");
     prefillRows.push_back(rows);
+    prefillWarmups.push_back(warmupKind);
     return warmup(0);
+  }
+  bool runsDecodeWarmup(uint32_t width) const override {
+    using model::ExecutionLimits;
+    return width == 1 || (firstStart && std::ranges::binary_search(
+                                            ExecutionLimits::measuredLanes(ExecutionLimits::maximumBatchWidth), width));
   }
   model::WarmupStepResult warmupDecodeBatch(uint32_t width) override {
     if (width < 1 || width > model::ExecutionLimits::maximumBatchWidth) {
@@ -163,13 +170,12 @@ public:
     }
     return warmup(static_cast<int>(width));
   }
-  model::WarmupStepResult prepareDecodeBatch(uint32_t width) override {
-    if (width < 1 || width > model::ExecutionLimits::maximumBatchWidth) {
-      throw std::invalid_argument("invalid decode width");
+  void prepareDecodeBatches(std::span<const uint32_t> widths, const std::function<void(uint32_t)> &prepared) override {
+    for (const uint32_t width : widths) {
+      preparedWidths.push_back(width);
+      if (prepareHook) prepareHook(width);
+      prepared(width);
     }
-    preparedWidths.push_back(width);
-    if (prepareHook) prepareHook(width);
-    return {"prepared", 1.0, {}};
   }
   model::WarmupStepResult warmupCompositeStateRestore() override {
     return warmup(5);
@@ -183,6 +189,8 @@ public:
 
   std::vector<int> calls;
   std::vector<uint32_t> prefillRows;
+  std::vector<model::PrefillWarmup> prefillWarmups;
+  bool firstStart = true;
   // The widths whose pipelines a start created without their warmup, and
   // what a test has each preparation do.
   std::vector<uint32_t> preparedWidths;
@@ -206,10 +214,8 @@ private:
 
 class Harness final {
 public:
-  explicit Harness(int throwingStep = -1)
-      : backing_(model::ExecutionLimits::warmupKvPages, 4096, 4),
-        pool_(backing_, model::ExecutionLimits::warmupKvPages),
-        executor_(throwingStep) {}
+  explicit Harness(int throwingStep = -1, uint32_t runwayPages = model::ExecutionLimits::warmupKvPages)
+      : backing_(runwayPages, 4096, 4), pool_(backing_, runwayPages), executor_(throwingStep) {}
 
   Executor &executor() noexcept { return executor_; }
   KvPool &pool() noexcept { return pool_; }
@@ -258,6 +264,10 @@ void testAllNativeWarmupsPrecedeReady() {
   require(harness.executor().prefillRows ==
               std::vector<uint32_t>({model::ExecutionLimits::prefillTokenBudget, 1, 9, 17, 33}),
           "bootstrap did not warm a prefill of maximum rows and one of each row class");
+  using enum model::PrefillWarmup;
+  require(harness.executor().prefillWarmups ==
+              std::vector({RunFirstLayers, PipelinesOnly, PipelinesOnly, PipelinesOnly, PipelinesOnly}),
+          "bootstrap ran more than the first layers of the largest prefill");
   require(report.warmup.prefillRowClasses == WarmupStepStatus::Complete &&
               report.warmup.decodeBatches[2] == WarmupStepStatus::Complete,
           "bootstrap report omitted the row classes' prefills or the real B3 graph");
@@ -348,9 +358,81 @@ void testBudgetLimitedWarmupTriesOnlyWidthsThatFit() {
   }
 }
 
-// At the tightest budgets a width's preparation may fail, for memory or
-// anything else: the start serves as it did without it, every width the
-// budget kept from its warmup MemoryLimited, the rest warmed.
+// The restore warmup caches a state beside the lanes the decodes warmed,
+// taking one they left idle (Runtime::warmupCompositeStateRestore), and the
+// audit counts it with them and with what the start holds from its outset:
+// the KV runway and, on a target that spills, its Index runway and readers'
+// tables (KvSpillPlan::heldBytes). The decodes leave the restore its room,
+// and where a lane and its state do not fit beside what the start holds, the
+// restore is what memory keeps from its warmup. Every budget from the least
+// the plan takes to four lanes more starts on the runway that least counts,
+// a third of the cached state apart or of what a spilling start holds where
+// that is less (a 27B of 8 lanes on a 24 GB M6 failed its start's audit by
+// 15 MiB: its decodes' lanes left 26 MiB beside a cached state of 41); a
+// target that spills from the least its floors take (planStreamedMemory),
+// here what it holds and the hot block cache's floor, which no start
+// allocates.
+void testWarmupLeavesTheRestoreItsState() {
+  ModelMemoryProfile spilling = test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB);
+  spilling.targetKvLayout = test::sparseKvLayout();
+  // Qwen3.8-Flash-Next's: its Index runway, its readers' tables with two
+  // staging buffers, and its hot block cache's floor.
+  spilling.spill = {.enabled = true,
+                    .hotFloorBytes = 613'416'960,
+                    .indexRunwayBytes = 6'291'456,
+                    .tableBytes = 589'824,
+                    .floorBytes = 6'881'280 + 613'416'960};
+  uint32_t restored = 0, kept = 0;
+  for (const ModelMemoryProfile &profile : {test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB), spilling}) {
+    const EngineMemoryPlan least = test::requireMemoryPlan(device(), profile);
+    const KvSpillPlan &spill = profile.spill;
+    const uint64_t lane = least.breakdown().laneStateBytes;
+    const uint64_t cached = profile.footprint.restoreStateBytes;
+    require(cached && cached < lane, "the test model's cached state is not less than its lane's state");
+    const kv::Layout &layout = profile.targetKvLayout;
+    const uint32_t runwayPages = model::ExecutionLimits::runwayPages(
+        layout.minimumExtentPages(), least.breakdown().maximumBatchWidth, layout.blockPages());
+    const uint64_t apart = (spill.enabled ? std::min(cached, spill.heldBytes()) : cached) / 3;
+    for (uint64_t extra = 0; extra <= 4 * lane; extra += apart) {
+      const EngineMemoryPlan plan = test::requireMemoryPlan(
+          device(), profile, least.breakdown().minimumRequiredBytes + spill.floorBytes + extra);
+      const auto &budget = plan.breakdown();
+      Harness harness(-1, runwayPages);
+      const uint64_t runway = uint64_t{runwayPages} * budget.kvPageBytes;
+      // The memory the warmups allocated: the lanes of the widest decode they
+      // ran, and the state the restore cached, where it ran; beside what the
+      // start holds, its runway and a spilling start's Index runway and tables.
+      const auto allocated = [&] {
+        uint64_t lanes = 0;
+        bool cachedOne = false;
+        for (const int step : harness.executor().calls) {
+          if (step >= 1 && static_cast<uint32_t>(step) <= budget.maximumBatchWidth)
+            lanes = std::max<uint64_t>(lanes, static_cast<uint64_t>(step));
+          cachedOne |= step == 5;
+        }
+        ActualMemoryReport actual = validActual(plan, runway + spill.indexRunwayBytes);
+        actual.stateAllocatedBytes = lanes * lane + (cachedOne ? cached : 0);
+        actual.spilledKvTableBytes = spill.tableBytes;
+        actual.backendAllocatedBytes += actual.stateAllocatedBytes - lane + spill.tableBytes;
+        actual.deviceCurrentAllocatedBytes = actual.devicePeakAllocatedBytes = actual.backendPeakAllocatedBytes =
+            actual.backendAllocatedBytes;
+        return actual;
+      };
+      const RuntimeBootstrapReport report = ServingRuntime::requireWarmup(
+          plan, {}, harness.executor(), harness.pool(), harness.recorder(), allocated);
+      requireReady(report);
+      const bool restoreFits = budget.dynamicBudgetBytes - runway - spill.heldBytes() >= lane + cached;
+      require(report.warmup.compositeStateRestore ==
+                  (restoreFits ? WarmupStepStatus::Complete : WarmupStepStatus::MemoryLimited),
+              "the restore warmup ran where a lane and its state did not fit, or memory kept one that did");
+      require(harness.progress == counted(6, 6), "a warmup step memory kept was not counted done");
+      ++(restoreFits ? restored : kept);
+    }
+  }
+  require(restored && kept, "the budgets did not both keep the restore from its warmup and run it");
+}
+
+// A start whose preparation of the widths fails, for memory or anything else, serves as without it.
 void testAFailedPreparationStillServes() {
   const auto complete = memoryPlan().breakdown();
   const EngineMemoryPlan plan = test::requireMemoryPlan(
@@ -369,8 +451,37 @@ void testAFailedPreparationStillServes() {
     for (uint32_t lane = 1; lane < plan.breakdown().maximumBatchWidth; ++lane)
       require(report.warmup.decodeBatches[lane] == WarmupStepStatus::MemoryLimited,
               "a width whose preparation failed was reported warmed");
-    require(harness.executor().preparedWidths.size() == plan.breakdown().maximumBatchWidth - 1,
-            "a failed preparation stopped the others");
+  }
+}
+
+// A start warms the first width and those whose step costs it measures. Every other is Prepared once its pipelines are
+// created without a step, and stays Pending where that fails.
+void testUnmeasuredWidthsArePrepared() {
+  constexpr uint32_t lanes = std::min(16U, model::ExecutionLimits::maximumBatchWidth);
+  ModelMemoryProfile profile = test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB);
+  profile.footprint.runtime.lanes = lanes;
+  const EngineMemoryPlan plan = test::requireMemoryPlan(device(), profile);
+  for (const auto &[fails, firstStart] : {std::pair{false, true}, {true, true}, {false, false}}) {
+    Harness harness;
+    harness.executor().firstStart = firstStart;
+    harness.executor().prepareHook = [&](uint32_t) {
+      if (fails) throw std::logic_error("injected preparation failure");
+    };
+    const auto report = warmup(harness, plan);
+    requireReady(report);
+    std::vector<uint32_t> prepared;
+    for (uint32_t width = 1; width <= lanes; ++width) {
+      const bool warmed = harness.executor().runsDecodeWarmup(width);
+      if (!warmed && (!fails || prepared.empty())) prepared.push_back(width);
+      require(report.warmup.decodeBatches[width - 1] == (warmed  ? WarmupStepStatus::Complete
+                                                         : fails ? WarmupStepStatus::Pending
+                                                                 : WarmupStepStatus::Prepared),
+              "a width of " + std::to_string(width) + " lanes was reported other than as its warmup or "
+              "preparation went");
+    }
+    require(harness.executor().preparedWidths == prepared,
+            "a start prepared other widths than those it does not run");
+    require(harness.progress == counted(lanes + 2, lanes + 2), "a prepared width was not counted done");
   }
 }
 
@@ -415,24 +526,24 @@ void testOptionalAllocationFailuresAreMemoryLimited() {
 }
 
 void testResourceFailureClassificationSurvivesBootstrap() {
+  using Kind = protocol::StartFailureKind;
+  using Refused = metal::AllocationFailure;
   for (RuntimeResourceStage stage : {RuntimeResourceStage::ModelLoading,
                                     RuntimeResourceStage::MemoryPlanning}) {
-    for (RuntimeResourceFailure failure : {RuntimeResourceFailure::Other,
-                                          RuntimeResourceFailure::HostCapacity,
-                                          RuntimeResourceFailure::EngineCapacity,
-                                          RuntimeResourceFailure::DriverAllocation}) {
+    for (const auto &[failure, kind] : {std::pair{Refused::HostPressure, Kind::HostMemory},
+                                        std::pair{Refused::EngineBudget, Kind::MemoryBudget},
+                                        std::pair{Refused::DriverRejected, Kind::DriverAllocation}}) {
       // Text must neither opt a generic error into retries nor opt a real
       // capacity shortage out. Preserve the diagnostics through wrapping.
       for (const char *message : {
                "currently available; close memory-heavy applications and retry",
                "different diagnostic wording"}) {
-        RuntimeResourcesError resourceError(stage, message, "budget details",
-                                             failure);
+        RuntimeResourcesError resourceError(stage, metal::MetalAllocationError(message, failure), "budget details");
         RuntimeBootstrapError error(resourceError);
         const auto &report = error.report();
         require(report.stage == RuntimeBootstrapStage::ResourceAssembly &&
                     report.resourceStage == stage &&
-                    report.resourceFailure == failure &&
+                    report.kind == kind &&
                     report.message == message &&
                     report.budgetDescription == "budget details",
                 "bootstrap lost resource failure classification or diagnostics");
@@ -445,19 +556,19 @@ void testResourceFailureClassificationSurvivesBootstrap() {
   }
   RuntimeResourcesError unclassified(RuntimeResourceStage::BackendCreation,
                                       "currently available; close memory-heavy ");
-  require(RuntimeBootstrapError(unclassified).report().resourceFailure ==
-              RuntimeResourceFailure::Other,
+  require(RuntimeBootstrapError(unclassified).report().kind == Kind::Internal,
           "resource error became retryable without explicit classification");
 }
 
 void testRequiredWarmupPreservesAllocationFailure() {
   const EngineMemoryPlan plan = memoryPlan();
-  for (auto failure : {metal::AllocationFailure::HostPressure,
-                       metal::AllocationFailure::EngineBudget,
-                       metal::AllocationFailure::DriverRejected}) {
+  using Kind = protocol::StartFailureKind;
+  for (const auto &[failure, kind] : {std::pair{metal::AllocationFailure::HostPressure, Kind::HostMemory},
+                                      std::pair{metal::AllocationFailure::EngineBudget, Kind::MemoryBudget},
+                                      std::pair{metal::AllocationFailure::DriverRejected, Kind::DriverAllocation}}) {
     Harness harness;
     harness.executor().warmupHook =
-        [failure](int step, model::WarmupStepResult &) {
+        [failure = failure](int step, model::WarmupStepResult &) {
           if (step == 0)
             throw metal::MetalAllocationError("required allocation", failure);
         };
@@ -465,7 +576,7 @@ void testRequiredWarmupPreservesAllocationFailure() {
       static_cast<void>(warmup(harness, plan));
       throw std::runtime_error("required allocation refusal passed");
     } catch (const RuntimeBootstrapError &error) {
-      require(error.report().resourceFailure == resourceAllocationFailure(failure),
+      require(error.report().kind == kind,
               "required warmup erased allocation refusal classification");
     }
   }
@@ -483,7 +594,7 @@ void testFinalHostPressurePreventsReady() {
         }));
     throw std::runtime_error("final pressure check passed");
   } catch (const RuntimeBootstrapError &error) {
-    require(error.report().resourceFailure == RuntimeResourceFailure::HostCapacity,
+    require(error.report().kind == protocol::StartFailureKind::HostMemory,
             "final host pressure lost retryability");
   }
 }
@@ -537,7 +648,7 @@ void testWarmupErrorsCannotMasqueradeAsMemoryLimits() {
       } catch (const RuntimeBootstrapError &error) {
         require(error.report().stage == stages[step] &&
                     (failure == Failure::Allocation ||
-                     error.report().resourceFailure == RuntimeResourceFailure::Other) &&
+                     error.report().kind == protocol::StartFailureKind::Internal) &&
                     harness.executor().calls.back() == step,
                 "warmup failure was swallowed as a memory-limited success");
       }
@@ -607,10 +718,11 @@ void testTheSplitSetsUpLast() {
     if (rows) calls.push_back(0);
     require(report.stage == RuntimeBootstrapStage::Ready && before == std::vector<int>({0, 1, 2, 3, 4, 5}) &&
                 auditsBefore == 1 && audits == 2 && given && harness.executor().calls == calls &&
+                harness.executor().prefillWarmups.front() == model::PrefillWarmup::Run &&
                 (!rows || harness.executor().prefillRows.back() == rows) && harness.progress == counted(7, 7) &&
                 harness.pool().snapshot().pagesActive == 0,
-            "the split did not set up last, between the audits, as a step of its own, with its prefill of " +
-                std::to_string(rows) + " rows");
+            "the split did not set up last, between the audits, as a step of its own, after the whole of the largest "
+            "prefill and with its prefill of " + std::to_string(rows) + " rows");
   }
   {
     Harness harness;
@@ -696,7 +808,7 @@ void testStartupRetryWindowOpensAtFirstFailure() {
   // A refusal of host memory before the weights load.
   RuntimeBootstrapReport failure;
   failure.resourceStage = RuntimeResourceStage::ModelLoading;
-  failure.resourceFailure = RuntimeResourceFailure::HostCapacity;
+  failure.kind = protocol::StartFailureKind::HostMemory;
   StartupRetryWindow window(30s);
   // A slow start fails for the first time minutes in.
   const auto first = StartupRetryWindow::Clock::time_point{} + 5min;
@@ -726,12 +838,12 @@ void testStartupRetryWindowOpensAtFirstFailure() {
     require(window.retryUntil(failure, first + 90s) == first + 110s,
             "a failure without progress extended the retry window");
   }
-  failure.resourceFailure = RuntimeResourceFailure::DriverAllocation;
+  failure.kind = protocol::StartFailureKind::DriverAllocation;
   require(StartupRetryWindow(30s).retryUntil(failure, first) == first + 30s,
           "a driver allocation failure was not retried");
-  for (auto other : {RuntimeResourceFailure::Other,
-                     RuntimeResourceFailure::EngineCapacity}) {
-    failure.resourceFailure = other;
+  for (auto other : {protocol::StartFailureKind::Internal, protocol::StartFailureKind::MemoryBudget,
+                     protocol::StartFailureKind::CommandMemory}) {
+    failure.kind = other;
     require(!StartupRetryWindow(30s).retryUntil(failure, first),
             "a failure that cannot recover was retried");
   }
@@ -786,39 +898,29 @@ void testStartFailuresAreClassed() {
           "a budget --max-memory set was not told from this Mac's own");
   const protocol::StartShortfall memory{Bound::MaxMemory, 10'858'659'840ULL, kGiB, 0};
   const RuntimeBootstrapError refused(RuntimeResourcesError(
-      RuntimeResourceStage::MemoryPlanning, "the plan's floors require more", "budget",
-      RuntimeResourceFailure::EngineCapacity, memory));
+      RuntimeResourceStage::MemoryPlanning, "the plan's floors require more", "budget", memory));
   const protocol::StartFailedEvent plan = startFailedEvent(refused.report());
   require(plan.kind == Kind::MemoryBudget && plan.shortfall == memory &&
               plan.message == "the plan's floors require more",
           "a plan the budget cannot hold was not a memory budget failure with its numbers");
-  RuntimeBootstrapReport context;
-  context.stage = RuntimeBootstrapStage::ModelCreation;
-  context.shortfall = protocol::StartShortfall{.bound = Bound::Disk, .planContextTokens = 73721};
-  require(startFailedEvent(context).kind == Kind::ContextBudget &&
-              startFailedEvent(context).shortfall == *context.shortfall,
-          "a context the plan cannot hold was not a context budget failure");
-  const auto kindOf = [](std::optional<RuntimeResourceStage> stage, RuntimeResourceFailure failure) {
-    RuntimeBootstrapReport report;
-    report.resourceStage = stage;
-    report.resourceFailure = failure;
-    const protocol::StartFailedEvent event = startFailedEvent(report);
+  const auto kindOf = [](RuntimeResourceStage stage, const std::exception &error) {
+    const protocol::StartFailedEvent event =
+        startFailedEvent(RuntimeBootstrapError(RuntimeResourcesError(stage, error)).report());
     require(event.shortfall == protocol::StartShortfall{}, "a failure without numbers reported a shortfall");
     return event.kind;
   };
   using Stage = RuntimeResourceStage;
-  using Failure = RuntimeResourceFailure;
-  require(kindOf(Stage::ModelLoading, Failure::HostCapacity) == Kind::HostMemory &&
-              kindOf(std::nullopt, Failure::HostCapacity) == Kind::HostMemory &&
-              kindOf(Stage::StorageAllocation, Failure::DriverAllocation) == Kind::DriverAllocation &&
-              kindOf(std::nullopt, Failure::EngineCapacity) == Kind::MemoryBudget &&
-              kindOf(Stage::Configuration, Failure::Other) == Kind::Configuration &&
-              kindOf(Stage::CapabilityValidation, Failure::Other) == Kind::Device &&
-              kindOf(Stage::ModelLoading, Failure::Other) == Kind::Model &&
-              kindOf(Stage::MemoryPlanning, Failure::Other) == Kind::MemoryBudget &&
-              kindOf(Stage::BackendCreation, Failure::Other) == Kind::Internal &&
-              kindOf(std::nullopt, Failure::Other) == Kind::Internal,
-          "a start failure was not classed by its resource failure and stage");
+  const std::runtime_error other("another failure");
+  require(kindOf(Stage::ModelLoading, metal::MetalAllocationError("", metal::AllocationFailure::HostPressure)) ==
+                  Kind::HostMemory &&
+              kindOf(Stage::ModelLoading, metal::MetalBackendError("a failed command")) == Kind::Internal &&
+              kindOf(Stage::Configuration, other) == Kind::Configuration &&
+              kindOf(Stage::CapabilityValidation, other) == Kind::Device &&
+              kindOf(Stage::ModelLoading, other) == Kind::Model &&
+              kindOf(Stage::MemoryPlanning, other) == Kind::MemoryBudget &&
+              kindOf(Stage::BackendCreation, other) == Kind::Internal &&
+              kindOf(Stage::StorageAllocation, other) == Kind::Internal,
+          "a start failure was not classed by what Metal refused and else by its stage");
 }
 
 // A warmup command that ran out of GPU memory fails the start as
@@ -850,8 +952,7 @@ void testAStartCommandOutOfMemoryIsCommandMemoryAndNotRetried() {
       throw std::runtime_error("a failed warmup command passed");
     } catch (const RuntimeBootstrapError &error) {
       const RuntimeBootstrapReport &report = error.report();
-      require(report.commandOutOfMemory == outOfMemory &&
-                  report.message.starts_with(outOfMemory ? refused + "maximum_prefill threw: " : "maximum_prefill") &&
+      require(report.message.starts_with(outOfMemory ? refused + "maximum_prefill threw: " : "maximum_prefill") &&
                   report.message.ends_with(outOfMemory ? advice : "failed") &&
                   startFailedEvent(report).kind ==
                       (outOfMemory ? protocol::StartFailureKind::CommandMemory
@@ -873,7 +974,9 @@ int main() {
     testWarmupHoldsTheRunway();
     testPrefillRowClassesAreRequired();
     testBudgetLimitedWarmupTriesOnlyWidthsThatFit();
+    testWarmupLeavesTheRestoreItsState();
     testAFailedPreparationStillServes();
+    testUnmeasuredWidthsArePrepared();
     testOptionalAllocationFailuresAreMemoryLimited();
     testResourceFailureClassificationSurvivesBootstrap();
     testRequiredWarmupPreservesAllocationFailure();

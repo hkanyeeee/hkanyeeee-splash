@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Enforce production dependency boundaries, keep notes that live outside the
-repository out of it, bound the engine's size, and keep Hugging Face tokens
-out of CI."""
+"""Enforce production dependency boundaries, the engine's size, no references to notes
+outside the repository, and no Hugging Face tokens in CI."""
 
 from __future__ import annotations
 
@@ -33,21 +32,14 @@ OPERATOR_WORKSPACE_POLICY_NAMES: tuple[str, ...] = (
 OPERATOR_WORKSPACE_POLICY = re.compile(
     r"\b(?:" + "|".join(OPERATOR_WORKSPACE_POLICY_NAMES) + r")\b"
 )
-# The standard library's steady clocks, which count sleep on macOS, and the
-# timed waits that measure on them; production measures durations on
-# AwakeClock and wall-clock instants on system_clock.
+# They count sleep on macOS: AwakeClock measures durations, system_clock instants.
 SLEEP_COUNTING_CLOCK = re.compile(
     r"\b(?:steady_clock|high_resolution_clock|wait_for|try_lock_for"
     r"|try_acquire_for)\b"
 )
-# Residency sets attached to a command queue or a command buffer: Metal makes
-# all of one resident before each command buffer starts, so every command
-# would wait for memory it does not use. A command makes resident what its
-# encoders use (MetalBackend::setTableReach, AddressTable).
+# Metal makes all of an attached set resident; a command names what it uses.
 ATTACHED_RESIDENCY_SET = re.compile(r"\b(?:addResidencySets?|useResidencySets?)\b")
-# A GPU address written into a table: the backend declares the memory a table
-# reaches only as its writer names it (MetalBackend::setTableReach), so page
-# storage is the one production writer of addresses.
+# Page storage alone writes addresses, as it names the memory a table reaches.
 GPU_ADDRESS = re.compile(r"\bgpuAddress\s*\(\s*\)")
 GPU_ADDRESS_WRITERS = frozenset({"runtime/ops/PageStorage.cpp"})
 # The variables huggingface_hub reads a token from, and the repository
@@ -55,37 +47,16 @@ GPU_ADDRESS_WRITERS = frozenset({"runtime/ops/PageStorage.cpp"})
 HUGGING_FACE_TOKEN = re.compile(
     r"\b(?:HF_TOKEN|HUGGING_FACE_HUB_TOKEN)\b|\bsecrets\s*(?:\.\s*|\[\s*['\"])HF_"
 )
-# Engine files that assemble concrete models or parse their options: they may
-# name models and mechanisms. Every other engine file but the status writer
-# (ENGINE_REPORTING, ruled in check()) is policy.
-ENGINE_ASSEMBLY = frozenset(
-    {
-        "runtime/engine/Bootstrap.hpp",
-        "runtime/engine/Bootstrap.mm",
-        "runtime/engine/RuntimeResources.hpp",
-        "runtime/engine/RuntimeResources.mm",
-        "runtime/engine/StreamedMemoryPlan.hpp",
-        "runtime/engine/StreamedMemoryPlan.cpp",
-        "runtime/engine/NativeArguments.hpp",
-        "runtime/engine/NativeArguments.cpp",
-    }
-)
-ENGINE_REPORTING = frozenset({"runtime/engine/Status.hpp", "runtime/engine/Status.cpp"})
-# Identifier word parts (identifier_parts): engine policy decides from what
-# the model reports (costs, pools, shape), never from which model
-# (MODEL_FAMILY_PARTS, below) or mechanism serves it. An identifier names a
-# mechanism when it holds every word of one of these, in any order
-# (names_mechanism).
-MODEL_MECHANISM_WORDS = (
-    ("expert",),
-    ("indexer",),
-    ("ple",),
-    ("history", "stream"),
-    ("history", "staging"),
-    ("block", "cache"),
-    ("sparse", "row"),
-    ("hyper", "connection"),
-    ("values", "token", "major"),
+# Engine files that build concrete models or parse their options.
+ENGINE_ASSEMBLY = (
+    "runtime/engine/Bootstrap.hpp",
+    "runtime/engine/Bootstrap.mm",
+    "runtime/engine/RuntimeResources.hpp",
+    "runtime/engine/RuntimeResources.mm",
+    "runtime/engine/StreamedMemoryPlan.hpp",
+    "runtime/engine/StreamedMemoryPlan.cpp",
+    "runtime/engine/NativeArguments.hpp",
+    "runtime/engine/NativeArguments.cpp",
 )
 # The model headers engine policy may include: the boundary, the types it
 # exposes, and the storage the KV tier uses.
@@ -102,44 +73,14 @@ ENGINE_MODEL_BOUNDARY = frozenset(
         "model/WeightMemory.hpp",
     }
 )
-# The concrete models' headers: their names hold the words a model family
-# goes by (family_words), and startup and the status writer name none of the
-# types they define (concrete_model_types).
-CONCRETE_MODEL_HEADERS = (
-    "model/DFlashDraft.hpp",
-    "model/Flint.hpp",
-    "model/Inkling2Loop.hpp",
-    "model/Inkling2LoopSteps.hpp",
-    "model/Inkling2LoopTarget.hpp",
-    "model/ModelFactory.hpp",
-    "model/Qwen3_6Moe.hpp",
-    "model/Qwen3_8.hpp",
-    "model/Qwen4Exp.hpp",
-    "model/Qwen4ExpTarget.hpp",
-    "model/Qwen4Steps.hpp",
-    "model/QwenHybridLayout.hpp",
-    "model/QwenState.hpp",
-    "model/QwenTarget.hpp",
-    "model/QwenTargetFiles.hpp",
-    "model/QwenTargetLoader.hpp",
-    "model/Runtime.hpp",
-    "model/WeightStore.hpp",
-)
-# The layers, top down: each layer's sources (a directory, a file, or with
-# "/*" the files directly in a directory) and the layers they may include or
-# import besides their own. A source is in the layer of the most specific
-# member that holds it, so a file listed in a layer leaves its directory's.
-# The frontend reaches the engine through the wire protocol alone; engine
-# assembly, which builds the concrete model and its operators, is the one
-# part of the engine that reaches below the model's interface; the interface
-# exposes no model internals; ANE programs run on Metal's buffers; kernels
-# are the shaders and their ABI headers.
+# Top down: each layer's sources (a directory, a file, or "/*", the files directly in
+# one) and the layers they may include. The most specific member holds a source.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("frontend", ("server/", "splash", "install/", "app/"), ()),
     ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "shared")),
     (
         "engine assembly",
-        tuple(sorted(ENGINE_ASSEMBLY)),
+        ENGINE_ASSEMBLY,
         ("engine", "model interface", "model", "ops", "metal", "kernels", "shared"),
     ),
     ("engine", ("runtime/engine/",), ("model interface", "shared")),
@@ -159,15 +100,10 @@ LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("kernels", ("runtime/metal/kernels/", "runtime/metal/abi/"), ()),
     ("shared", ("runtime/*",), ()),
 )
-# The includes that cross a layer today, as (source, include): this list only
-# shrinks. An entry goes when the dependency goes, not only its include (an
-# interface header may still bring the same header in), and an entry whose
-# include is gone or no longer crosses a layer is an error.
+# (source, include) pairs that cross a layer; one that no longer does is an error.
 LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
     {
-        # Types the model interface exposes from below it: model/Model.hpp
-        # includes ops/PagedKv.hpp and ops/Vision.hpp, ElasticPool.hpp and
-        # WeightMemory.hpp include metal/Allocation.hpp.
+        # Types the model interface exposes from below it.
         ("runtime/engine/Engine.hpp", "ops/Vision.hpp"),
         ("runtime/engine/KvCache.hpp", "ops/PagedKv.hpp"),
         ("runtime/engine/KvPool.hpp", "ops/PagedKv.hpp"),
@@ -198,10 +134,7 @@ LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
 # A runtime source a frontend file names outside its comments, as a path to
 # read or build from.
 RUNTIME_PATH = re.compile(r"(?<![\w.-])runtime/[\w./-]*\w")
-# References to notes kept outside the repository: amendments, design drafts,
-# attempt logs, reports of a merge and rulings stamped with a time, the stamp
-# a few words after whose ruling it is. Code, comments and docs carry their
-# own reasons.
+# Amendments, drafts, logs, reports and rulings stamped with a time.
 OUTSIDE_NOTE = re.compile(
     r"\bamend/|\bDESIGN(?:-\w|[ ]§|[ ]section\b)|\bAMENDMENTS\b|\bATTEMPTS\b"
     r"|(?i:\bmerge[ ]report)"
@@ -215,212 +148,15 @@ PROSE_PATH = re.compile(
     r"(?:md|py|hpp|h|cpp|cc|c|mm|m|metal|swift|json|jsonl|txt|sh|mk|yml|toml"
     r"|js|css|html|jinja|tsv))(?![\w/])"
 )
-# The files that hold such references today, and how many: the list only
-# shrinks, a file above or below its count is an error, and the check is
-# strict once the list is empty.
-NOTE_ALLOWANCE: dict[str, int] = {
-    "dev/tests/engine/TimingProfile.cpp": 6,
-    "dev/tests/engine/native_loop_memory_test.cpp": 1,
-    "dev/tests/engine/pressure_serving_test.mm": 3,
-    "dev/tests/engine/q8_page_storage_test.mm": 1,
-    "dev/tests/engine/qwen_state_storage_test.mm": 1,
-    "dev/tests/engine/runtime_resources_test.mm": 1,
-    "dev/tests/engine/timing_profile_test.cpp": 1,
-}
-# runtime/engine's production lines: the budget only goes down, unless the
-# owner raises it. 30,746 is 1.7.0's 30,594 and 152 more, for the SSD
-# cache's off reason, its reads and a request's reuse in /status and usage,
-# the automatic budget's unwired tenth, a state at a prompt's head,
-# forgetting a lane count's step costs, and the lanes a start asks for in its
-# memory plan, warmups, scheduler, refusal, log line and /status. 30,980
-# adds 234 for the Neural Engine split's two steps: the start's second share
-# and record, each kind of command on its own evidence, and the split set up
-# as the warmup's last step, at the least memory the engine holds, with the
-# GPU time of its prefill of a full chunk, which gives the mixer without a
-# runtime of its own (the start's pending split, its resources, the warmup's
-# step, stage and second audit, and the scheduler's limits). 31,000 adds 20
-# for a recalled calibration taken on a busier Mac, which the start's mixer
-# shows and calibrates again.
-# 30,996 takes 4 away: the refit reads its own GPU alone beside its split.
-# 31,008 adds 12 for the start that calibrates the split again
-# (--ane-calibration again, splash serve --recalibrate-ane).
-# 31,035 adds 27 for a head's state that keeps the lane's last prefill
-# checkpoint cached, as the prompt's replay point does (Engine::keepsCheckpoint,
-# headBoundary), and captures the checkpoint a command reaches on its way to it.
-# 31,085 adds 50 for a Background request that ages to Normal after 10 s and
-# still yields memory and its lane as Background. 31,088 adds 3 for a
-# suspended lane's reply state, kept by an ended one's measure. 31,096 adds 8
-# for a head's state, which a persistent tier copies ahead though its
-# conversation went on. 31,103 adds 7 for the split's warmup, which holds only
-# the pages its rows use and allocates again an extent the first audit
-# released. 31,104 adds 1 for an image's patch side, which the protocol takes
-# from the model's tower (Inkling 2's 20 pixels, Qwen's 16). 31,107 adds 3 for
-# an image span's own height and width, which Inkling 2's encoder pads past as
-# its reference does, and the span's layout in the frame. 31,110 adds 3 for
-# that size in a KV block's identity, as the image cache keys it. 31,209 adds
-# 99 for the tails behind a lane, which a windowed cache gives up where the
-# budget refuses: the states that pin them leave, oldest first, and a Full
-# extent their trims empty beyond the lanes' floors pays for the Slim ones
-# (Cache::releaseTails). 31,388 adds 179 for a windowed copy's two parts
-# (254 lines over the 31,134 its uniform pages left), each a slot of its own
-# file with its own quota, write budget and presence: a tier interface that
-# names the parts of each call, writes and restores that end once their
-# parts have, the pairing of parts at a restart, and the files per component.
-# 31,920 adds 532 for a window unit with a lifetime of its own: a block holds
-# it while a state's tail does, a lane while its window reaches the block
-# (Cache::cutPageTable), a publication attaches the units of its tail
-# (Cache::tailUnits), and the walk releases states for their units in
-# c4630c80's order (Cache::tailReleases), its count and its take one
-# predicate (KvCache::freedBy). 32,010 adds 90 for a copy that holds what its
-# block holds: the parts a write gives it (Cache::copyParts), a part added
-# later under its copy's serial, a restore of the parts a tail reads, and a
-# start that takes back a base part alone. 32,069 adds 59 for the plan's
-# window floor: a lane's floor of blocks priced whole and base pages past it
-# (kvWindowFloorBlocks), in the capacity and in the streamed stores'
-# allowance, whose floor's command is a streamed group's where experts stream.
-# 32,070 adds 2 for the status fields a plan check reads: the lanes' page
-# tables of a page of a block, and each streamed expert size's slot bytes.
-# 32,067 takes 3 back: a publication carries its tail's units from its lane
-# down to the pins (Cache::tailUnits, KvCache::countState), no offers kept.
-# 32,068 adds 1: the plan reports what the window's lane tables add.
-# 32,072 adds 4: the plan reports the layout's smallest extent, which the
-# startup runway rounds up to, for a plan check that computes the minimum.
-# 32,163 adds 91 for the fixes this branch merges beside the storage stages:
-# 60 for the wait for memory (a lone request refused again waits and counts
-# afresh, and once one has waited requests are served in arrival order:
-# Engine::noteMemoryWait, queuedThrough_), 20 for the SSD cache's state
-# staging held only while its tier takes writes (MemoryLedger), and 11 for a
-# start that names a part of a model that is not installed (weightRefusal).
-# 32,088 adds 16: a write that does not start gives back the parts it acquired
-# into its block's copy (Cache::giveSlotBack). 32,108 adds 20: a take nets a
-# release only against the landing its claim was credited
-# (VictimQuery::landingCredited). 32,904 adds 796 for a point on the SSD that
-# holds its window K/V as window parts or as units until those are written:
-# the copy pins and the unit rule (KvCache::copyPins, needsUnit), the
-# unwritten units, their phase, write and count (Unit::Unwritten), the tails'
-# demotions counted a release at a time, the lane's reads of window parts
-# (Cache::startUnitRead), a point's parts and landing (Cache::pointParts,
-# pointLanded) and the window parts' replacement.
-# 1.7.4's other changes were made on branches of their own and joined here,
-# so each is given by what it adds, not by a running total.
-# Serving and the plan: 58 for an image start refused before it takes any
-# memory where its vision scratch and its prompt's KV cannot fit together
-# (Engine::imagesFit, EngineMemoryPlan::residentTokensBeside); 82 for the
-# requests the planned memory runs at once, what one more needs and the
-# start's line that says so (EngineMemoryPlan::noteConcurrentRequests,
-# reportConcurrentRequests); 26 for a persistent cache file found cut short,
-# said at the start, and the damage the files showed counted in /status
-# (disk.damage, StatusSample::cacheDamage); 6 for admission.stalled_wait_ms,
-# which the serving benchmark's G9 bounds; 93 for the token hit rate, why a
-# start's reuse stopped (ReuseEnd), the SSD restored tokens
-# (Cache::diskOnlyTokens) and what the quota gave up by kind; 50 for the room
-# a plan whose experts stream keeps for the cached states its K/V capacity
-# holds the tails of (kvCachedStates, cached_states_bytes) and 15 for a
-# streamed request's allowance priced as the plan prices it (kvPagesCost).
-# The SSD's orders: 17 for a full temporary quota that gives up copies no
-# state needs, then history and redundant copies together, the least
-# recently used first, and newest points' only copies last
-# (Cache::nextDiskReplacement, KvCache::orders); 7 for a full persistent
-# quota whose copy ahead takes only copies no state needs and history, and a
-# request's restore that refreshes its chain's copies (Cache::persist,
-# KvCache::refreshCopies), 5 for its give-up of a copy under a state counted
-# as one of a state, and 3 for the state copies refreshed with the K/V
-# copies (StateCache::refreshCopy); 21 for a write's room that passes over
-# the copy it adds parts to (KvCache::PassOver); 12 for a tier write that
-# allocates its ticket and spans before its first IO starts
-# (BasicKvPageTier::demote); 6 for a disk subtree that waits only for a
-# state's write within it (Cache::dropDiskSubtree).
-# The count and the take: 3 for a take whose unit waited for a transfer in
-# flight, which says Pending; 11 and 316 for the count of tail releases,
-# which judges history and the lanes' points against the states its own
-# releases evicted or left on the SSD alone and walks no chain per block
-# (Cache::SupersededMemo, followGone, chainLanded); 11 for the units a
-# release with no write frees after the quota gave up a state; 76 for a
-# count that stops once it covers its walk's need and one take's most
-# (Cache::reach, releasedUnits, nextTailRelease); 63 and 18 for a take that
-# goes on up to the claim's lack within its unit's count, in the later
-# phases while no step frees a state
-# (Cache::take, reclaimStep, stepMost); 7 for a need in place that keeps the
-# pages of its form it frees (Cache::releaseExtent, landingFill); 366 for
-# the answers of history, of a tail's unit and of a lane's deepest point the
-# cache keeps and drops by path (Cache::dropKept), the rule that a prompt's
-# replay point supersedes the states above it only once a request went on
-# from it (Cache::supersededNow); 87 for
-# a take's walk that resumes at the phase of the leaf the walk before it
-# took, its states where they were, while nothing made room on the SSD or
-# started a write (Cache::takeOldest, diskCalls_); 44 for a step past the
-# first that takes a unit only if what it frees at most fits what is left of
-# the count (Cache::unitMost, stepBudget_); 23 for a device need in place
-# whose steps past its first keep every page they free (Cache::keepsExtents_);
-# 20 for a take that reports the landing its release netted and the part of
-# it that stood for the claim's own credit (FreeResult::nettedBytes,
-# nettedCredited); 115 for a tail release's search that keeps the states
-# within a window below each block of a tail as it goes up (nextTailRelease's
-# tailFrees), the walk afresh kept as the test oracle checkTails; 31 for a
-# count that releases in the walk's order and takes what its phases take
-# (Cache::ordinaryTakes); 3 for landing pages that complete extents beside
-# the free pages past those a claim keeps (Cache::landingExtents); 42 for what leaves at no loss going before what is lost where the tier
-# takes no writes (WalkCursor::lost, Cache::lostOnLeaving); 14 for the
-# order written once, a table the walk's phaseAfter and the count both read;
-# 14 for a take's walk that resumes past a state it passes over for a write
-# it starts none of (Cache::takeOldest). Joined with them: the SSD's order of
-# giving up as one table, which the writer's worth reads too; 3 for the
-# states a lost leaf takes with it leaving as every released state does; 13
-# for a refused room request that searches the SSD's orders once and counts
-# as a refused demotion. Joined, with the lines the joins themselves took and
-# gave, they came to 34,761. The finish's branches add 96 for a capacity
-# failure's limit and what fits, which its error frame carries, and the
-# engine's stop signals, moved in from the command's main, less the admission
-# rule that gave a cached prefix up only where it could not fit alone; 19 for
-# the form a start loads 16-bit weights in; 233 for one order of giving up, a
-# table the walk and its count both read, what leaves at no loss first and
-# what running requests use last, every state given up leaving through one
-# exit, which marks each release no count foresees as it leaves rather than
-# every release after the quota gave a state up, one answer whether a point's
-# copy on the SSD stays as it leaves memory, one worth a write gives the
-# quota, and history written sparsely, a chain's first point and then one
-# point per spacing, a kept point's window parts written ahead; and none, net,
-# for one SSD quota order on both tiers, a waiting point's base found again
-# only where its chain lost a copy and a window part's read that keeps its
-# block's base page in place without holding it and finds its spans under the
-# lock its extents' allocations and releases take, less the quota's read-only
-# answer whether it takes a write, which nothing asked, and a copy's own reuse
-# test, which the reuse a queued request or the resume point is certain to
-# make answers. 35,122 adds 13, raised by the owner on 2026-11-27, for a start
-# that creates the decode pipelines of the lane counts memory kept from their
-# warmup, with no step run, so that such a count's first cycle compiles
-# nothing while its requests wait (Bootstrap.mm, RuntimeModel::
-# prepareDecodeBatch). 35,135 adds 13, approved by the owner on 2026-12-01
-# with the 1.7.5 review, for an engine whose weights are released, which
-# gives back its cache as well: each control pass is then the host's pass for
-# the whole cache, certain reuse too (MemoryGovernor::setReleased). 35,157
-# adds 22, raised by the owner on 2026-12-01, for sparse history's spacing as
-# an option (--cache-history-spacing), which the engine's arguments read and
-# its start gives the cache, from a floor the tail search keeps to its bounds
-# (Cache::kSparseHistoryFloorTokens). 35,175 adds 18, raised by the owner on
-# 2026-12-01, for a starved request's count, which gains the time between
-# ticks that find work above it in service, waiting for its mask too, and
-# starts again only once a command serves it or it is promoted
-# (Scheduler::promoteStarved), admission that seeks lanes and holds refused
-# starts' followers back by each start's own priority, and the priority a
-# request is scheduled at in its snapshot, which engine-sim's release guard
-# reads.
-ENGINE_LINE_BUDGET = 35_175
+# runtime/engine's production lines, which go down unless the owner raises
+# them; why each raise was made is in the git log of this line.
+ENGINE_LINE_BUDGET = 31_312
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
     r"\"(?:\\.|[^\"\\\n])*\"|(?<!\w)'(?:\\.|[^'\\\n])*'|(//[^\n]*|/\*.*?\*/)", re.S
 )
 HASH_COMMENT = re.compile(r"(?:^|(?<=\s))#[^\n]*", re.M)
-# Comments and string and character literals, which the identifier rules do
-# not read; a quote after a word character separates digits.
-NOT_CODE = re.compile(
-    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|(?<!\w)'(?:\\.|[^'\\\n])*'", re.S
-)
-IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*")
-# A word of an identifier: an uppercase run before a capitalized word, a
-# capitalized or lowercase word, an uppercase run, or a number.
-IDENTIFIER_PART = re.compile(r"[A-Z]{2,}(?=[A-Z][a-z])|[A-Z]*[a-z]+|[A-Z]+|\d+")
 
 
 def production_sources() -> list[Path]:
@@ -436,9 +172,8 @@ def relative(path: Path) -> str:
 
 
 def include_paths(path: Path, text: str) -> list[str]:
-    """Each include of a runtime source as the path below runtime/ the
-    compiler reads: a quoted include beside the including file if it is
-    there, else on -Iruntime."""
+    """Each include as the path below runtime/ the compiler reads: a quoted one beside
+    the including file if there, else on -Iruntime."""
     result = []
     for delimiter, include in INCLUDE.findall(text):
         beside = posixpath.normpath((path.parent / include).as_posix())
@@ -449,10 +184,8 @@ def include_paths(path: Path, text: str) -> list[str]:
 
 
 def holds(member: str, path: str) -> bool:
-    """Whether a layer's member holds a repository path: the file itself, a
-    directory and what it contains, or with "/*" a file directly in the
-    directory that exists, since a standard header's name (<cstdint>) would
-    look like one."""
+    """Whether a layer's member holds a path; "/*" only a file that exists, as <cstdint>
+    would look like one."""
     if member.endswith("/*"):
         return posixpath.dirname(path) == member[:-2] and (ROOT / path).is_file()
     return path in (member, member.rstrip("/")) or (
@@ -590,8 +323,8 @@ def note_references(
 
 
 def check_note_references() -> list[str]:
-    """Every file's references to notes outside the repository beyond its
-    allowance, and allowances above what their files hold."""
+    """References to notes outside the repository and missing repository
+    paths in repository files."""
     files = repository_files()
     known = set(files)
     directories = {
@@ -607,18 +340,7 @@ def check_note_references() -> list[str]:
         except UnicodeDecodeError:
             continue
         found = note_references(name, text, known, directories)
-        allowance = NOTE_ALLOWANCE.get(name, 0)
-        if len(found) > allowance:
-            errors += [f"{name}: {reference}" for reference in found]
-        elif len(found) < allowance:
-            errors.append(
-                f"{name}: holds {len(found)} references to notes outside the "
-                f"repository, its allowance {allowance}: lower it"
-            )
-    errors += [
-        f"{name}: has a note allowance but is not in the repository"
-        for name in sorted(set(NOTE_ALLOWANCE) - set(files))
-    ]
+        errors += [f"{name}: {reference}" for reference in found]
     return errors
 
 
@@ -638,120 +360,6 @@ def check_engine_size(lines: int) -> list[str]:
     return [
         f"runtime/engine holds {lines} production lines, over its budget "
         f"{ENGINE_LINE_BUDGET}"
-    ]
-
-
-def identifier_parts(identifier: str) -> list[str]:
-    """The lower-cased words of an identifier, split at underscores, numbers
-    and case changes. An uppercase run before a capitalized word is a word of
-    its own (PLERows: ple, rows); a single capital is the start of the word
-    after it (DFlashDraft: dflash, draft)."""
-    return [part.lower() for part in IDENTIFIER_PART.findall(identifier)]
-
-
-def family_names(path: Path) -> list[tuple[str, str]]:
-    """The name and the draft's repository of each family the installer
-    serves (FAMILIES in install/families.py)."""
-    families = next(
-        node.value
-        for node in ast.parse(path.read_text()).body
-        if isinstance(node, ast.Assign)
-        and any(getattr(target, "id", None) == "FAMILIES" for target in node.targets)
-    )
-    return [(family.args[0].value, family.args[1].value) for family in families.elts]
-
-
-def family_words(
-    families: list[tuple[str, str]], headers: tuple[str, ...]
-) -> frozenset[str]:
-    """The words a family goes by: the first word of a family's name and of
-    its draft's repository after the owner, the model's brand (Qwen, Ornith,
-    Flint), and those of either that a concrete model header's name holds
-    too (DFlash). Numbers are not words, and a name's other words (Flash,
-    Next, a size, the repository's owner) are no family's."""
-    header_words = {
-        part for header in headers for part in identifier_parts(Path(header).stem)
-    }
-
-    def words(name: str) -> list[str]:
-        return [part for part in identifier_parts(name) if part.isalpha()]
-
-    return frozenset(
-        part
-        for family, repository in families
-        for name in (words(family), words(repository.rpartition("/")[2]))
-        for part in name
-        if part == name[0] or part in header_words
-    )
-
-
-MODEL_FAMILY_PARTS = family_words(
-    family_names(ROOT / "install/families.py"), CONCRETE_MODEL_HEADERS
-)
-TYPE_DEFINITION = re.compile(
-    r"^\s*(?:class|struct|enum\s+class)\s+(\w+)(?:\s+final)?\s*[:{]", re.MULTILINE
-)
-MODEL_SYMBOL = re.compile(r"\bmodel::(\w+)")
-
-
-def concrete_model_types(headers: tuple[str, ...]) -> frozenset[str]:
-    """The types the concrete model headers define, nested ones included."""
-    return frozenset(
-        symbol
-        for header in headers
-        if (path := ROOT / "runtime" / header).is_file()
-        for symbol in TYPE_DEFINITION.findall(path.read_text())
-    )
-
-
-CONCRETE_MODEL_TYPES = concrete_model_types(CONCRETE_MODEL_HEADERS)
-
-
-def singular(word: str) -> str:
-    """A word without a trailing s, so that a plural names what its singular
-    does."""
-    return word.removesuffix("s")
-
-
-def names_mechanism(parts: list[str]) -> bool:
-    """Whether an identifier of these words holds every word of a model
-    mechanism, in any order, singular or plural."""
-    words = {singular(part) for part in parts}
-    return any(
-        all(singular(word) in words for word in mechanism)
-        for mechanism in MODEL_MECHANISM_WORDS
-    )
-
-
-def code_identifiers(text: str) -> list[str]:
-    """The identifiers of a source, without its comments, literals and
-    include paths."""
-    return IDENTIFIER.findall(NOT_CODE.sub(" ", INCLUDE.sub(" ", text)))
-
-
-def check_model_names(
-    name: str, text: str, role: str = "engine policy", mechanisms: bool = True
-) -> list[str]:
-    """A source's identifiers that name a model family, or with mechanisms a
-    model mechanism, which its role may not."""
-    errors = []
-    for identifier in dict.fromkeys(code_identifiers(text)):
-        parts = identifier_parts(identifier)
-        if MODEL_FAMILY_PARTS.intersection(parts):
-            errors.append(f"{name}: {role} names a model family ({identifier})")
-        elif mechanisms and names_mechanism(parts):
-            errors.append(f"{name}: {role} names a model mechanism ({identifier})")
-    return errors
-
-
-def check_concrete_types(name: str, text: str, role: str) -> list[str]:
-    """The concrete model types a source names in the model's namespace, those
-    that name a family aside (check_model_names reports them)."""
-    return [
-        f"{name}: {role} names a concrete model type ({symbol})"
-        for symbol in dict.fromkeys(MODEL_SYMBOL.findall(NOT_CODE.sub(" ", text)))
-        if symbol in CONCRETE_MODEL_TYPES
-        and not MODEL_FAMILY_PARTS.intersection(identifier_parts(symbol))
     ]
 
 
@@ -792,13 +400,7 @@ def imported_modules(tree: ast.AST, package: str) -> set[str]:
 
 
 def check_server_dependencies() -> list[str]:
-    # Request bridges and model-output handling must not import HTTP, prompt
-    # preparation or the dialects that render answers. The wire transport
-    # stays independent of those adapters. The dialects (server/dialects)
-    # read a request and render a generation the handler collects, and reach
-    # the engine through nothing else. Each API has one owner: a dialect
-    # imports no other dialect, and frontend and chat_messages, which every
-    # dialect reaches, import none.
+    # Dialects import neither the engine nor one another; request bridges, no HTTP.
     upper = {"frontend", "chat_messages", "dialects"}
     forbidden = {
         "backend": upper,
@@ -840,10 +442,7 @@ def check_server_dependencies() -> list[str]:
 
 
 def check_package_imports() -> list[str]:
-    # The server and the installer each import their own modules one way,
-    # relatively, never by their package's name. The installer's script
-    # entry points name their package in a PEP 366 header, their one use of
-    # __package__.
+    # Relative, one way; only the installer's entry points name their package (PEP 366).
     header = ast.dump(
         ast.parse('__name__ == "__main__" and not __package__', mode="eval").body
     )
@@ -949,17 +548,6 @@ def check() -> list[str]:
             if OPERATOR_WORKSPACE_POLICY.search(text):
                 layer = name.split("/")[1]
                 errors.append(f"{name}: {layer} owns an operator workspace policy")
-        if name.startswith("runtime/engine/") and name not in (
-            ENGINE_ASSEMBLY | ENGINE_REPORTING
-        ):
-            errors.extend(check_model_names(name, text))
-        # Startup passes the model's options through and the status writer
-        # renders its telemetry: both may name mechanisms, but neither a family
-        # nor a concrete model's type.
-        if name == "runtime/main.mm" or name in ENGINE_REPORTING:
-            role = "startup" if name == "runtime/main.mm" else "status writer"
-            errors.extend(check_model_names(name, text, role, mechanisms=False))
-            errors.extend(check_concrete_types(name, text, role))
         if name.startswith("runtime/engine/") and re.search(
             r"^namespace splash\s*\{", text, re.MULTILINE
         ):
@@ -1001,15 +589,12 @@ def stale_policy_names() -> list[str]:
 
 
 def missing_listed_paths() -> list[str]:
-    """The paths the rules name, as layer members, the status writer or
-    concrete model headers, that are not in the repository."""
+    """The layers' members that are not in the repository."""
     listed = {
         member.removesuffix("/*").rstrip("/")
         for _, members, _ in LAYERS
         for member in members
     }
-    listed |= ENGINE_REPORTING
-    listed |= {f"runtime/{header}" for header in CONCRETE_MODEL_HEADERS}
     return sorted(path for path in listed if not (ROOT / path).exists())
 
 

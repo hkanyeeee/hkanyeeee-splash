@@ -1,0 +1,132 @@
+#pragma once
+
+#include "metal/MetalBackend.hpp"
+#include "model/ModelDescriptor.hpp"
+#include "model/QwenTarget.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <variant>
+#include <vector>
+
+namespace splash::model {
+
+// A PEFT LoRA adapter in lora/ of the model's root, applied beside the quantized weights: y = W x + scale B (A x). It
+// applies whole or is refused before the weights load.
+
+// A layer's projections a module may update; null where the layer has none.
+struct LoraLayerTargets final {
+  ops::Projection *attentionInput = nullptr, *attentionOutput = nullptr;
+  ops::Projection *gate = nullptr, *up = nullptr, *down = nullptr;
+  // The adapter's A of out_proj is trained on grouped value heads, so its columns are taken in gdnOutputOrder.
+  ops::Projection *gdnInput = nullptr, *gdnOutput = nullptr;
+  ops::GdnHeadOrder gdnOutputOrder = ops::GdnHeadOrder::Grouped;
+  // A MoE block's shared expert.
+  ops::BlockMoeWeights *moe = nullptr;
+  // The rows of a gate module of their own, after the queries' and before the keys'; 0 where the queries' module holds
+  // the gates.
+  uint32_t attentionGateRows = 0;
+};
+
+struct LoraGdnHeads final {
+  uint32_t keyHeads = 0, valueHeads = 0, headDimension = 0;
+};
+
+// Qwen4's non-looped, single-slice shared expert can be run as a dense FFN.
+template <class Layout> [[nodiscard]] constexpr bool loraSharedExpert(const Layout &layout) noexcept {
+  if constexpr (requires { layout.looped(); layout.sharedExpertSlices; })
+    return !layout.looped() && layout.sharedExpertSlices == 1;
+  else
+    return false;
+}
+
+struct LoraSegment final {
+  uint32_t rows = 0, inputs = 0;
+  bool operator==(const LoraSegment &) const = default;
+};
+// The rows by inputs of the segment each module updates. A GDN's b and a share its input's third segment, b's rows
+// first.
+struct LoraTargetShapes final {
+  struct Layer final {
+    LoraSegment query, attentionGate, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha,
+        gdnOutput, sharedGate, sharedUp, sharedDown;
+    bool operator==(const Layer &) const = default;
+  };
+  std::vector<Layer> layers;
+  LoraSegment head;
+  bool operator==(const LoraTargetShapes &) const = default;
+};
+// From the layout, before the weights load.
+[[nodiscard]] LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &dimensions, bool sharedExpert);
+// Of the layers its weights load as, not a looped Qwen4's layer applications.
+template <class Layout> [[nodiscard]] LoraTargetShapes loraTargetShapes(const Layout &layout) {
+  if constexpr (requires { layout.weightLayout(); })
+    return loraTargetShapes(layout.weightLayout(), loraSharedExpert(layout));
+  else
+    return loraTargetShapes(layout, loraSharedExpert(layout));
+}
+// From the projections of the loaded layers and head.
+[[nodiscard]] LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
+                                                bool sharedExpert, LoraGdnHeads gdnHeads);
+
+// The bytes attachLoraAdapter allocates; throws where a tensor does not map to a module of `shapes` whole.
+[[nodiscard]] uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout,
+                                        const LoraTargetShapes &shapes);
+
+// Attaches the updates and counts them in `weights`, its fingerprint included.
+void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
+                       const std::filesystem::path &directory, const LoraAdapterLayout &layout,
+                       QwenTargetWeightsBase &weights, bool sharedExpert, LoraGdnHeads gdnHeads);
+
+template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &layer) {
+  LoraLayerTargets targets;
+  const auto attention = [&](QwenAttentionWeights &mixer) {
+    targets.attentionInput = &mixer.inputProjection;
+    targets.attentionOutput = &mixer.outputProjection;
+  };
+  // A family whose layers are not Qwen's has none; inspectModelRoot refuses its adapter.
+  if constexpr (requires { attention(layer.mixer); })
+    attention(layer.mixer);
+  else if constexpr (requires { std::get_if<QwenAttentionWeights>(&layer.mixer); })
+    if (auto *mixer = std::get_if<QwenAttentionWeights>(&layer.mixer)) attention(*mixer);
+  const auto gdn = [&](auto &mixer) {
+    if constexpr (requires { mixer.convolutionWeights; }) {
+      targets.gdnInput = &mixer.inputProjection;
+      targets.gdnOutput = &mixer.outputProjection;
+      targets.gdnOutputOrder = mixer.outputHeadOrder;
+    }
+  };
+  if constexpr (requires { std::visit(gdn, layer.mixer); }) std::visit(gdn, layer.mixer);
+  const auto dense = [&](auto &ffn) {
+    if constexpr (requires { ffn.gate.outputSize; ffn.up.outputSize; ffn.down.outputSize; }) {
+      targets.gate = &ffn.gate;
+      targets.up = &ffn.up;
+      targets.down = &ffn.down;
+    }
+    if constexpr (requires { ffn.sharedScalarGate; })
+      if (ffn.gate.shared.outputSize) targets.moe = &ffn;
+  };
+  if constexpr (requires { std::visit(dense, layer.ffn); }) std::visit(dense, layer.ffn);
+  else dense(layer.ffn);
+  return targets;
+}
+
+template <class Weights>
+void attachLoraAdapter(metal::MetalBackend &backend, Weights &weights, const std::filesystem::path &directory,
+                       const LoraAdapterLayout &layout) {
+  std::vector<LoraLayerTargets> layers;
+  for (auto &layer : weights.layers) layers.push_back(loraLayerTargets(layer));
+  if constexpr (requires { weights.layout.attentionGatesAfterQueries; })
+    if (weights.layout.attentionGate && weights.layout.attentionGatesAfterQueries)
+      for (LoraLayerTargets &layer : layers)
+        if (layer.attentionInput) layer.attentionGateRows = weights.layout.attentionWidth;
+  // Reject unsupported shared experts before allocating adapter buffers.
+  const bool sharedExpert = loraSharedExpert(weights.layout);
+  LoraGdnHeads gdnHeads;
+  if constexpr (requires { weights.layout.gdnKeyHeads; })
+    gdnHeads = {weights.layout.gdnKeyHeads, weights.layout.gdnValueHeads, weights.layout.gdnHeadDimension};
+  attachLoraAdapter(backend, layers, directory, layout, weights, sharedExpert, gdnHeads);
+}
+
+} // namespace splash::model

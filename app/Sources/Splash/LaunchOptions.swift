@@ -1,52 +1,53 @@
 import SwiftUI
 
-/// How a model starts: the `splash serve` options of `LaunchOption.all` the model picked can use,
-/// in one card, the main ones first and the others under Advanced, which opens them below it in the
-/// same card, each part under a band of its own. Each is on Auto or the server's own default until
-/// changed; a change applies the next time a model starts.
 struct LaunchOptions: View {
     @Environment(AppState.self) private var state
     @State var advanced = false
-    /// The Advanced row, which opening it scrolls to the top, the options under it in view, and
-    /// closing it leaves where it is.
+    @State var expanded: Set<LaunchOption.Section> = []
+    @State var more = false
     @State var row = ScrollTarget()
 
     var body: some View {
         let family = state.family(of: state.selection)
+        let groups = Self.groups(for: family, settings: state.options)
         GroupedSection {
             ForEach(Self.options(.main, for: family)) { OptionRow(option: $0, family: family) }
-            // What the model running pays in context for answering more requests at once than four.
             if state.server.phase == .ready, let cost = state.server.lanesCost {
                 LanesCostNote(cost: cost)
             }
-            DisclosureRow(title: "Advanced", open: $advanced)
+            if state.server.phase == .ready, let concurrency = state.server.concurrency {
+                ConcurrencyNote(concurrency: concurrency)
+            }
+            DisclosureRow(title: "Advanced", open: row.disclosure($advanced) { row.view },
+                          count: groups.reduce(0) { $0 + $1.count })
                 .background(ViewAnchor { row.view = $0 })
-                .onChange(of: advanced) { if advanced { row.scrollToTop() } else { row.stop() } }
             if advanced {
-                ForEach(LaunchOption.Section.allCases.dropFirst(), id: \.self) { section in
-                    let options = Self.options(section, for: family)
-                    if !options.isEmpty {
-                        // A band across the card, as a list groups its rows, so that each part
-                        // reads as one.
-                        Text(section.rawValue)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.quaternary.opacity(0.6), in: .rect(cornerRadius: 6))
-                        ForEach(options) { option in
+                ForEach(groups) { group in
+                    let section = group.id
+                    let open = Binding(get: { expanded.contains(section) }, set: { show in
+                        if show { expanded.insert(section) } else { expanded.remove(section) }
+                    })
+                    OptionDisclosure(title: section.rawValue, open: open, hint: group.preview, count: group.count, scroll: row)
+                        .padding(.leading, 14)
+                    if open.wrappedValue {
+                        ForEach(group.rows) { option in
                             if option.flag == "--sampling-default" {
-                                SamplingRows(family: family)
+                                SamplingRows(family: family, more: $more, scroll: row)
+                            } else if let cache = group.fileCache(for: option) {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    OptionRow(option: option, family: family)
+                                    OptionRow(option: cache, family: family)
+                                        .environment(\.optionRowShortTitle, "File cache")
+                                        .padding(.leading, 18)
+                                }
+                                .padding(.leading, 42)
                             } else {
-                                OptionRow(option: option, family: family)
+                                OptionRow(option: option, family: family).padding(.leading, 42)
                             }
                         }
-                        // The server running says when the cache its options asked for is off:
-                        // the options show what they ask for, whatever the server made of it.
-                        if section == .cache, state.server.phase == .ready, let off = state.server.cacheOff {
-                            CacheOffNote(reason: off)
-                        }
+                    }
+                    if section == .cache, state.server.phase == .ready, let off = state.server.cacheOff {
+                        CacheOffNote(reason: off).padding(.leading, 42)
                     }
                 }
             }
@@ -54,9 +55,7 @@ struct LaunchOptions: View {
             HStack(alignment: .firstTextBaseline) {
                 SectionTitle(text: LaunchOption.Section.main.rawValue)
                 Spacer()
-                // For the options the card shows. Laid out while hidden, so that the header keeps
-                // its height: the button is taller than the title, and as it came and went the card
-                // under it moved. It shows within `settle` and goes at once.
+                // Laid out while hidden, so that the header keeps its height.
                 let defaults = state.options.defaults(for: family)
                 let changed = state.options != defaults
                 Button("Restore Defaults") { state.options = defaults }
@@ -70,29 +69,82 @@ struct LaunchOptions: View {
                     .accessibilityHidden(!changed)
             }
         }
-        // Two points SwiftUI moves frame by frame, at the card's top and its foot, which the options
-        // Advanced opens push down, and the card's height as laid out: the scroll to the options
-        // goes as far as the foot has gone toward where the layout puts it.
+        // Points SwiftUI moves frame by frame, for scrolling to the options Advanced opens.
         .background(alignment: .top) { ViewAnchor { row.top = $0 }.frame(width: 1, height: 1) }
         .background(alignment: .bottom) { ViewAnchor { row.pushed = $0 }.frame(width: 1, height: 1) }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { row.height = $0 }
     }
 
-    /// The options of `section` the models of `family` can use.
     nonisolated static func options(_ section: LaunchOption.Section, for family: ModelFamily) -> [LaunchOption] {
         LaunchOption.all.filter { $0.section == section && family.uses($0.flag) }
+    }
+
+    struct OptionGroup: Identifiable {
+        let id: LaunchOption.Section
+        let options: [LaunchOption]
+        let count: Int
+
+        private static let fileCaches = ["--expert-memory": "--expert-file-cache", "--ple-memory": "--ple-file-cache"]
+
+        var rows: [LaunchOption] {
+            options.filter { !Self.fileCaches.values.contains($0.flag) }
+        }
+
+        func fileCache(for option: LaunchOption) -> LaunchOption? {
+            guard let flag = Self.fileCaches[option.flag] else { return nil }
+            return options.first { $0.flag == flag }
+        }
+
+        var preview: String? {
+            switch id {
+            case .main: nil
+            case .memory: options.contains { $0.flag == "--expert-memory" } ? "KV cache · Experts" : "KV cache"
+            case .cache: "Size · Checkpoints"
+            case .inference: options.contains { $0.flag == "--loop-adapter" } ? "Loop · Precision" : "Precision · Repeatability"
+            case .network: "Port · API key"
+            case .api: options.contains { $0.flag == "--default-reasoning-effort" } ? "Thinking · Sampling" : "Aliases · Sampling"
+            case .requests: "Queue · Timeouts"
+            }
+        }
+    }
+
+    nonisolated static func groups(for family: ModelFamily, settings: ServeSettings) -> [OptionGroup] {
+        LaunchOption.Section.allCases.dropFirst().compactMap { section in
+            let items = options(section, for: family)
+            guard !items.isEmpty else { return nil }
+            let count = items.reduce(0) { total, option in
+                guard let value = settings[option.flag] else { return total }
+                return total + (option.flag == "--sampling-default" ? Sampling.values(value).count : 1)
+            }
+            return OptionGroup(id: section, options: items, count: count)
+        }
+    }
+}
+
+private struct OptionDisclosure: View {
+    let title: String
+    @Binding var open: Bool
+    var hint: String?
+    let count: Int
+    let scroll: ScrollTarget
+    @State private var anchor = Anchor()
+
+    var body: some View {
+        DisclosureRow(title: title, open: scroll.disclosure($open) { anchor.view }, hint: hint, count: count)
+            .fontWeight(.medium)
+            .frame(height: Grouped.line)
+            .accessibilityIdentifier("launch." + title)
+            .background(ViewAnchor { anchor.view = $0 })
     }
 }
 
 extension EnvironmentValues {
-    /// Whether the pointer is over the launch option's row the view is in (OptionRow).
+    @Entry var optionRowShortTitle: String?
     @Entry var optionRowHovered = false
-    /// What the launch option of the row the view is in lacks to apply, while it doesn't
-    /// (`LaunchOption.lacks`).
+    @Entry var optionRowModified = false
     @Entry var optionRowNeeds: String?
 }
 
-/// What the server running pays in context for a concurrency limit past four.
 private struct LanesCostNote: View {
     let cost: Server.LanesCost
 
@@ -106,8 +158,23 @@ private struct LanesCostNote: View {
     }
 }
 
-/// Why the server running has the SSD cache off though its options asked for one, in the
-/// engine's words, as on a disk with too little room beyond the space it keeps free.
+private struct ConcurrencyNote: View {
+    let concurrency: Server.Concurrency
+
+    var body: some View {
+        if let first = concurrency.typical.first {
+            let held = ["\(first.requests) \(first.requests == 1 ? "request" : "requests") of \(first.context / 1024)K tokens at once"]
+                + concurrency.typical.dropFirst().map { "\($0.requests) of \($0.context / 1024)K" }
+            Label("This Mac’s memory holds \(held.formatted(.list(type: .and))), of the \(concurrency.lanes) requests the model running may answer; more wait for memory.",
+                  systemImage: "info.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 private struct CacheOffNote: View {
     let reason: String
 
@@ -121,14 +188,12 @@ private struct CacheOffNote: View {
     }
 }
 
-/// An option's name, with an info button that shows what it does, and what it needs while it is
-/// dimmed: the one place its explanation shows. The button appears while the pointer is over the
-/// option's row, its explanation is open or it has the keyboard's focus, so the card stays as plain
-/// as a list of names; VoiceOver and the keyboard reach it always.
 private struct OptionLabel: View {
     let title: String
     let help: String
+    @Environment(\.optionRowShortTitle) private var shortTitle
     @Environment(\.optionRowHovered) private var hovered
+    @Environment(\.optionRowModified) private var modified
     @Environment(\.optionRowNeeds) private var needs
     @State private var shown = false
     @FocusState private var focused: Bool
@@ -136,7 +201,21 @@ private struct OptionLabel: View {
     var body: some View {
         let visible = hovered || shown || focused
         HStack(spacing: 4) {
-            Text(title)
+            Group {
+                if let shortTitle {
+                    Text(shortTitle).font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text(title)
+                }
+            }
+            .accessibilityLabel(modified ? "\(title), modified" : title)
+            if modified {
+                Circle()
+                    .fill(.tint)
+                    .frame(width: 6, height: 6)
+                    .help("Restore Defaults clears this saved setting.")
+                    .accessibilityHidden(true)
+            }
             Button { shown.toggle() } label: {
                 Image(systemName: "info.circle").foregroundStyle(.secondary)
             }
@@ -144,7 +223,7 @@ private struct OptionLabel: View {
             .focused($focused)
             .opacity(visible ? 1 : 0)
             .animation(Motion.quick, value: visible)
-            // A dimmed option still says what it does, and what it needs to apply.
+            // A dimmed option still explains itself.
             .environment(\.isEnabled, true)
             .accessibilityLabel("About \(title)")
             .popover(isPresented: $shown, arrowEdge: .bottom) {
@@ -160,7 +239,6 @@ private struct OptionLabel: View {
     }
 }
 
-/// A row of a value control labeled with its option's name and info button (OptionLabel).
 private struct OptionLabeled<Content: View>: View {
     let title: String
     let help: String
@@ -175,22 +253,25 @@ private struct OptionLabeled<Content: View>: View {
     }
 }
 
-/// The sampling settings, a field each for what requests that set none get: temperature, top P and
-/// top K, whose empty fields show what the model picked uses, and the others under More sampling.
 private struct SamplingRows: View {
     let family: ModelFamily
-    @State private var more = false
+    @Binding var more: Bool
+    let scroll: ScrollTarget
+    @Environment(AppState.self) private var state
 
     var body: some View {
-        ForEach(Sampling.main) { row($0) }
-        DisclosureRow(title: "More sampling", open: $more)
+        let values = Sampling.values(state.options["--sampling-default"])
+        ForEach(Sampling.main) { row($0).padding(.leading, 42) }
+        OptionDisclosure(title: "More sampling options", open: $more,
+                         count: Sampling.more.count { values[$0.name] != nil }, scroll: scroll)
+            .padding(.leading, 42)
         if more {
-            ForEach(Sampling.more) { row($0) }
+            ForEach(Sampling.more) { row($0).padding(.leading, 56) }
         }
     }
 
     private func row(_ setting: Sampling.Setting) -> some View {
-        let field = LaunchOption.Value(prompt: Sampling.placeholder(setting, family), message: setting.message,
+        let field = LaunchOption.Value(prompt: Sampling.placeholder(setting, family), message: "",
                                        parse: { Sampling.parse(setting, $0) })
         return OptionRow(option: LaunchOption(flag: "--sampling-default", title: setting.title, help: setting.help, section: .api,
                                               kind: .text(field, list: false)),
@@ -198,16 +279,11 @@ private struct SamplingRows: View {
     }
 }
 
-/// One launch option, with the control its kind takes; dimmed where the others leave it no effect,
-/// a switch then off, and with what to beware of under it: why the model picked doesn't take the
-/// value kept, too, or that YaRN stretches its window to the value.
 private struct OptionRow: View {
     @Environment(AppState.self) private var state
     let option: LaunchOption
-    /// The family of the model the options are for.
     let family: ModelFamily
-    /// The part of the option's value the row sets, where it sets a part (a sampling setting);
-    /// nil for the whole value.
+    /// The part of the option's value the row sets; nil for the whole value.
     var part: Sampling.Setting?
     @State private var hovered = false
 
@@ -233,11 +309,9 @@ private struct OptionRow: View {
                         OptionLabel(title: option.title, help: option.help)
                     }
                 case .choice(_, _, let custom):
-                    // A value kept that is the family's default is the menu's default item.
                     let chosen = Binding(get: { value.wrappedValue == family.standard(option.flag) ? nil : value.wrappedValue },
                                          set: { value.wrappedValue = $0 })
-                    ChoicePicker(title: option.title, help: option.help, standard: option.standard(for: family),
-                                 standardAt: family.standardIndex(option.flag), choices: option.choices(for: family), custom: custom,
+                    ChoicePicker(title: option.title, help: option.help, choices: option.choices(for: family), custom: custom,
                                  family: family, takes: takes, value: chosen)
                 case .text(let custom, _):
                     TextRow(title: option.title, help: option.help, custom: custom, takes: takes, value: value)
@@ -251,19 +325,15 @@ private struct OptionRow: View {
             }
             .disabled(!applies)
             .environment(\.optionRowHovered, hovered)
+            .environment(\.optionRowModified, value.wrappedValue != nil)
             .environment(\.optionRowNeeds, option.lacks(state.options))
             .contentShape(.rect)
             .onHover { hovered = $0 }
-            // Its value changes at once, as a control's does: animated with the page, the value
-            // before and the value chosen cross-faded in the field, one over the other. The control
-            // moves with the page as one (`geometryGroup`), laid out in it at once.
+            // Unanimated, or the old and the new value cross-fade in the field.
             .transaction { $0.animation = nil }
             .geometryGroup()
             if let warning = option.warning(state.options)
                 ?? value.wrappedValue.flatMap({ family.refusal(option.flag, $0) ?? family.caution(option.flag, $0) }) {
-                // As a row of the page comes and goes, a warning in place of another too: it faded
-                // in over the rows moving down to make room for it, and out under those moving up
-                // into its place.
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -275,50 +345,47 @@ private struct OptionRow: View {
     }
 }
 
-/// A menu of the server's default, the choices, the value set, dimmed where the model picked doesn't
-/// take it, and Custom… to type another, which asks for it in the words for a model of `family`
-/// and takes only one it `takes`.
 private struct ChoicePicker: View {
+    @Environment(\.optionRowShortTitle) private var shortTitle
     let title: String
     let help: String
-    let standard: String
-    /// Where the default stands among the choices: first, unless the choices have an order of
-    /// their own that it belongs in.
-    var standardAt = 0
-    let choices: [(value: String, title: String)]
+    /// Nil the default.
+    let choices: [(value: String?, title: String)]
     let custom: LaunchOption.Value?
     let family: ModelFamily
     let takes: (String) -> Bool
     @Binding var value: String?
     @State private var typing = false
 
-    /// The items' IDs of the default and of Custom…, which are no values.
+    /// Item IDs that are no values.
     private static let none = "\u{0}default", other = "\u{0}custom"
 
     var body: some View {
-        // A value typed in before, which the choices don't hold.
         let typed = value.flatMap { value in
             choices.contains { $0.value == value } ? nil : custom.map { PopupItem(id: value, title: $0.title(value)) }
         }
-        let offered = choices.map { PopupItem(id: $0.value, title: $0.title) }
-        let at = min(standardAt, offered.count)
-        let items = Array(offered[..<at]) + [PopupItem(id: Self.none, title: standard, badge: "Default")] + Array(offered[at...])
+        let items = choices.map { PopupItem(id: $0.value ?? Self.none, title: $0.title, badge: $0.value == nil ? "Default" : nil) }
             + [typed].compactMap { $0 }
             + (custom == nil ? [] : [PopupItem(id: Self.other, title: "Custom…", separated: true)])
+        let shown = (items.first { $0.id == value } ?? items.first { $0.id == Self.none })?.title ?? ""
         OptionLabeled(title: title, help: help) {
-            // Its row names it.
-            PopupMenu(items: items, chosen: value ?? Self.none) { choice in
+            let menu = PopupMenu(items: items, chosen: value ?? Self.none) { choice in
                 if choice == Self.other { typing = true } else { value = choice == Self.none ? nil : choice }
             } label: {
                 HStack(spacing: 5) {
-                    Text(items.first { $0.id == (value ?? Self.none) }?.title ?? standard)
+                    Text(shown)
                         .foregroundStyle(value.map(takes) == false ? .tertiary : .primary)
                     MenuChevron()
                 }
                 .optionField()
             }
             .accessibilityLabel(title)
-            .accessibilityValue(items.first { $0.id == (value ?? Self.none) }?.title ?? standard)
+            .accessibilityValue(shown)
+            if shortTitle == nil {
+                menu
+            } else {
+                menu.controlSize(.small).font(.callout)
+            }
         }
         .sheet(isPresented: $typing) {
             if let custom {
@@ -329,9 +396,6 @@ private struct ChoicePicker: View {
     }
 }
 
-/// A value typed in a field, hidden for a secret, taken as it is typed once it is one the option
-/// and the model picked take, so that Start uses it at once; empty for the default. Text they don't
-/// take is ringed, and gives way to the value taken when the field is left.
 private struct TextRow: View {
     let title: String
     let help: String
@@ -339,7 +403,6 @@ private struct TextRow: View {
     let takes: (String) -> Bool
     var secure = false
     @Binding var value: String?
-    /// What the field's leaving does besides, as an API key's reaching the Keychain.
     var left: () -> Void = {}
     @State private var text = ""
     @FocusState private var focused: Bool
@@ -365,8 +428,8 @@ private struct TextRow: View {
             .frame(maxWidth: 220)
         }
         .onAppear(perform: show)
+        .onDisappear { if focused { left() } }
         .onChange(of: text) { if let taken = taken(text) { value = taken } }
-        // Changed elsewhere, as by Restore Defaults.
         .onChange(of: value) { if taken(text) != .some(value) { show() } }
         .onChange(of: focused) {
             if !focused {
@@ -376,19 +439,16 @@ private struct TextRow: View {
         }
     }
 
-    /// The value `text` sets: none for empty text, the value parsed, or nil for text the option or
-    /// the model picked doesn't take, which sets nothing.
+    /// The value `text` sets: `.some(nil)` for the default, nil for text that is refused.
     private func taken(_ text: String) -> String?? {
         text.trimmingCharacters(in: .whitespaces).isEmpty ? .some(nil) : custom.parse(text).flatMap { takes($0) ? $0 : nil }.map(Optional.some)
     }
 
-    /// Shows the value taken.
     private func show() {
         text = value.map(custom.text) ?? ""
     }
 }
 
-/// A folder picked, or the server's default.
 private struct FolderRow: View {
     let title: String
     let help: String
@@ -421,7 +481,6 @@ private struct FolderRow: View {
     }
 }
 
-/// Asks for a value the menu doesn't offer, one the model picked `takes`.
 private struct CustomValueSheet: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
@@ -460,7 +519,6 @@ private struct CustomValueSheet: View {
         }
     }
 
-    /// The value the text typed sets.
     private var value: String? {
         custom.parse(text).flatMap { takes($0) ? $0 : nil }
     }
@@ -473,9 +531,6 @@ private struct CustomValueSheet: View {
 }
 
 extension View {
-    /// The look the launch options' fields and menus share: a light rounded fill, deeper under the
-    /// pointer as `HoverStyle` adds its highlight, and a ring in the accent color while a field is
-    /// typed in, in red while it holds what the option doesn't take.
     func optionField(focused: Bool = false, invalid: Bool = false) -> some View {
         padding(.horizontal, 8)
             .padding(.vertical, 4)

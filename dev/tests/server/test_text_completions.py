@@ -1,7 +1,7 @@
-import http.client
 import json
 import time
 import unittest
+from array import array
 from unittest import mock
 
 from openai import OpenAI
@@ -96,7 +96,7 @@ class TextCompletionTests(unittest.TestCase):
         self.assertEqual(harness.tokenizer.templates, [])
         self.assertEqual(harness.tokenizer.encodings, [("once upon a time", True)])
         request = runtime.requests[0].frame
-        self.assertEqual(request.prompt_tokens, (9, 14, 15, 16, 17))
+        self.assertEqual(request.prompt_tokens, array("I", (9, 14, 15, 16, 17)))
         self.assertEqual(request.generation_prompt_tokens, 0)
         self.assertEqual(request.logical_max_output_tokens, 8)
         self.assertEqual(request.constraint, wire.ConstraintMode.NONE)
@@ -106,7 +106,9 @@ class TextCompletionTests(unittest.TestCase):
         status, response = self.complete(harness, prompt=[3, 1, 27])
         self.assertEqual(status, 200, response)
         self.assertEqual(response["choices"][0]["text"], "plain answer\n")
-        self.assertEqual(runtime.requests[0].frame.prompt_tokens, (3, 1, 27))
+        self.assertEqual(
+            runtime.requests[0].frame.prompt_tokens, array("I", (3, 1, 27))
+        )
         self.assertEqual(harness.tokenizer.encodings, [])
         for prompt in ([28], [-1], [3, 2**32]):
             with self.subTest(prompt=prompt):
@@ -229,7 +231,7 @@ class TextCompletionTests(unittest.TestCase):
         harness.tokenizer.bos = 9
         status, response = self.complete(harness, prompt="")
         self.assertEqual(status, 200, response)
-        self.assertEqual(runtime.requests[0].frame.prompt_tokens, (9,))
+        self.assertEqual(runtime.requests[0].frame.prompt_tokens, array("I", (9,)))
 
     def test_default_values_of_unsupported_fields_are_accepted(self):
         harness, runtime = self.harness()
@@ -380,10 +382,8 @@ class TextCompletionLifecycleTests(unittest.TestCase):
                         if stream
                         else Plan([[4]], block=True)
                     )
-                    harness, runtime = self.harness(plan, Plan([[4]]), timeout=10)
-                    connection = http.client.HTTPConnection(
-                        *harness.server.server_address, timeout=2
-                    )
+                    harness, runtime = self.harness(plan, Plan([[4]]))
+                    connection = harness.connection()
                     connection.request(
                         "POST",
                         path,
@@ -404,9 +404,7 @@ class TextCompletionLifecycleTests(unittest.TestCase):
                     self.assertIn(b"plain answer", payload)
 
     def test_idle_stream_keeps_alive_with_a_comment_then_empty_chunks(self):
-        # As the chat stream does: an SSE comment until the request starts,
-        # then empty text chunks, data events that clients which time out on
-        # missing data events accept.
+        # Some clients time out on missing data events, which a comment is not.
         for before_start in (True, False):
             with self.subTest(before_start=before_start):
                 plan = Plan([[4]], block=True, before_start=before_start)

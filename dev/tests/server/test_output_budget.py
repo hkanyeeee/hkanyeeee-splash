@@ -1,5 +1,6 @@
 import json
 import unittest
+from array import array
 from unittest import mock
 
 from dev.tests.server_fixtures import (
@@ -34,9 +35,7 @@ class OutputBudgetTests(HarnessTestCase):
         )
 
     def test_output_budget_is_a_ceiling_within_the_context_window(self):
-        # Clients such as Claude Code ask for the same limit on every turn:
-        # whichever field names the limit, a request generates up to what its
-        # prompt leaves of the window.
+        # Clients such as Claude Code ask for the same limit on every turn.
         runtime = FakeRuntime()
         harness = self.harness(runtime, max_context=10)
         for path, body in (
@@ -49,7 +48,7 @@ class OutputBudgetTests(HarnessTestCase):
                 status, _, payload = harness.request("POST", path, body)
                 self.assertEqual(status, 200, payload)
                 request = runtime.requests[-1].frame
-                self.assertEqual(request.prompt_tokens, (101, 102))
+                self.assertEqual(request.prompt_tokens, array("I", (101, 102)))
                 self.assertEqual(request.logical_max_output_tokens, 8)
 
     def test_a_response_the_window_ends_finishes_as_at_its_limit(self):
@@ -128,9 +127,7 @@ class OutputBudgetTests(HarnessTestCase):
                 self.assertEqual(stop_reason, expected)
 
     def test_anthropic_reports_the_context_window_when_the_engine_bounds_it(self):
-        # The engine ended the response short of max_tokens, at what the SSD
-        # cache or memory holds of the context: within the window, max_tokens
-        # 7 was not lowered.
+        # By what the SSD cache or memory holds, not by lowering max_tokens.
         harness = self.harness(
             FakeRuntime(*(Plan([[4]], reason="bounded") for _ in range(2))),
             max_context=10,
@@ -160,7 +157,9 @@ class OutputBudgetTests(HarnessTestCase):
                 self.assertEqual(
                     runtime.requests[-1].frame.logical_max_output_tokens, 8
                 )
-                self.assertEqual(runtime.requests[-1].frame.prompt_tokens, (101, 102))
+                self.assertEqual(
+                    runtime.requests[-1].frame.prompt_tokens, array("I", (101, 102))
+                )
 
         # The window, not a server default, bounds a request that names no
         # limit; one that names a limit inside the window gets it as is.

@@ -5,24 +5,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// The column tile of kernels/shared/moe_gguf.metal and kernels/decode/linear_gguf_column.metal: a GEMV of few rows
-// in registers. Lane l of a simdgroup owns output column `column`, decodes its column's groups of 32 into registers
-// (dequant32_chunks) and multiplies each weight into the fp32 sums of its rows: no stage, no barrier, Rows FMAs per
-// weight. The staged tile runs a dequantize, barrier and matmul chain per 32-input step on padded 8-row MPP tiles,
-// which bounds it at few rows, not DRAM, so the column tile runs the MoE expert tiles and the decode projections of at
-// most GGUF_COLUMN_ROWS live rows (moe_column_tile, ops::LinearTile::GgufColumn). Includers set
+// The column tile: a GEMV of few rows in registers, a lane an output column. Includers set
 // `#pragma clang fp reassociate(off)` first.
 
-// Each row's sum over groups [g_begin, g_end) of K, of its first `rows` rows (at most Rows): per group one fp32 chain
-// of its 32 products in element order, then added to the row's sum. Every row sums alone, so a row's result does not
-// depend on the other rows, on its place among them or on Rows. The chain is written as multiplies and adds, whose
-// order `reassociate(off)` keeps: Metal's fma() is emitted with every fast-math flag, reassociation among them, which
-// the pragma does not clear. Each product of a half weight and a bf16 input is exact in fp32, so fused or not, every
-// step rounds once (and as fast as the fma() chain). Each thread loads the next group's payload while the group's FMAs
-// run, and its meta unit when the next group enters a new one, and reads the activations 16 bytes at a time (their
-// rows of K, a multiple of 64, start 16-byte aligned in page-aligned buffers).
-// Row r of the rows lies at row_at(r), each row's K inputs in order: a matrix's rows (column_dot), or rows a
-// table names (the MoE gate/up pass's rows read in place, kernels/shared/moe_gguf.metal).
+// Each row's sum over groups [g_begin, g_end) of K, of the first `rows` rows; row r lies at row_at(r). Written as
+// multiplies and adds since `reassociate(off)` does not bind Metal's fma(); a row's bits do not depend on the others.
 template <class F, ushort Rows, class RowAt>
 inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
@@ -52,7 +39,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
-      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
+      const auto xr = input_cast<uint4>(row_at(r) + g * 32);
       float sum = 0.0f;
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
@@ -67,25 +54,10 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
     }
   }
 }
-// The rows of the matrix x of rows of K inputs.
-template <class F, ushort Rows>
-inline void column_dot(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
+template <class F, ushort Rows, class Input>
+inline void column_dot(Input x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                        device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                        thread float (&sums)[Rows]) {
   column_dot_rows<F, Rows>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta, column,
                            g_begin, g_end, tl, sums);
-}
-
-// column_dot in the run-time format `format` (uniform per threadgroup), for each format `formats` switches to, after
-// its pair table, which every thread of the threadgroup fills.
-template <ushort Rows, class Formats>
-inline void column_dot_any(uint format, device const bfloat *x, uint rows, uint input_size, device uchar *w0,
-                           device uchar *w1, device uchar *meta, uint column, uint g_begin, uint g_end,
-                           threadgroup half2 *tl, uint thread_index, uint threads, thread float (&sums)[Rows],
-                           Formats formats) {
-  formats(format, [&](auto f) {
-    typedef decltype(f) F;
-    quant_pair_table<F>(tl, thread_index, threads);
-    column_dot<F, Rows>(x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
-  });
 }

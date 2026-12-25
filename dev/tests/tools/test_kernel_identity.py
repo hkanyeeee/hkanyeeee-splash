@@ -102,9 +102,8 @@ class KernelIdentityTests(unittest.TestCase):
         self.assertEqual((status, lines[0]), (1, "different: verify_split"))
 
     def test_anonymous_classes_and_alias_names_are_compared_in_order(self):
-        # A lambda's class, which the frontend numbers across the source file
-        # and the linker again where two modules take one name, and a class's
-        # mangled name in the alias metadata, which a template value renames.
+        # The frontend numbers a lambda's class across the source file, and the linker
+        # again.
         module = (
             'source_filename = "moe_expert"\n\n'
             "%class.anon{0} = type {{ float, i32 }}\n\n"
@@ -124,9 +123,7 @@ class KernelIdentityTests(unittest.TestCase):
         self.assertEqual((status, lines[0]), (1, "different: moe_expert"))
 
     def test_struct_names_are_compared_in_order(self):
-        # A kernel's parameter struct and a quoted one, which the library's
-        # linker names after the first module's struct of the same layout: a
-        # struct of that layout added elsewhere renames them.
+        # The linker names a struct after the first one of its layout in the library.
         module = (
             'source_filename = "gguf_decode"\n\n'
             "%struct.{0} = type {{ i32, i32, i32, i32, i32 }}\n"
@@ -155,6 +152,25 @@ class KernelIdentityTests(unittest.TestCase):
         }
         status, lines = self.run_main(baseline, relaid)
         self.assertEqual((status, lines[0]), (1, "different: gguf_decode"))
+
+    def test_class_and_union_names_are_compared_in_order(self):
+        # The linker numbers them across the library.
+        module = (
+            'source_filename = "relative_attention"\n\n'
+            '%"class.metal::cooperative_tensor{0}" = type {{ [{2} x float] }}\n'
+            "%union.anon{1} = type {{ i32 }}\n\n"
+            "define void @relative_attention("
+            '%"class.metal::cooperative_tensor{0}"* %0, %union.anon{1}* %1) {{\n'
+            "  ret void\n}}\n"
+        )
+        baseline = {"relative_attention": module.format("", ".80", 8)}
+        renamed = {"relative_attention": module.format(".84", ".96", 8)}
+        status, lines = self.run_main(baseline, renamed)
+        self.assertEqual((status, lines[0]), (0, "identical: relative_attention"))
+        # Another layout is another function.
+        relaid = {"relative_attention": module.format("", ".80", 16)}
+        status, lines = self.run_main(baseline, relaid)
+        self.assertEqual((status, lines[0]), (1, "different: relative_attention"))
 
     def test_by_default_kernels_named_for_other_paths_are_left_out(self):
         baseline = {

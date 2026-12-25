@@ -1,12 +1,12 @@
-"""Anthropic's Messages API: its routes, how its requests convert to Chat,
-its answers, a message or its server-sent events, and its error shape."""
+"""Anthropic's Messages API: its routes, conversion to Chat, answers and errors."""
 
 from functools import partial
+from itertools import islice
 
 from .. import json_codec, request_fields
-from ..chat_messages import field_value, image_part, media_content
+from ..chat_messages import field_value, media_content, media_part
 from ..documents import document_parts
-from ..errors import APIError, ContextLengthError, ErrorDialect
+from ..errors import APIError, ErrorDialect, oldest_image_named
 from ..metrics import timings_dict
 from ..output import BlockSequencer
 from ..protocol import MAX_IMAGE_SPANS
@@ -17,13 +17,15 @@ def post_messages(exchange, body, deadline):
     app = exchange.app
     streamed, flags = request_fields.generation(body)
     chat, omitted = to_chat_body(body, thinking_resolver=app.thinking_codec.decode)
-    job = app.prepare(
-        chat,
-        deadline=deadline,
-        flags=flags,
-        output_field="max_tokens",
-        stop_field="stop_sequences",
-    )
+    # _chat counted the explicit images. PDF pages count here too.
+    with oldest_image_named(_image_paths(body["messages"])):
+        job = app.prepare(
+            chat,
+            deadline=deadline,
+            flags=flags,
+            output_field="max_tokens",
+            stop_field="stop_sequences",
+        )
     respond = stream if streamed else complete
     return job, partial(respond, exchange, omitted=omitted)
 
@@ -31,12 +33,13 @@ def post_messages(exchange, body, deadline):
 def post_count_tokens(exchange, body, deadline):
     app = exchange.app
     prompt = to_chat_prompt(body, thinking_resolver=app.thinking_codec.decode)
-    tokens = app.count_tokens(prompt, deadline=deadline)
+    with oldest_image_named(_image_paths(body["messages"])):
+        tokens = app.count_tokens(prompt, deadline=deadline)
     exchange.send_json(200, {"input_tokens": tokens})
 
 
-def _system_text(value, label):
-    """System text without billing-header blocks; None when nothing remains."""
+def _system_content(value, label):
+    """System content as text parts, less billing headers; None if none remain."""
     if isinstance(value, str):
         value = [{"type": "text", "text": value}]
     if not isinstance(value, list):
@@ -51,14 +54,14 @@ def _system_text(value, label):
             raise APIError(400, f"{label} contains unsupported content")
         # Claude Code prepends a billing-header text block; it is not user text.
         if not part["text"].startswith("x-anthropic-billing-header"):
-            parts.append(part["text"])
-    return "".join(parts) or None
+            parts.append({"type": "text", "text": part["text"]})
+    if not any(part["text"] for part in parts):
+        return None
+    return media_content(parts, apart=True)
 
 
 def _content(value, label):
-    """Text for plain Anthropic content; canonical parts in document order when
-    its blocks carry images or documents. User messages and tool results share
-    it, so the template places each image where the author put it."""
+    """Text for plain content; canonical parts in document order for any other."""
     if isinstance(value, str):
         return value
     if not isinstance(value, list):
@@ -78,19 +81,19 @@ def _content(value, label):
             ):
                 raise APIError(400, "Anthropic image blocks must be base64 sources")
             parts.append(
-                image_part(f"data:{source['media_type']};base64,{source['data']}")
+                media_part(
+                    f"data:{source['media_type']};base64,{source['data']}", "image_url"
+                )
             )
         elif kind == "document":
             parts.extend(document_parts(block))
         else:
             raise APIError(400, f"{label} contains unsupported content")
-    return media_content(parts)
+    return media_content(parts, apart=True)
 
 
 def to_chat_body(body, *, thinking_resolver):
-    """A Messages generation request as a Chat body, and whether its
-    response omits reasoning text. count_tokens converts only the prompt, so
-    it still counts a final assistant message."""
+    """A generation request as a Chat body, and whether its response omits reasoning."""
     max_tokens = body.get("max_tokens")
     if (
         not isinstance(max_tokens, int)
@@ -99,16 +102,13 @@ def to_chat_body(body, *, thinking_resolver):
     ):
         raise APIError(400, "max_tokens must be a positive integer")
     chat, omitted = _chat(body, thinking_resolver)
-    # Anthropic continues a final assistant message (a prefill); Splash would
-    # close that turn and start another, so it refuses it.
+    # Anthropic continues a final assistant message; Splash would start another turn.
     if chat["messages"] and chat["messages"][-1]["role"] == "assistant":
         raise APIError(
             400,
             "a final assistant message (prefill) is not supported; "
             "end messages with a user turn",
         )
-    # Every API's sampling and scheduling fields, of which Anthropic defines
-    # temperature, top_p and top_k, as Chat takes them (request_fields).
     chat.update(
         max_completion_tokens=max_tokens,
         stop=_stop_sequences(body.get("stop_sequences")),
@@ -119,9 +119,7 @@ def to_chat_body(body, *, thinking_resolver):
 
 
 def _stop_sequences(stops):
-    """A Messages request's stop_sequences, as Chat's stop: an array of
-    strings that each hold a character other than whitespace, as Anthropic
-    requires. Chat holds them to Splash's limits on stops."""
+    """stop_sequences as Chat's stop; each holds a non-whitespace character."""
     if stops is None:
         return None
     if not isinstance(stops, list) or not all(isinstance(stop, str) for stop in stops):
@@ -132,10 +130,7 @@ def _stop_sequences(stops):
 
 
 def _preserve_thinking(context_management):
-    """True when a Messages request keeps every turn's thinking: its
-    context_management clears none (clear_thinking_20251015 with keep: all).
-    Splash makes no other edit, so the model reads the conversation as
-    sent."""
+    """Whether context_management clears no thinking, so every turn's is kept."""
     edits = (
         context_management.get("edits")
         if isinstance(context_management, dict)
@@ -152,8 +147,7 @@ def _preserve_thinking(context_management):
 
 
 def _thinking(thinking, effort):
-    """The reasoning effort of a Messages request's thinking, which is off
-    when the field is absent, and whether its response omits reasoning text."""
+    """The reasoning effort, and whether the response omits reasoning text."""
     if thinking is None:
         return "none", False
     if not isinstance(thinking, dict) or thinking.get("type") not in (
@@ -182,9 +176,7 @@ def _thinking(thinking, effort):
 
 
 def _thinking_budget(thinking):
-    """The budget_tokens of enabled thinking, which caps it: at least 1024,
-    as Messages requires. One at or above max_tokens, which Messages allows
-    with interleaved thinking, caps nothing. Adaptive thinking sets none."""
+    """The budget_tokens of enabled thinking, at least 1024; None without."""
     if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
         return None
     budget = thinking.get("budget_tokens")
@@ -196,14 +188,15 @@ def _thinking_budget(thinking):
 
 
 def to_chat_prompt(body, *, thinking_resolver):
-    """The prompt of a Messages request as a Chat body, as count_tokens
-    counts it."""
-    return _chat(body, thinking_resolver)[0]
+    """The prompt as a Chat body, as count_tokens counts it, with its cache_salt."""
+    chat = _chat(body, thinking_resolver)[0]
+    if "cache_salt" in body:
+        chat["cache_salt"] = body["cache_salt"]
+    return chat
 
 
 def _chat(body, thinking_resolver):
-    """A Messages request's prompt as a Chat body, and whether its response
-    omits reasoning text."""
+    """The prompt as a Chat body, and whether the response omits reasoning text."""
     if not isinstance(body.get("model"), str) or not body["model"]:
         raise APIError(400, "model must be a non-empty string")
     preserve_thinking = _preserve_thinking(body.get("context_management"))
@@ -223,24 +216,21 @@ def _chat(body, thinking_resolver):
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "messages must be a non-empty array")
-    # More images than a request holds: the refusal names the oldest, as
-    # Anthropic's API names a block it refuses. Claude Code replaces the block
-    # named with a note and sends the request again; the count alone ended
-    # its session, as every later request holds the same images.
-    images = _image_paths(messages)
+    # Name the oldest image: Claude Code replaces the one named and sends again.
+    images = list(islice(_image_paths(messages), MAX_IMAGE_SPANS + 1))
     if len(images) > MAX_IMAGE_SPANS:
         raise APIError(
             400, f"{images[0]}: requests support at most {MAX_IMAGE_SPANS} images"
         )
     system = body.get("system")
-    system_text = None if system is None else _system_text(system, "system")
+    system_content = None if system is None else _system_content(system, "system")
     translated = [
         translation
         for message in messages
         for translation in _message(message, thinking_resolver)
     ]
-    if system_text:
-        translated.insert(0, {"role": "system", "content": system_text})
+    if system_content:
+        translated.insert(0, {"role": "system", "content": system_content})
     reasoning_effort, omitted = _thinking(body.get("thinking"), effort)
     chat = {
         "model": body["model"],
@@ -259,28 +249,22 @@ def _chat(body, thinking_resolver):
 
 
 def _image_paths(messages):
-    """Where each image block of messages lies, in their order, as Anthropic's
-    API names a block in an error: messages.I.content.J.image, or in a tool
-    result's content, messages.I.content.J.tool_result.content.K.image."""
-    paths = []
+    """Where each image block lies, in order, as Anthropic's errors name a block."""
     for i, message in enumerate(messages):
         content = message.get("content") if isinstance(message, dict) else None
         for j, block in enumerate(content if isinstance(content, list) else ()):
             kind = block.get("type") if isinstance(block, dict) else None
             if kind == "image":
-                paths.append(f"messages.{i}.content.{j}.image")
+                yield f"messages.{i}.content.{j}.image"
             elif kind == "tool_result" and isinstance(block.get("content"), list):
-                paths += [
+                yield from (
                     f"messages.{i}.content.{j}.tool_result.content.{k}.image"
                     for k, inner in enumerate(block["content"])
                     if isinstance(inner, dict) and inner.get("type") == "image"
-                ]
-    return paths
+                )
 
 
 def _response_format(body, output_config):
-    """The format of a Messages request's output, in output_config.format or
-    output_format, as a Chat response_format; None without one."""
     output_format, legacy = output_config.get("format"), body.get("output_format")
     if output_format is not None and legacy is not None:
         raise APIError(400, "output_config.format and output_format cannot be combined")
@@ -293,8 +277,6 @@ def _response_format(body, output_config):
         or not isinstance(output_format.get("schema"), (dict, bool))
     ):
         raise APIError(400, "output format must be a json_schema object with a schema")
-    # Messages structured outputs are always strict: a schema keyword the
-    # grammar cannot enforce is refused, as Anthropic's API refuses one.
     return {
         "type": "json_schema",
         "json_schema": {"schema": output_format["schema"], "strict": True},
@@ -302,9 +284,7 @@ def _response_format(body, output_config):
 
 
 def _message(message, thinking_resolver):
-    """The Chat messages a Messages message stands for: a system message's
-    text; an assistant's text, reasoning and calls as one message; a user's
-    tool results, then the rest of its content."""
+    """The Chat messages a Messages message stands for, a user's tool results first."""
     if not isinstance(message, dict):
         raise APIError(400, "Anthropic messages must be objects")
     role = message.get("role")
@@ -315,8 +295,8 @@ def _message(message, thinking_resolver):
         if isinstance(content, list):
             # Its tool changes apply to the request's tools.
             content = [block for block in content if not _is_tool_change(block)]
-        text = _system_text(content, "system message")
-        return [{"role": "system", "content": text}] if text else []
+        content = _system_content(content, "system message")
+        return [{"role": "system", "content": content}] if content else []
     if isinstance(content, str):
         return [{"role": role, "content": content}]
     if not isinstance(content, list):
@@ -331,7 +311,7 @@ def _message(message, thinking_resolver):
             raise APIError(400, "Anthropic content blocks must be objects")
         kind = block.get("type")
         if kind == "text" and isinstance(block.get("text"), str):
-            text_parts.append(block["text"])
+            text_parts.append({"type": "text", "text": block["text"]})
             user_blocks.append(block)
         elif role == "user" and kind in ("image", "document"):
             user_blocks.append(block)
@@ -347,9 +327,7 @@ def _message(message, thinking_resolver):
                 try:
                     reasoning = thinking_resolver(signature)
                 except APIError as error:
-                    # Other providers' signatures are opaque, as are ours
-                    # under another key. Preserve their visible history;
-                    # hidden content is dropped, as redacted_thinking is.
+                    # Another provider's signature is opaque: drop hidden text.
                     if error.code != "invalid_thinking_signature":
                         raise
                     reasoning = block["thinking"]
@@ -360,8 +338,7 @@ def _message(message, thinking_resolver):
         elif role == "assistant" and kind == "redacted_thinking":
             if not isinstance(block.get("data"), str) or not block["data"]:
                 raise APIError(400, "invalid redacted_thinking data")
-            # Provider-encrypted reasoning cannot be rendered in this
-            # model's prompt. Keep the surrounding visible history.
+            # Provider-encrypted reasoning cannot be rendered: keep the visible history.
         elif role == "assistant" and kind == "tool_use":
             if (
                 not isinstance(block.get("id"), str)
@@ -381,7 +358,7 @@ def _message(message, thinking_resolver):
         else:
             raise APIError(400, f"unsupported Anthropic content block: {kind}")
     if role == "assistant":
-        item = {"role": role, "content": "".join(text_parts)}
+        item = {"role": role, "content": media_content(text_parts, apart=True)}
         if reasoning_parts:
             item["reasoning_content"] = "".join(reasoning_parts)
         if tool_calls:
@@ -397,8 +374,7 @@ def _message(message, thinking_resolver):
 
 
 def _tool_result(block):
-    """A user's tool_result block as a Chat tool message, whose content
-    says first that the tool failed where it did."""
+    """A tool_result as a Chat tool message, which says first if the tool failed."""
     if not isinstance(block.get("tool_use_id"), str):
         raise APIError(400, "invalid Anthropic tool_result block")
     is_error = field_value(block, "is_error", False)
@@ -418,10 +394,7 @@ def _tool_result(block):
 
 
 def _tool_references_as_text(content):
-    """tool_result content with each tool_reference block, a tool search's
-    result, as text naming the tool. The prompt already declares every tool of
-    the request, deferred ones too, so the name is what the model needs to call
-    the tool it found."""
+    """tool_result content with each tool_reference block as text naming the tool."""
     if not isinstance(content, list):
         return content
     return [
@@ -457,11 +430,7 @@ def _tools(tools):
             or not isinstance(field_value(tool, "input_schema", {}), (dict, bool))
         ):
             raise APIError(400, "invalid Anthropic tool")
-        # The keys in the order Chat clients send them, name, description,
-        # parameters, strict, which a template that prints a tool's JSON as
-        # it is keeps: the same tool renders the same tokens through either
-        # dialect, and Responses, so one dialect's cached prompt serves the
-        # others.
+        # In Chat clients' order, so that every dialect renders the same tokens.
         function = {"name": tool["name"]}
         if isinstance(tool.get("description"), str):
             function["description"] = tool["description"]
@@ -480,11 +449,7 @@ def _is_tool_change(block):
 
 
 def _offered_tools(tools, messages):
-    """A Messages request's tools as Chat function tools, changed in order by
-    the tool_addition and tool_removal blocks of its system messages. A chat
-    template declares one tool list, so a tool a message defines joins it,
-    replacing a tool of its name, and a removed tool leaves it until added
-    again. None without tools."""
+    """The request's tools as Chat tools, with its system messages' changes applied."""
     declared = None if tools is None else _tools(tools)
     changes = [
         block
@@ -498,8 +463,7 @@ def _offered_tools(tools, messages):
     offered = {}
     for tool in declared or []:
         name = tool["function"]["name"]
-        # Keyed by name, the tools would hide a repeated one from
-        # normalize_tools.
+        # Keyed by name, a repeated tool would be hidden from normalize_tools.
         if name in offered:
             raise APIError(400, f"duplicate tool name: {name}")
         offered[name] = tool
@@ -520,8 +484,7 @@ def _offered_tools(tools, messages):
 
 
 def _tool_change(block):
-    """The name of the tool a tool_addition or tool_removal block changes, and
-    the Chat tool it defines; None when it names the tool."""
+    """The name of the tool a block changes, and the Chat tool it defines or None."""
     tool = block.get("tool")
     form = tool.get("type") if isinstance(tool, dict) else None
     if block["type"] == "tool_addition" and form == "tool_definition":
@@ -538,8 +501,6 @@ def _tool_change(block):
 
 
 def _tool_choice(choice):
-    """A Messages tool_choice as Chat's parallel_tool_calls and
-    tool_choice."""
     if not isinstance(choice, dict):
         raise APIError(400, "tool_choice must be an object")
     disable_parallel = field_value(choice, "disable_parallel_tool_use", False)
@@ -561,7 +522,7 @@ def _tool_choice(choice):
 
 def complete(exchange, job, *, omitted):
     app = exchange.app
-    sequencer = BlockSequencer()
+    sequencer = BlockSequencer(chat_format=job.chat_format)
     collected = exchange.collect(
         job,
         on_text=sequencer.text,
@@ -569,11 +530,6 @@ def complete(exchange, job, *, omitted):
     )
     result = collected.result
     blocks = sequencer.finish(collected.cut, collected.reasoning_open)
-    signature = (
-        app.thinking_codec.encode(collected.reasoning)
-        if collected.reasoning and omitted
-        else ""
-    )
     exchange.send_json(
         200,
         message_response(
@@ -583,7 +539,7 @@ def complete(exchange, job, *, omitted):
             result,
             collected.called,
             omitted,
-            signature,
+            app.thinking_codec.encode,
         ),
     )
 
@@ -595,8 +551,7 @@ def stream(exchange, job, *, omitted):
         exchange.event_sse(event, {"type": event, **payload})
 
     def start():
-        # Cache accounting is known at native admission. Keep the socket
-        # alive while queued, but do not publish guessed input usage.
+        # Input usage is known at native admission: until then only keep alive.
         exchange.start_event_stream()
         send(
             "message_start",
@@ -655,7 +610,7 @@ def stream(exchange, job, *, omitted):
             )
         send("content_block_stop", {"index": index})
 
-    sequencer = BlockSequencer(open_block, block_delta, close_block)
+    sequencer = BlockSequencer(open_block, block_delta, close_block, job.chat_format)
 
     def run():
         collected = exchange.collect(
@@ -696,14 +651,10 @@ def stream(exchange, job, *, omitted):
 
 
 def stop_reason(result, called, output_clamped_to_context):
-    """Anthropic's stop_reason: tool_use when the output's tool calls count as
-    made (Collected.called)."""
+    """`called`: the output's tool calls count as made (Collected.called)."""
     if called:
         return "tool_use"
     if result.reason == "length":
-        # Anthropic's reason when the context window, not max_tokens, ends
-        # the response: max_tokens was lowered to what the context leaves, or
-        # the engine ended it at what it holds of the context.
         if output_clamped_to_context or result.bounded:
             return "model_context_window_exceeded"
         return "max_tokens"
@@ -713,9 +664,7 @@ def stop_reason(result, called, output_clamped_to_context):
 
 
 def message_usage(prompt_tokens, output_tokens, cache, thinking_tokens=None):
-    """Messages usage; with thinking_tokens, also the output tokens the
-    response spent thinking, in output_tokens_details as Anthropic reports
-    them (Chat and Responses report them as reasoning_tokens)."""
+    """Messages usage; thinking_tokens are reported in output_tokens_details."""
     usage = {
         "input_tokens": prompt_tokens - cache.matched_tokens,
         "cache_read_input_tokens": cache.matched_tokens,
@@ -727,16 +676,13 @@ def message_usage(prompt_tokens, output_tokens, cache, thinking_tokens=None):
     return usage
 
 
-def content_block(block, omitted, signature=""):
-    """The Messages content block of `block` as a complete response shows it
-    or, while it is in progress, as a stream starts it, before its text or
-    input. Reasoning whose display is `omitted` shows only `signature`. A
-    complete response's call has closed with arguments that read as a JSON
-    object, as the projector returns one there; a stream starts each call
-    in progress, and one that streamed ends with the input it sent."""
+def content_block(block, omitted, sign=None):
+    """A block, whole or as a stream starts it; omitted reasoning is signature only."""
     if block.kind == "reasoning":
-        thinking = "" if omitted else block.text
-        return {"type": "thinking", "thinking": thinking, "signature": signature}
+        if not omitted:
+            return {"type": "thinking", "thinking": block.text, "signature": ""}
+        signature = sign(block.text) if sign else ""
+        return {"type": "thinking", "thinking": "", "signature": signature}
     if block.kind == "text":
         return {"type": "text", "text": block.text}
     return {
@@ -747,10 +693,8 @@ def content_block(block, omitted, signature=""):
     }
 
 
-def message_response(model, job, blocks, result, called, omitted, thinking_signature):
-    content = [content_block(block, omitted, thinking_signature) for block in blocks]
-    if all(item["type"] == "thinking" for item in content):
-        content.append({"type": "text", "text": ""})
+def message_response(model, job, blocks, result, called, omitted, sign):
+    content = [content_block(block, omitted, sign) for block in blocks]
     return {
         "id": f"msg_{job.public_id}",
         "type": "message",
@@ -770,8 +714,7 @@ def message_response(model, job, blocks, result, called, omitted, thinking_signa
 
 
 class AnthropicErrors(ErrorDialect):
-    # The type of an error of each status Anthropic's API names one for; any
-    # other is an api_error from 500, else an invalid_request_error.
+    # Any other status is an api_error from 500, else an invalid_request_error.
     TYPES = {
         401: "authentication_error",
         403: "permission_error",
@@ -784,9 +727,7 @@ class AnthropicErrors(ErrorDialect):
     }
 
     def payload(self, error):
-        message = error.message
-        if isinstance(error, ContextLengthError):
-            message = error.anthropic_message()
+        message = getattr(error, "anthropic_message", error.message)
         error_type = self.TYPES.get(
             error.status,
             "api_error" if error.status >= 500 else "invalid_request_error",

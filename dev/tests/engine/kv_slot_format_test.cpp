@@ -1,10 +1,3 @@
-// How a KV page sits in its tier slot (kv::SlotFormat): a layout that cannot
-// spill keeps its spans' order; a spillable one stores its index, then one
-// record per layer and block at the pitch rule's pitch, so that each record is
-// one aligned read of the fewest units. A write's spans and a whole restore
-// move a page's bytes exactly, the zeros between staying out of it; a record,
-// a layer's records and the index land where the kernels address those
-// tokens (abi/KvExtent.h). Built under ASan too.
 
 #include "HostKvPages.hpp"
 #include "TestChecks.hpp"
@@ -35,19 +28,19 @@ constexpr uint64_t kUnit = SlotFormat::kReadAlignmentBytes;
 constexpr uint32_t kBlocks = SlotFormat::kBlocksPerPage;
 constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
-// Qwen3.8-Flash-Next's, int8 and BF16: 12 layers of 2 heads, token-major
-// values and a 128-wide index.
+// Qwen3.8-Flash-Next's: token-major values and a 128-wide index.
 constexpr kv::Layout kFlashNext{12, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks};
 constexpr kv::Layout kFlashNextBf16{12, 2, 256, kv::Format::BFloat16, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+constexpr kv::Layout kQwen4Nvfp4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
 
-// Block b's pages, base page first: from b x kv::Layout::blockPages on.
+// Base page first.
 std::vector<uint32_t> blockOf(const kv::Layout &layout, uint32_t block) {
   std::vector<uint32_t> pages(layout.blockPages());
   std::iota(pages.begin(), pages.end(), block * layout.blockPages());
   return pages;
 }
 
-// The bytes a write of block b's part stores, in slot order.
+// In slot order.
 std::vector<std::byte> gather(const SlotFormat &format, const test::HostKvPages &pages, uint32_t block,
                               kv::Component part = kv::Component::Base) {
   std::vector<std::byte> payload;
@@ -56,22 +49,18 @@ std::vector<std::byte> gather(const SlotFormat &format, const test::HostKvPages 
   return payload;
 }
 
-// Record (layer, block) as the kernels address its tokens: per tensor, each
-// head's tokens of the block, keys and token-major values by
-// splash_kv_key_element, scales by splash_kv_scale_element.
+// Per tensor, each head's keys, values and scales of the block's tokens, as SplashKvAddressing addresses them.
 std::vector<std::byte> expectedRecord(const kv::Layout &layout, const test::HostKvPages &pages, uint32_t page,
                                       uint32_t layer, uint32_t block) {
   const SlotFormat::LayerSpans tensors = pages.layerSpans(page, layer);
-  const uint64_t element = layout.format == kv::Format::Int8 ? 1 : 2;
   std::vector<std::byte> record;
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-    const bool scales = tensor % 2;
-    if (scales && layout.format != kv::Format::Int8) continue;
+    const uint64_t width = tensor % 2 ? layout.scaleBytesPerTokenHead() : layout.dataBytesPerTokenHead();
+    if (!width) continue;
     for (uint32_t head = 0; head < layout.kvHeads; ++head) {
       const uint32_t token = block * kBlockTokens;
-      const uint64_t first = scales ? splash_kv_scale_element(head, token) * sizeof(float)
-                                    : splash_kv_key_element(head, token, 0) * element;
-      const uint64_t bytes = kBlockTokens * (scales ? sizeof(float) : SPLASH_KV_HEAD_DIMENSION * element);
+      const uint64_t first = (uint64_t{head} * kv::kPageTokens + token) * width;
+      const uint64_t bytes = kBlockTokens * width;
       const auto run = tensors[tensor].subspan(first, bytes);
       record.insert(record.end(), run.begin(), run.end());
     }
@@ -83,9 +72,7 @@ std::vector<std::byte> expectedRecord(const kv::Layout &layout, const test::Host
   return std::ranges::all_of(bytes, [](std::byte value) { return value == std::byte{0}; });
 }
 
-// Layouts across heads, formats, index widths and layer counts, the padded
-// ones included: one head leaves room after each record, an index of three
-// layers room before the first.
+// Odd shapes too: one head leaves room after each record, an index of three layers before the first.
 const std::vector<kv::Layout> &spillableLayouts() {
   static const std::vector<kv::Layout> layouts{
       kFlashNext,
@@ -97,12 +84,14 @@ const std::vector<kv::Layout> &spillableLayouts() {
       {3, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks},
       {5, 1, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks},
       {4, 3, 256, kv::Format::Int8, 64, true, 0, 0, kv::Reads::SelectedBlocks},
+      kQwen4Nvfp4,
+      {12, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks},
+      {3, 2, 256, kv::Format::Nvfp4, 64, true, 0, 0, kv::Reads::SelectedBlocks},
   };
   return layouts;
 }
 
-// Flash-Next's numbers: 4,160 B int8 records at their own size as pitch,
-// each one aligned 8 KiB read, after a 24 KiB index; 8 KiB BF16 records.
+// 4,160 B int8 records at their own size as pitch, each one aligned 8 KiB read, after a 24 KiB index.
 void testFlashNextSlots() {
   const SlotFormat format(kFlashNext);
   require(format.version() == 1 && format.recordBytes() == 4160 && format.recordPitch() == 4160 &&
@@ -128,9 +117,21 @@ void testFlashNextSlots() {
           "Flash-Next BF16 slots are not 8 KiB records after a 24 KiB index");
 }
 
-// The pitch rule: records follow the index from its aligned end, each within
-// the fewest aligned units it can, at the smallest pitch alignUp(record, 2^j)
-// that does; the segments cover the payload.
+// Records of 2,304 B at a pitch of 4,096, so that two fill an aligned 8 KiB read.
+void testQwen4Nvfp4Slots() {
+  const SlotFormat format(kQwen4Nvfp4);
+  require(format.recordBytes() == 2304 && format.recordPitch() == 4096 &&
+              format.indexRange() == SlotRange{0, 20480} && format.payloadBytes() == 346368,
+          "Qwen4-35B-A3B NVFP4 slots are not 2,304 B records at a 4,096 B pitch after a 20 KiB index");
+  for (uint32_t layer = 0; layer < kQwen4Nvfp4.attentionLayers; ++layer)
+    for (uint32_t block = 0; block < kBlocks; ++block) {
+      const SlotRange record = format.recordRange(layer, block);
+      require(record.offset / kUnit == (record.offset + record.bytes - 1) / kUnit,
+              "a Qwen4-35B-A3B NVFP4 record is not within one aligned read");
+    }
+}
+
+// The smallest pitch alignUp(record, 2^j) at which each record lies in the fewest aligned units.
 void testPitchRule() {
   for (const kv::Layout &layout : spillableLayouts()) {
     const SlotFormat format(layout);
@@ -166,22 +167,21 @@ void testPitchRule() {
           "a record of one head does not take a unit of its own, or three layers' index no aligned end");
 }
 
-// A layout without block records, one whose attention reads every page,
-// keeps its block's spans' order as one segment a part: a page's own without
-// a window; a windowed block's region by region (kv::Layout::region), its
-// base part the layers no window bounds from its base page and its window
-// part the windowed ones from its window unit's pages, without the slots
-// that pad it, so that the two hold what one page of every layer held. It
-// has no records, and a whole restore of a part puts its payload back in
-// that order, a window unit's padding untouched. A block index under the
-// page loop is no layout.
+// A part keeps its spans in order as one segment, unpadded.
 void testUnspillableLayouts() {
   for (const kv::Layout &layout : {kv::Layout{16, 4, 256}, kv::Layout{10, 2, 256, kv::Format::BFloat16},
                                    kv::Layout{12, 2, 256, kv::Format::Int8, 0, true},
                                    kv::Layout{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010},
-                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110}}) {
+                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110},
+                                   // 39 windowed layers take three pages of one format, and ten where the 13 full
+                                   // layers use Q4 and the windows BF16.
+                                   kv::Layout{52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777},
+                                   kv::Layout{52, 2, 128, kv::Format::Int8, 0, false, 2047, 0x7777777777777},
+                                   kv::Layout{52, 2, 128, kv::Format::BFloat16, 0, false, 2047, 0x7777777777777}}) {
     const SlotFormat format(layout);
-    const uint64_t block = uint64_t{layout.attentionLayers} * layout.bytesPerLayerPage();
+    uint64_t block = 0;
+    for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
+      block += layout.forLayer(layer).bytesPerLayerPage();
     const bool windowed = layout.components() != kv::componentBit(kv::Component::Base);
     const uint64_t base = windowed ? uint64_t{layout.pageSlots()} * layout.bytesPerLayerPage() : block;
     require(format.version() == 0 && format.payloadBytes() == base &&
@@ -217,10 +217,11 @@ void testUnspillableLayouts() {
       require(gather(format, pages, 1, part) == gather(format, pages, 0, part),
               "a whole restore did not put a part's spans back in order");
     }
-    for (const uint32_t page : blockOf(layout, 1))
-      for (uint32_t slot = layout.usedSlots(page - layout.blockPages()); slot < layout.pageSlots(); ++slot)
-        for (const std::span<std::byte> tensor : pages.slotSpans(page, slot))
-          require(zero(tensor), "a whole restore wrote a window unit's padding");
+    for (const uint32_t page : blockOf(layout, 1)) {
+      const uint32_t part = page - layout.blockPages();
+      const uint64_t used = layout.usedSlots(part) * layout.forPage(part).bytesPerLayerPage();
+      require(zero(pages.page(page).subspan(used)), "a whole restore wrote a window unit's padding");
+    }
     rejects([&] { static_cast<void>(format.indexRange()); }, "has no block records",
             "a layout that cannot spill has an index range");
     rejects([&] { static_cast<void>(format.recordRange(0, 0)); }, "has no block records",
@@ -228,15 +229,13 @@ void testUnspillableLayouts() {
     rejects([&] { format.scatterRecord({}, pages.layerSpans(0, 0), 0); }, "has no block records",
             "a layout that cannot spill scattered a record");
   }
-  for (const kv::Layout &layout : {kv::Layout{}, kv::Layout{12, 2, 256, kv::Format::Int8, 128, false}})
+  for (const kv::Layout &layout : {kv::Layout{}, kv::Layout{12, 2, 256, kv::Format::Int8, 128, false},
+                                   // Three Q4 layers leave a page too small for one BF16 window layer.
+                                   kv::Layout{4, 2, 128, kv::Format::Q4, 0, false, 2047, 0b1}})
     rejects([&] { static_cast<void>(SlotFormat(layout)); }, "layout is invalid", "an invalid layout has a slot format");
 }
 
-// A write stores the page's bytes as the format says, zeros in between: its
-// index, then each record as the kernels address its tokens. A whole restore
-// puts every byte back; a record, a layer's records and the index land in a
-// page of another storage of the layout where they belong, touching nothing
-// else.
+// Zeros in between; what lands touches nothing else.
 void testTransfersAndScatters() {
   for (const kv::Layout &layout : spillableLayouts()) {
     const SlotFormat format(layout);
@@ -269,8 +268,7 @@ void testTransfersAndScatters() {
     format.scatterPage(payload, pages, blockOf(layout, 1));
     require(std::ranges::equal(pages.page(0), pages.page(1)), "a whole restore did not put every byte back");
 
-    // One record at a time into a page of storage without an index, as the
-    // hot block cache's: each lands at its place and nowhere else.
+    // One record at a time into storage without an index, as the hot block cache's.
     kv::Layout cacheLayout = layout;
     cacheLayout.indexDimension = 0;
     test::HostKvPages cache(cacheLayout, 1);
@@ -305,8 +303,7 @@ void testTransfersAndScatters() {
   }
 }
 
-// Reads of other sizes, places past a page and pages of another layout are
-// refused before anything is written.
+// Refused before anything is written.
 void testRejections() {
   const SlotFormat format(kFlashNext);
   test::HostKvPages pages(kFlashNext, 1),
@@ -337,6 +334,7 @@ void testRejections() {
 int main() {
   try {
     testFlashNextSlots();
+    testQwen4Nvfp4Slots();
     testPitchRule();
     testUnspillableLayouts();
     testTransfersAndScatters();

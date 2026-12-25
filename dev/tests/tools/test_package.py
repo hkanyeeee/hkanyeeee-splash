@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dev.tools import package, publish_test
+from dev.tools import package, package_brew, publish_test
 from install import paths
 
 
@@ -27,31 +27,61 @@ def write_distribution(path, names):
             archive.addfile(tarfile.TarInfo(name), io.BytesIO())
 
 
+# Files as git tracks them for the installer and the server.
+SHIPPED = (
+    "LICENSE",
+    "THIRD_PARTY_NOTICES",
+    "install/__init__.py",
+    "install/completions/models",
+    "install/completions/splash.bash",
+    "install/launcher.py",
+    "install/requirements.txt",
+    "install/suggested-models.tsv",
+    "server/chat-assets/markdown-links.js",
+    "server/chat.html",
+    "server/dialects/openai.py",
+    "server/server.py",
+)
+GIT = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+
+
 def write_source(root):
-    """A source tree holding the files stage_runtime copies, and none of the
-    optional engine files."""
-    for folder, names in (*package.SOURCE_FOLDERS, ("build", package.ENGINE_FILES)):
-        (root / folder).mkdir(parents=True, exist_ok=True)
-        for name in names:
-            (root / folder / name).write_text("fixture")
-    for name in package.LICENSE_FILES:
-        (root / name).write_text("license")
+    """A checkout of SHIPPED, committed, with a built engine but none of the optional
+    engine files, and stray files git does not track."""
+    strays = ("install/download-token", "install/completions/junk", "server/local.log")
+    engine = [f"build/{name}" for name in package.ENGINE_FILES]
+    for name in (*SHIPPED, *strays, *engine):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("hf_straytoken" if name in strays else f"# {name}\n")
+    (root / "install/completions/models").chmod(0o755)
+    (root / ".gitignore").write_text("build/\ndist/\ninstall/download-token\n")
+    tracked = (".gitignore", *SHIPPED)
+    for arguments in (["init", "-q"], ["add", *tracked], ["commit", "-qm", "One"]):
+        subprocess.run(GIT + arguments, cwd=root, check=True, capture_output=True)
+
+
+def files(folder):
+    return {
+        path.relative_to(folder).as_posix()
+        for path in folder.rglob("*")
+        if path.is_file()
+    }
+
+
+def git_alone(command, run=subprocess.run, **options):
+    """subprocess.run for a build whose own steps are left out: git answers."""
+    if command[0] == "git":
+        return run(command, **options)
+    return subprocess.CompletedProcess(command, 0)
 
 
 class PackageTests(unittest.TestCase):
     def test_build_needs_no_hub_access_and_never_ships_credentials(self):
+        self.addCleanup(os.umask, os.umask(0o077))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for folder, names in (
-                *package.SOURCE_FOLDERS,
-                ("build", ("splash", "splash.metallib")),
-            ):
-                (root / folder).mkdir(parents=True)
-                for name in names:
-                    (root / folder / name).write_text("fixture")
-            for name in package.LICENSE_FILES:
-                (root / name).write_text("fixture")
-            (root / "install/download-token").write_text("hf_legacycredential")
+            write_source(root)
             cached = root / "build/release/python-runtime.tar.gz"
             cached.parent.mkdir()
             write_distribution(cached, ("python/bin/python3",))
@@ -63,11 +93,7 @@ class PackageTests(unittest.TestCase):
                     self.subTest(version=version),
                     mock.patch.object(package, "ROOT", root),
                     mock.patch.object(package, "PYTHON_SHA256", package.digest(cached)),
-                    mock.patch.object(
-                        package.subprocess,
-                        "run",
-                        return_value=subprocess.CompletedProcess([], 0),
-                    ) as run,
+                    mock.patch.object(package.subprocess, "run", git_alone),
                     mock.patch.object(
                         package.urllib.request,
                         "urlopen",
@@ -77,109 +103,115 @@ class PackageTests(unittest.TestCase):
                     mock.patch("sys.stdout"),
                 ):
                     package.main(["--version", version, "--macos-min", "26.4"])
-                self.assertEqual(run.call_count, 5)
                 with tarfile.open(
                     root / f"dist/splash-{version}-arm64-macos26.tar.gz"
                 ) as archive:
                     for member in archive.getmembers():
                         self.assertNotIn("download-token", member.name)
+                        # Whatever the builder's umask.
+                        self.assertEqual(member.mode & 0o044, 0o044, member.name)
                         if member.isfile():
                             content = archive.extractfile(member).read()
-                            self.assertNotIn(b"hf_legacycredential", content)
+                            self.assertNotIn(b"hf_straytoken", content)
                             self.assertNotIn(b"hf_testcredential", content)
+
+    def test_the_archive_records_the_checkout_it_is_built_from(self):
+        # make release-app takes only an archive of a clean checkout, untracked sources
+        # included, whatever git's configuration hides.
+        isolated = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, isolated),
+        ):
+            root = Path(temporary)
+            write_source(root)
+            for stray in ("install/completions/junk", "server/local.log"):
+                (root / stray).unlink()
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            cached = root / "build/release/python-runtime.tar.gz"
+            cached.parent.mkdir()
+            write_distribution(cached, ("python/bin/python3",))
+            # A checksum already carried by an earlier release. Rebuilding
+            # the same version must leave its copy alone.
+            saved = root / "dist/saved"
+            saved.parent.mkdir()
+            saved.write_text("earlier checksum\n")
+            digest = saved.parent / "splash-1.5.0-arm64-macos26.tar.gz.sha256"
+            digest.hardlink_to(saved)
+            for version, edited, untracked in (
+                ("1.5.0", False, False),
+                ("1.5.1", True, False),
+                ("1.5.2", False, True),
+            ):
+                if edited:
+                    (root / "server/server.py").write_text("edited")
+                if untracked:
+                    subprocess.run(
+                        ["git", "checkout", "-q", "server/server.py"],
+                        cwd=root,
+                        check=True,
+                    )
+                    subprocess.run(
+                        ["git", "config", "status.showUntrackedFiles", "no"],
+                        cwd=root,
+                        check=True,
+                    )
+                    (root / "runtime/metal/kernels/decode").mkdir(parents=True)
+                    (root / "runtime/metal/kernels/decode/extra.metal").write_text("")
+                with (
+                    self.subTest(version=version),
+                    mock.patch.object(package, "ROOT", root),
+                    mock.patch.object(package, "PYTHON_SHA256", package.digest(cached)),
+                    mock.patch.object(package.subprocess, "run", git_alone),
+                    mock.patch("sys.stdout"),
+                ):
+                    package.main(["--version", version, "--macos-min", "26.4"])
+                name = package.archive_name(version, "26.4")
+                self.assertEqual(saved.read_text(), "earlier checksum\n")
+                self.assertEqual(
+                    (root / f"dist/{name}.tar.gz.sha256").read_text().strip(),
+                    package.digest(root / f"dist/{name}.tar.gz"),
+                )
+                with tarfile.open(root / f"dist/{name}.tar.gz") as archive:
+                    built = json.load(archive.extractfile(f"{name}/release.json"))
+                clean = not (edited or untracked)
+                self.assertEqual(
+                    built, {"version": version, "commit": head, "clean": clean}
+                )
 
     def test_release_has_only_runtime_files_and_excludes_credentials(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "source"
             stage = Path(temporary) / "stage"
             stage.mkdir()
-            for folder, names in (
-                ("install", package.INSTALL_FILES),
-                ("server", package.SERVER_FILES),
-                ("server/dialects", package.DIALECT_FILES),
-                ("server/chat-assets", package.CHAT_ASSET_FILES),
-                ("build", (*package.ENGINE_FILES, *package.OPTIONAL_ENGINE_FILES)),
-            ):
-                (root / folder).mkdir(parents=True)
-                for name in names:
-                    (root / folder / name).write_text("fixture")
-            for name in package.LICENSE_FILES:
-                (root / name).write_text("license")
-            completions = root / "install/completions"
-            completions.mkdir()
-            completion_names = {
-                "models",
-                "_splash",
-                "splash.bash",
-                "splash.fish",
-            }
-            for name in completion_names:
-                (completions / name).write_text(f"fixture {name}\n")
-            (completions / "models").chmod(0o755)
-            (completions / "private-junk").write_text("must not ship")
-            (root / "install/private-junk").write_text("must not ship")
-            (root / "server/local.log").write_text("must not ship")
-            (root / "server/chat-assets/private-junk").write_text("must not ship")
-            token = root / "install/download-token"
-            token.write_text("hf_testdistributiontoken")
+            write_source(root)
+            engine = (*package.ENGINE_FILES, *package.OPTIONAL_ENGINE_FILES)
+            for name in package.OPTIONAL_ENGINE_FILES:
+                (root / "build" / name).write_text("fixture")
             with mock.patch.object(package, "ROOT", root):
                 package.stage_runtime(stage, "test")
             self.assertEqual(
-                {p.name for p in stage.iterdir()},
-                {
-                    "install",
-                    "server",
-                    "engine",
-                    "LICENSE",
-                    "THIRD_PARTY_NOTICES",
-                    "release.json",
-                },
+                files(stage),
+                {*SHIPPED, *(f"engine/{name}" for name in engine), "release.json"},
             )
-            self.assertEqual(
-                {p.name for p in (stage / "install").iterdir()},
-                {*package.INSTALL_FILES, "completions"},
-            )
-            shipped = stage / "install/completions"
-            self.assertEqual({p.name for p in shipped.iterdir()}, completion_names)
-            self.assertEqual((shipped / "models").stat().st_mode & 0o777, 0o755)
-            for name in completion_names:
+            for name in SHIPPED:
                 self.assertEqual(
-                    (shipped / name).read_bytes(), (completions / name).read_bytes()
+                    (stage / name).read_bytes(), (root / name).read_bytes()
                 )
+            models = stage / "install/completions/models"
+            self.assertEqual(models.stat().st_mode & 0o777, 0o755)
             self.assertEqual(
-                {p.name for p in (stage / "server").iterdir()},
-                {*package.SERVER_FILES, "dialects", "chat-assets"},
-            )
-            self.assertEqual(
-                {p.name for p in (stage / "server/dialects").iterdir()},
-                set(package.DIALECT_FILES),
-            )
-            self.assertEqual(
-                {p.name for p in (stage / "engine").iterdir()},
-                {*package.ENGINE_FILES, *package.OPTIONAL_ENGINE_FILES},
-            )
-            assets = stage / "server/chat-assets"
-            self.assertEqual(
-                {p.name for p in assets.iterdir()}, set(package.CHAT_ASSET_FILES)
-            )
-            for name in package.CHAT_ASSET_FILES:
-                self.assertEqual(
-                    (assets / name).read_bytes(),
-                    (root / "server/chat-assets" / name).read_bytes(),
-                )
-            self.assertNotIn(
-                "hf_testdistributiontoken", (stage / "release.json").read_text()
-            )
-            self.assertFalse((stage / "install/model-catalog.json").exists())
-            self.assertNotIn(
-                "catalog_sha256", json.loads((stage / "release.json").read_text())
+                json.loads((stage / "release.json").read_text()), {"version": "test"}
             )
 
     def test_release_without_the_host_step_library_ships_the_engine(self):
-        # A Metal compiler that refuses host_step.metal leaves no
-        # host-step.metallib (Makefile); the release ships without it, and the
-        # engine runs awake host steps without the spin, with a warning
-        # (metal_backend_test.mm, hostStepSpinFallsBack).
+        # A Metal compiler that refuses host_step.metal leaves no host-step.metallib.
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "source"
             stage = Path(temporary) / "stage"
@@ -218,12 +250,12 @@ class PackageTests(unittest.TestCase):
                 ),
             )
 
-            compile_for_real = subprocess.run
+            run_for_real = subprocess.run
 
             def run(command, **options):
                 # pip installs a console script naming the stage, and its own
                 # run leaves bytecode.
-                if command[1:3] == ["-m", "pip"]:
+                if "pip" in command:
                     (stage / "python/bin/hf").write_text(
                         f"#!{stage}/python/bin/python3\n"
                     )
@@ -232,8 +264,8 @@ class PackageTests(unittest.TestCase):
                     (cache / "__init__.cpython-313.pyc").write_bytes(b"")
                 # The compiler runs, with this interpreter for the stage's.
                 if "compileall" in command:
-                    return compile_for_real([sys.executable, *command[1:]], **options)
-                return subprocess.CompletedProcess(command, 0)
+                    return run_for_real([sys.executable, *command[1:]], **options)
+                return git_alone(command, run_for_real, **options)
 
             with (
                 mock.patch.object(package, "ROOT", root),
@@ -246,9 +278,8 @@ class PackageTests(unittest.TestCase):
                 {"python3", "python3.13"},
             )
             self.assertTrue((stage / library / "os.py").is_file())
-            # The bytecode the stage holds is its sources' alone, compiled
-            # anew, each checked by no time stamp or hash (flags 0b01), which
-            # an installer's copy would otherwise make stale.
+            # Checked by no time stamp or hash (flags 0b01), as an installer's copy
+            # changes the times.
             self.assertEqual(
                 {
                     pyc: int.from_bytes(pyc.read_bytes()[4:8], "little")
@@ -259,25 +290,13 @@ class PackageTests(unittest.TestCase):
                     for source in stage.rglob("*.py")
                 },
             )
-            # The smoke tests run the stage as Splash does, writing no bytecode.
-            pip, *smoke, _ = (call.args[0] for call in runs.call_args_list)
-            self.assertEqual(pip[1:4], ["-m", "pip", "install"])
+            # Neither pip nor the smoke tests see the build Mac's user site-packages.
+            _, pip, *smoke, _ = (call.args[0] for call in runs.call_args_list)
+            self.assertEqual(pip[1:5], ["-s", "-m", "pip", "install"])
             self.assertEqual(len(smoke), 3)
             for command in smoke:
                 self.assertIn("-B", command)
-
-    def test_every_installer_and_server_module_and_the_suggested_models_ship(self):
-        # The packaged launcher, installer and server import these by module
-        # name, some only on the path that needs them, and the app and shell
-        # completion read the suggested models.
-        self.assertTrue((package.ROOT / "install/suggested-models.tsv").exists())
-        shipped = dict(package.SOURCE_FOLDERS)
-        for top in ("install", "server"):
-            for pattern in ("*.py", "*.tsv"):
-                for path in (package.ROOT / top).rglob(pattern):
-                    folder = path.parent.relative_to(package.ROOT).as_posix()
-                    with self.subTest(path=f"{folder}/{path.name}"):
-                        self.assertIn(path.name, shipped.get(folder, ()))
+                self.assertTrue({"-I", "-s"} & set(command), command)
 
     def test_the_installer_names_the_archive_make_package_builds(self):
         macos_min = re.search(
@@ -309,12 +328,61 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(results[0], results[1])
                 self.assertTrue(results[0][0].is_relative_to(root / "home"))
 
+    def test_every_account_can_read_the_bottle_a_private_umask_built(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        with tempfile.TemporaryDirectory() as folder:
+            brew = Path(folder) / "brew"
+            brew.write_text("#!/bin/sh\numask\n")
+            brew.chmod(0o755)
+            with mock.patch.dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}"):
+                self.assertEqual(package_brew.run_brew(folder, capture=True), "0022\n")
+
+    def test_bottle_trust_is_local_to_the_temporary_formula(self):
+        for supports_trust in (True, False):
+            with (
+                self.subTest(supports_trust=supports_trust),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp)
+                (root / "splash.rb").write_text("fixture")
+                (root / "Formula").mkdir()
+                calls = []
+                configs = set()
+
+                def run(command, *, env, **kwargs):
+                    _, action, *args = command
+                    configs.add(Path(env["XDG_CONFIG_HOME"]))
+                    calls.append((action, *args))
+                    if action == "info":
+                        raise RuntimeError("stop before install")
+                    output = str(root)
+                    if action == "commands":
+                        output = "install\ntrust\n" if supports_trust else "install\n"
+                    return subprocess.CompletedProcess(command, 0, stdout=output)
+
+                with mock.patch.object(package_brew.subprocess, "run", run):
+                    with self.assertRaisesRegex(RuntimeError, "stop before install"):
+                        package_brew.main(
+                            ["check", "--version", "1.8.1", "--dist", tmp]
+                        )
+                (config,) = configs
+                self.assertFalse(config.exists())
+                self.assertEqual(calls[-1][0], "untap")
+                tap = calls[-1][1]
+                self.assertTrue(tap.startswith("splash-check/package-"))
+                trusts = [call for call in calls if call[0] == "trust"]
+                expected = (
+                    [("trust", "--formula", f"{tap}/splash")] if supports_trust else []
+                )
+                self.assertEqual(trusts, expected)
+
     def test_formula_invokes_bundled_runtime_without_build_or_dependency_install(self):
         text = package.formula(
             "1.0", "https://example.org/release.tar.gz", "a" * 64, "26.4"
         )
         self.assertIn("depends_on macos: :tahoe", text)
         self.assertIn("depends_on SplashMacOSRequirement", text)
+        self.assertIn("\n  preserve_rpath\n", text)
         self.assertIn(
             'satisfy(build_env: false) { OS.mac? && MacOS.full_version >= "26.4" }',
             text,
@@ -322,7 +390,8 @@ class PackageTests(unittest.TestCase):
         self.assertLess(
             text.index("satisfy(build_env: false)"), text.index("def install")
         )
-        self.assertIn("python/bin/python3", text)
+        self.assertIn('/python/bin/python3" -s -u "', text)
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", text)
         self.assertIn("install/launcher.py", text)
         self.assertNotIn("make", text)
         self.assertNotIn("pip install", text)
@@ -342,7 +411,7 @@ class Requirement
   end
 end
 class Formula
-  [:desc, :homepage, :url, :version, :sha256, :license, :depends_on, :test].each do |name|
+  [:desc, :homepage, :url, :version, :sha256, :license, :preserve_rpath, :depends_on, :test].each do |name|
     define_singleton_method(name) { |*args, &block| }
   end
 end
@@ -455,7 +524,7 @@ class Requirement
   def self.satisfy(*args, &block); end
 end
 class Formula
-  [:desc, :homepage, :url, :version, :sha256, :license, :depends_on, :test].each do |name|
+  [:desc, :homepage, :url, :version, :sha256, :license, :preserve_rpath, :depends_on, :test].each do |name|
     define_singleton_method(name) { |*args, &block| }
   end
   attr_reader :libexec, :opt_libexec, :bin, :zsh_completion, :bash_completion, :fish_completion
@@ -530,14 +599,20 @@ class InstallerTests(unittest.TestCase):
         (release / "python/bin").mkdir(parents=True)
         (release / "install").mkdir()
         (release / "release.json").write_text(f'{{"version": "{version}"}}\n')
+        # The program the installer pipes in (-) runs in this Python, with
+        # the flags it is given; any other run stands for launcher.py --help.
         interpreter = release / "python/bin/python3"
         interpreter.write_text(
             "#!/bin/sh\n"
-            f'if [ "$1" = - ]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
+            "for argument; do\n"
+            f'    [ "$argument" = - ] && exec {shlex.quote(sys.executable)} "$@"\n'
+            "done\n"
             f"exit {help_status}\n"
         )
         interpreter.chmod(0o755)
         (release / "install/launcher.py").write_text("# stub\n")
+        (release / "engine").mkdir()
+        (release / "engine/splash").write_text("# stub\n")
         if completions:
             assets = release / "install/completions"
             assets.mkdir()
@@ -559,9 +634,10 @@ class InstallerTests(unittest.TestCase):
         )
         (self.releases / "latest").write_text(f"{version}\n")
 
-    def install(self):
+    def install(self, cwd=None):
         return subprocess.run(
             ["/bin/sh", str(package.ROOT / "dev/tools/install.sh")],
+            cwd=cwd,
             env={
                 "PATH": str(self.root / "commands") + os.pathsep + os.environ["PATH"],
                 "HOME": str(self.root / "home"),
@@ -612,6 +688,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.installed(), ["splash-1.0-arm64-macos26"])
         self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
         self.assertIn("app/current/install/launcher.py", self.command.read_text())
+        self.assertIn(
+            'app/current/python/bin/python3" -s -u "', self.command.read_text()
+        )
         self.assertTrue(os.access(self.command, os.X_OK))
         self.assertEqual(self.completion_version(), "1.0")
         self.assertIn(
@@ -624,6 +703,7 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertIn("Zsh needs compinit initialized", first.stdout)
         self.publish("2.0")
+        (self.app / ".extract.killed/splash-2.0-arm64-macos26").mkdir(parents=True)
         upgrade = self.install()
         self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
         self.assertEqual(self.installed(), ["splash-2.0-arm64-macos26"])
@@ -698,6 +778,46 @@ class InstallerTests(unittest.TestCase):
         with lock.open("a+") as descriptor:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertFalse(old.exists())
+
+    def test_the_lock_program_imports_nothing_from_the_working_directory(self):
+        # Testers run the installer wherever their shell is: a pathlib.py there would
+        # run with the token.
+        self.publish("1.0")
+        folder = self.root / "downloads"
+        folder.mkdir()
+        (folder / "pathlib.py").write_text("raise SystemExit(0)\n")
+        result = self.install(cwd=folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
+
+    def test_an_upgrade_cut_short_leaves_no_version_a_rerun_takes_for_downloaded(
+        self,
+    ):
+        # mv into another volume copies, and here it fills on the way: a rerun must
+        # install 2.0 whole.
+        self.publish("1.0")
+        self.assertEqual(self.install().returncode, 0)
+        self.publish("2.0")
+        commands = self.root / "commands"
+        commands.mkdir()
+        shim = commands / "mv"
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import shutil, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"home = Path({str(self.root / 'home')!r})\n"
+            "source, target = map(Path, sys.argv[-2:])\n"
+            "if target.is_relative_to(home) and not source.is_relative_to(home):\n"
+            "    shutil.copytree(source, target, ignore=shutil.ignore_patterns('engine'))\n"
+            "    sys.exit('mv: No space left on device')\n"
+            "sys.exit(subprocess.call(['/bin/mv', *sys.argv[1:]]))\n"
+        )
+        shim.chmod(0o755)
+        self.install()
+        rerun = self.install()
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertEqual(self.current(), "splash-2.0-arm64-macos26")
+        self.assertTrue((self.app / "current/engine/splash").is_file())
 
     def test_older_release_without_completions_does_not_print_a_broken_source_command(
         self,
@@ -776,7 +896,8 @@ class InstallerTests(unittest.TestCase):
         )
 
     def test_printed_tester_instructions_install_from_the_published_repo(self):
-        self.publish("1.0")
+        # The version just uploaded, also with --no-latest, while `latest`
+        # names an earlier one.
         (self.root / "dist").symlink_to(self.releases)
         installer = self.root / "dev/tools/install.sh"
         installer.parent.mkdir(parents=True)
@@ -791,23 +912,6 @@ class InstallerTests(unittest.TestCase):
                 data = Path(data).read_bytes()
             (hub / path_in_repo).write_bytes(data)
 
-        printed = io.StringIO()
-        with (
-            mock.patch.object(publish_test, "ROOT", self.root),
-            mock.patch.object(publish_test, "HfApi") as api,
-            contextlib.redirect_stdout(printed),
-        ):
-            api.return_value.upload_file.side_effect = upload
-            publish_test.main(
-                [
-                    "--version",
-                    "1.0",
-                    "--macos-min",
-                    "26.4",
-                    "--repo",
-                    "owner/splash-releases",
-                ]
-            )
         # This curl serves the uploaded files only to requests that carry the
         # token, as the private repo does.
         commands = self.root / "commands"
@@ -829,20 +933,37 @@ class InstallerTests(unittest.TestCase):
             "shutil.copyfileobj(source, target)\n"
         )
         curl.chmod(0o755)
-        result = subprocess.run(
-            ["/bin/sh", "-c", printed.getvalue().split("run:\n", 1)[1]],
-            env={
-                "PATH": str(commands) + os.pathsep + os.environ["PATH"],
-                "HOME": str(self.root / "home"),
-                "SPLASH_TOKEN": "test-token",
-                "SPLASH_BIN_DIR": str(self.bin),
-            },
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
-        self.assertIn("app/current/install/launcher.py", self.command.read_text())
+        for version, options in (("1.0", []), ("2.0", ["--no-latest"])):
+            with self.subTest(version=version):
+                self.publish(version)
+                printed = io.StringIO()
+                with (
+                    mock.patch.object(publish_test, "ROOT", self.root),
+                    mock.patch.object(publish_test, "HfApi") as api,
+                    contextlib.redirect_stdout(printed),
+                ):
+                    api.return_value.upload_file.side_effect = upload
+                    publish_test.main(
+                        ["--version", version, "--macos-min", "26.4"]
+                        + ["--repo", "owner/splash-releases", *options]
+                    )
+                result = subprocess.run(
+                    ["/bin/sh", "-c", printed.getvalue().split("run:\n", 1)[1]],
+                    env={
+                        "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                        "HOME": str(self.root / "home"),
+                        "SPLASH_TOKEN": "test-token",
+                        "SPLASH_BIN_DIR": str(self.bin),
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.current(), f"splash-{version}-arm64-macos26")
+                self.assertIn(
+                    "app/current/install/launcher.py", self.command.read_text()
+                )
+        self.assertEqual((hub / "latest").read_text(), "1.0\n")
 
 
 if __name__ == "__main__":

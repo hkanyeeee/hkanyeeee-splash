@@ -1,6 +1,7 @@
 import argparse
 import base64
 import concurrent.futures
+import functools
 import gc
 import http.client
 import io
@@ -20,6 +21,7 @@ from server import frontend, json_codec, serve_options
 from server import server as api
 from server.dialects import responses as responses_dialect
 from server.errors import RequestValidationError
+from server.tool_schema import ResponsesTool
 
 
 class HttpBodyBudgetTests(unittest.TestCase):
@@ -46,9 +48,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertEqual(harness.server.connections.stats()["active"], count)
 
     def headers(self, harness, length, path="/v1/chat/completions"):
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=2
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.putrequest("POST", path)
         connection.putheader("Content-Type", "application/json")
@@ -187,9 +187,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             ("/v1/unknown", authorized, 404),
         ):
             with self.subTest(status=status):
-                connection = http.client.HTTPConnection(
-                    *harness.server.server_address, timeout=5
-                )
+                connection = harness.connection()
                 self.addCleanup(connection.close)
                 connection.request(
                     "POST",
@@ -215,7 +213,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
     def test_a_refusal_reaches_a_client_that_uploads_in_chunks(self):
         size = 256 * 1024
         with mock.patch.object(api, "DEFAULT_REQUEST_BODY_BUDGET", 2 * size):
-            harness = self.harness(max_request_bytes=size, queue_size=4, timeout=15)
+            harness = self.harness(max_request_bytes=size, queue_size=4)
         held = [self.headers(harness, size) for _ in range(2)]
         self.wait_bytes(harness, 2 * size)
         # The shared budget is full, so the server refuses this body unread;
@@ -338,6 +336,103 @@ class HttpBodyBudgetTests(unittest.TestCase):
         del job
         self.assertEqual(admission.active, 0)
 
+    def test_image_sources_stay_charged_while_held(self):
+        # Until the request ends; input its API retains holds them already, and is
+        # charged once.
+        admission = api.HttpAdmission(4096)
+        job = SimpleJob()
+        job.pixel_provider = functools.partial(len, "x" * 300)
+        job.image_source_bytes = 300
+        api.RequestBodyReservation(admission, 1000).retain_for(job)
+        self.assertEqual(admission.active, 300)
+        job.pixel_provider = None
+        self.assertEqual(admission.active, 0)
+        stored = SimpleJob()
+        stored.retained_input = ["x" * 300]
+        stored.pixel_provider = functools.partial(len, stored.retained_input[0])
+        stored.image_source_bytes = stored.retained_image_bytes = 300
+        api.RequestBodyReservation(admission, 1000).retain_for(stored)
+        retained = json_codec.encoded_size([stored.retained_input])
+        self.assertEqual(admission.active, retained)
+        stored.pixel_provider = None
+        self.assertEqual(admission.active, retained)
+        del stored
+        self.assertEqual(admission.active, 0)
+
+    def test_stored_pdf_pages_need_their_own_capacity_even_from_history(self):
+        runtime = fixtures.FakeRuntime()
+        harness = self.harness(
+            runtime=runtime, tokenizer=fixtures.ImagePadTokenizer(), max_context=65536
+        )
+        data = base64.b64encode(fixtures.pdf_bytes(pages=2, width=400, height=400))
+        pdf = {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64," + data.decode(),
+        }
+        history = [{"role": "user", "content": [pdf]}]
+        harness.app.response_store.put({"id": "resp_previous"}, history)
+        for body in (
+            {"input": history},
+            {"input": history, "store": False},
+            {"input": "continue", "previous_response_id": "resp_previous"},
+        ):
+            with self.subTest(
+                history="previous_response_id" in body, store=body.get("store")
+            ):
+                runtime.requests.clear()
+                harness.server.request_bodies = api.HttpAdmission(4096)
+                status, _, payload = harness.request("POST", "/v1/responses", body)
+                self.assertEqual(status, 503, payload)
+                self.assertEqual(
+                    json.loads(payload)["error"]["code"], "frontend_overloaded"
+                )
+                self.assertFalse(runtime.requests)
+                self.wait_bytes(harness, 0)
+
+    def test_a_stored_image_and_pdf_share_only_the_original_image(self):
+        app = self.harness(
+            tokenizer=fixtures.ImagePadTokenizer(), max_context=65536
+        ).app
+        url = fixtures.png_data_url()
+        pdf = base64.b64encode(fixtures.pdf_bytes(pages=2)).decode()
+        content = [
+            {"type": "input_image", "image_url": {"url": url}},
+            {"type": "input_file", "file_data": "data:application/pdf;base64," + pdf},
+        ]
+        rules = {"role": "developer", "content": "Be brief."}
+        # A compaction retains only the rules.
+        trigger = {"type": "compaction_trigger"}
+        for provider_first, last, shared in (
+            (True, [], len(url)),
+            (False, [], len(url)),
+            (True, [trigger], 0),
+            (False, [trigger], 0),
+        ):
+            with self.subTest(provider_first=provider_first, last=last):
+                admission = api.HttpAdmission(1 << 20)
+                reservation = api.RequestBodyReservation(admission, 4096)
+                job, conversation = responses_dialect.prepare(
+                    app,
+                    {"input": [rules, {"role": "user", "content": content}, *last]},
+                    reserve_input=reservation.grow,
+                    deadline=fixtures.FOREVER,
+                )
+                reservation.retain_for(job)
+                sources = job.image_source_bytes
+                retained = json_codec.encoded_size([job.retained_input])
+                self.assertGreater(sources, len(url))
+                self.assertEqual(admission.active, retained + sources - shared)
+                if provider_first:
+                    job.pixel_provider = None
+                    self.assertEqual(admission.active, retained)
+                    del job, conversation
+                else:
+                    provider = job.pixel_provider
+                    del job, conversation
+                    self.assertEqual(admission.active, sources)
+                    del provider
+                self.assertEqual(admission.active, 0)
+
     def test_responses_input_is_charged_through_stream_and_cancel(self):
         plan = fixtures.Plan([[4]], block=True)
         harness = self.harness(runtime=fixtures.FakeRuntime(plan))
@@ -368,12 +463,37 @@ class HttpBodyBudgetTests(unittest.TestCase):
             if enabled:
                 gc.enable()
 
+    def test_a_failed_request_is_freed_without_a_collection(self):
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                plan = fixtures.Plan([[4]], block=True)
+                harness = self.harness(runtime=fixtures.FakeRuntime(plan))
+                harness.request(
+                    "POST",
+                    "/v1/responses",
+                    {
+                        "input": "retained history " * 1000,
+                        "stream": stream,
+                        "timeout": 0.2,
+                        "reasoning": {"effort": "none"},
+                    },
+                )
+                self.assertTrue(plan.ended.wait(1))
+                for thread in harness.backend.runtime.threads:
+                    thread.join(1)
+                harness.backend.runtime.calls.clear()
+                self.wait_bytes(harness, 0)
+
     def test_tool_and_response_schemas_remain_charged(self):
         admission = api.HttpAdmission(4096)
         job = SimpleJob()
         schema = {"type": "string", "description": "x" * 300}
         job.tool_policy = SimpleNamespace(
-            schemas={"tool": schema}, namespaces={"tool": ("ns", "tool")}
+            schemas={"tool": schema},
+            responses_tools={"tool": ResponsesTool("ns", "tool", "function")},
         )
         job.response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
         reservation = api.RequestBodyReservation(admission, 2048)
@@ -507,7 +627,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
 
     @mock.patch.object(api, "HTTP_UPLOAD_BYTES_PER_SECOND", 20)
     def test_active_upload_can_outlast_idle_timeout(self):
-        harness = self.harness(io_timeout=2, timeout=15)
+        harness = self.harness(io_timeout=2)
         payload = json.dumps({"content": "hello"}).encode().ljust(100)
         connection = self.headers(harness, len(payload), "/tokenize")
         for offset in range(0, len(payload), 10):
@@ -521,7 +641,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
     @mock.patch.object(api, "HTTP_UPLOAD_BYTES_PER_SECOND", 256)
     def test_drip_uploads_expire_and_restore_shared_capacity(self):
         with mock.patch.object(api, "DEFAULT_REQUEST_BODY_BUDGET", 256):
-            harness = self.harness(max_request_bytes=128, io_timeout=0.4, timeout=4)
+            harness = self.harness(max_request_bytes=128, io_timeout=0.4)
         uploads = [self.headers(harness, 128, "/tokenize") for _ in range(2)]
         self.wait_bytes(harness, 256)
         response = self.headers(harness, 1, "/tokenize").getresponse()
@@ -596,8 +716,19 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertGreater(len(json.dumps(body)), 16 * 1024**2)
         status, _, payload = harness.request("POST", "/v1/chat/completions", body)
         self.assertEqual(status, 200, payload)
-        request = harness.backend.runtime.requests[-1].frame
-        self.assertEqual(len(request.image_spans), 5)
+        request = harness.backend.runtime.requests[-1]
+        self.assertEqual(len(request.frame.image_spans), 5)
+        self.assertEqual(
+            len(request.pixel_provider(4)), request.frame.image_spans[4].pixel_bytes
+        )
+        del request
+        # This fixture archives its requests and calls, which hold the sources; the real
+        # transport drops them.
+        self.assertGreater(
+            harness.server.request_bodies.stats()["active"], 16 * 1024**2
+        )
+        harness.backend.runtime.requests.clear()
+        harness.backend.runtime.calls.clear()
         self.wait_bytes(harness, 0)
 
 
@@ -606,3 +737,6 @@ class SimpleJob:
     retained_input = None
     response_format = None
     stop_sequences = ()
+    pixel_provider = None
+    image_source_bytes = 0
+    retained_image_bytes = 0

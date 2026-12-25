@@ -1,8 +1,5 @@
-"""The installer's knowledge of each family against what its publishers
-release, read from the Hub cache: the sampling defaults (families.py)
-against their generation_config.json, and the tokenizer the installer
-builds from a GGUF against the publisher's tokenizer.json. A test whose
-files the cache lacks is skipped, by the repository it lacks."""
+"""What the installer knows of each family against its publishers' files in the Hub
+cache; a test whose files it lacks is skipped."""
 
 import json
 import random
@@ -11,7 +8,7 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
-from install import families, gguf, hub
+from install import families, gguf, hub, upstream
 
 REPO = Path(__file__).resolve().parents[3]
 # Repositories whose generation_config.json is the family's publisher's, as
@@ -19,43 +16,50 @@ REPO = Path(__file__).resolve().parents[3]
 GENERATION_CONFIGS = {
     "Qwen3.8-27B": ("Qwen/Qwen3.8-27B", "nvidia/Qwen3.8-27B-NVFP4"),
     "Qwen3.6-35B-A3B": ("Qwen/Qwen3.6-35B-A3B", "mlx-community/Qwen3.6-35B-A3B-4bit"),
+    "Qwen3.5-122B-A10B": ("Qwen/Qwen3.5-122B-A10B", "ornith-ai/Ornith-1.5-122B"),
     "Qwen3.8-Flash-Next": (
         "Qwen/Qwen3.8-Flash-Next",
         "nvidia/Qwen3.8-Flash-Next-NVFP4",
     ),
+    "Qwen4-35B-A3B": ("Qwen/Qwen4-35B-A3B",),
     "Flint": ("mlx-community/flint-mixed-3-4bit",),
     "Inkling-2-Mini": (
         "thinkingmachines/Inkling-2-Mini",
         "mlx-community/Inkling-2-Mini-4bit",
     ),
+    "Muse-Glimmer-1.5-30B": ("meta-models/Muse-Glimmer-1.5-30B",),
 }
-# A GGUF repository of each family, and a repository holding the
-# publisher's tokenizer.json.
+# A GGUF repository of each family, and one with the publisher's tokenizer.json, at its
+# root or in tokenizer-compat/.
 TOKENIZERS = (
     ("unsloth/Qwen3.8-27B-GGUF", "Qwen/Qwen3.8-27B"),
     ("unsloth/Qwen3.6-35B-A3B-GGUF", "Qwen/Qwen3.6-35B-A3B"),
     ("unsloth/Qwen3.8-Flash-Next-GGUF", "Qwen/Qwen3.8-Flash-Next"),
+    ("unsloth/Qwen4-35B-A3B-GGUF", "Qwen/Qwen4-35B-A3B"),
     ("unsloth/flint-GGUF", "mlx-community/flint-mixed-3-4bit"),
     ("unsloth/Inkling-2-Mini-GGUF", "mlx-community/Inkling-2-Mini-4bit"),
+    ("meta-models/Muse-Glimmer-1.5-30B-GGUF", "meta-models/Muse-Glimmer-1.5-30B"),
 )
 
 
 def cached_file(repo_id, *patterns):
-    """A file of repo_id's snapshots in the Hub cache that matches one of
-    patterns, not a GGUF projector (mmproj), from the newest snapshot that
-    holds one; None when the cache holds none."""
+    """The newest cached file of repo_id that matches one of patterns and is a model's
+    own; None without one."""
     for commit in hub.cached_snapshots(repo_id):
         for pattern in patterns:
             for path in sorted(hub.snapshot(repo_id, commit).glob(pattern)):
-                if path.is_file() and not path.name.startswith("mmproj"):
+                if (
+                    path.is_file()
+                    and not upstream.projector_named(path.name)
+                    and not upstream.companion_named(path.name)
+                ):
                     return path
     return None
 
 
 def corpus():
-    """Text to encode: paragraphs of this repository's docs and code,
-    hand-written pieces of scripts, spacing, numbers and control-token
-    spellings, and seeded random strings."""
+    """This repository's docs and code, pieces of scripts, spacing, numbers and
+    control-token spellings, and seeded random strings."""
     pieces = []
     for pattern in ("README.md", "docs/*.md", "server/*.py", "install/*.py"):
         for path in sorted(REPO.glob(pattern))[:20]:
@@ -130,7 +134,9 @@ class PublishedTests(unittest.TestCase):
         for gguf_repo, publisher in TOKENIZERS:
             with self.subTest(gguf=gguf_repo, publisher=publisher):
                 target = cached_file(gguf_repo, "*.gguf", "*/*-00001-of-*.gguf")
-                published = cached_file(publisher, "tokenizer.json")
+                published = cached_file(
+                    publisher, "tokenizer.json", "tokenizer-compat/tokenizer.json"
+                )
                 if target is None or published is None:
                     self.skipTest(f"the Hub cache holds no {gguf_repo} or {publisher}")
                 files = gguf.tokenizer_files(gguf.Metadata(target))

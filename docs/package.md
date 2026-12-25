@@ -23,7 +23,10 @@ a temporary tap and remove their installation; they refuse to replace an
 existing Splash installation. The install check requires a poured bottle and
 runs the bundled launcher without a compiler or separate Python installation.
 
-To publish, tag the verified release commit in `incoai/splash` with the version
+To publish, make the archive and the bottle from a clean checkout of the
+verified release commit, its notes committed: a release carries only an
+archive whose `release.json` says `make package` built it from a clean
+checkout of that commit. Tag that commit in `incoai/splash` with the version
 (no `v` prefix), preserving existing history and tags, and make the release
 with `make release-app` ([releases](#releases)). Its folder carries the runtime
 archive, its `.sha256` file and the bottle beside the desktop app's disk images
@@ -34,19 +37,31 @@ verify a fresh install and an upgrade from the previous release through the
 public tap, including a real model request and preservation of user data. Run
 `brew audit --strict --online incoai/tap/splash`.
 
+`make -o build/splash package` ships an engine built on another Mac as it is, as
+do `app`, `dmg` and `release-app` with that option: without it `make` compiles
+the engine again where this Mac lacks its SDK. Each stops where the engine was
+not built from this checkout's sources.
+
 Before publishing, verify that the models the README names and the draft
 repositories of `families.FAMILIES` are publicly accessible. Check the installed
 bottle on a supported Mac without developer tools; building from the source tree
 is not an installation check.
 
-The runtime package allowlists engine, Python, server and launcher files; tests,
-benchmarks and developer documents are excluded. It ships its modules'
+The runtime package holds the engine, Python and what git tracks under
+`install/` and `server/`, so no stray file or token. It ships its modules'
 bytecode, compiled at the build, as the runtime writes none and each process
 would otherwise compile what it imports (a one-shot `splash --version` starts
 in 47 ms instead of 170, the server's imports take 0.53 s instead of 1.14); it
 is checked by no time stamp, as the signed runtime's sources never change, and
-each build writes the same bytes. User model links survive upgrades; downloads
-remain in the Hugging Face cache.
+each build writes the same bytes. Homebrew deletes the bytecode from a bottle,
+so there the first run writes it, except the PDF worker's. User model links
+survive upgrades; downloads remain in the Hugging Face cache.
+
+`install/requirements.txt` pins each Python package with the SHA-256 of its
+wheels, so that a package, as `make install`, takes those files alone. The
+hashes of a new version are in what
+`pip install --dry-run --ignore-installed --only-binary=:all: --report - NAME==VERSION`
+prints with Python 3.12, 3.13 and 3.14.
 
 ## Desktop app
 
@@ -67,6 +82,8 @@ signature: such a disk image is for local testing, opened with Open Anyway in
 System Settings › Privacy & Security. `SIGN_IDENTITY`, a Developer ID
 Application identity, adds the hardened runtime, which needs no entitlements;
 only a release is notarized ([releases](#releases)).
+
+### Processes the app runs
 
 The app adds no second way to serve. It runs the packaged runtime's own
 commands, each in a process group of its own, as a terminal runs a foreground
@@ -104,11 +121,57 @@ which every program of the runtime refuses. The app offers
 memory with its download size and a few words about the model, and starts
 coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
-environment holds the running server's API key. Its launch options are every option `splash serve` takes but the
-ones of one model (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`,
-`--chat-template-file`), the ones it
-sets itself and `--reasoning-effort`, which it leaves to the command line,
-from one table (`LaunchOption.all`) the tests hold to `splash serve --help`. It offers a model only those its family can use, and passes
+environment holds the running server's API key. The app keeps the launch options in
+`LaunchOption.all`. It sets the model and offline mode itself. The command
+line also offers `--revision`, `--draft-revision` and `--reasoning-effort`.
+
+### Memory and launch options
+
+On supported models, **Launch Options → Advanced → Memory** offers separate
+file caches for [streamed experts](server.md#streamed-experts) (default **Off**)
+and the [PLE table](server.md#ple-table-streaming) (default **Auto**). Each
+uses memory outside **Memory limit** that macOS can reclaim. Choosing **All**
+for **Expert cache** or **PLE table** disables its file cache.
+
+On the Server screen, open a model’s **…** menu or right-click the row.
+For both downloaded and local models, **LoRA Adapter** and **Draft Model**
+each offer **Choose Local Folder…** and **Download from Hugging Face…**.
+Enter `owner/repo` or paste the Hugging Face repository URL for a
+[PEFT adapter](models.md#lora-adapters) or a
+[compatible DFlash2 draft](models.md#drafts). For an adapter in a subfolder,
+append its path, for example `owner/repo:de/peft`. The menu also lists
+previous downloads so other models can reuse them.
+
+A successful download selects the folder for that model. Splash checks
+compatibility with the target when it next starts. To undo the choice,
+select **None** for LoRA or **Automatic** for the draft. **Choose Chat
+Template…** selects a Jinja file. Local GGUFs can also use a vision projector.
+
+Removing a model forgets its choices. Local files stay in place, and
+separately downloaded components stay in the Hugging Face cache. A shared
+snapshot can also retain model weights from the same repository and commit.
+Removing the snapshot manually makes its components unavailable.
+
+**Launch Options → Advanced** shows only the groups available for the selected
+model. Opening a group scrolls only as far as needed to show its contents
+while keeping the heading visible. A dot beside a setting marks a saved
+override. Each heading counts the overrides **Restore Defaults** can clear,
+including temporarily disabled settings. Each sampling field counts
+separately. The API key and per-model files are kept separately.
+
+Model preparation depends on the draft, projector, LoRA and Text only
+setting. A custom chat template is read when the server starts. **Launch
+Options → Advanced → Inference** includes Loop for supported models.
+A Qwen4-35B-A3B start fetches the selected [loop adapter](models.md#loop-adapters)
+before starting offline.
+
+**Energy Mode** sets `--gpu-share` for Splash. High Performance (the default)
+allows 100% of GPU time, Balanced 75% and Power Saver 50%. The change reaches
+the running server at once through `POST /v1/gpu-share`, sent again after
+each status until the server takes it, and asks no restart
+([GPU share](internals.md#gpu-share)).
+
+The app offers a model only the launch options its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
 family it serves, from the engine's `families` command and the options' own
 needs (`ServeOption.needs`), the options none of its models can use and the
@@ -116,81 +179,112 @@ context they serve; a model's family is its assembly record's, and a model
 whose family is not known yet gets every option. It offers only the models of
 those families: one of another, which a newer or development build installs
 into the models folder every Splash on the Mac shares, could only fail to
-start. The API key reaches the server as
-`SPLASH_API_KEY`, from the Keychain, which takes it as its field is left or
-a start uses it, and nothing starts while the Keychain does not give it. Copy
-API Address gives the loopback address, or, while the server listens on all
-networks, this Mac's `.local` name, which the app then adds to its Host
-names. The server
-stops as SIGTERM stops it once the app has ended, by a crash too, since the app
-passes its process ID as `SPLASH_APP_PID`; the app's next launch stops one still
-running, as it does a download, by the process ID and start time it keeps. An
-app before 1.6 kept the ID alone, and the server's port: the next launch stops
-that server if the ID still holds the port's lock, and that download if the ID
-still runs the download command above; it leaves any other process alone and
-forgets the record. It serves model files on this Mac
-the user adds with `splash serve --model local/NAME
---model-dir PATH`, NAME being the file's or folder's name made a repository
-name, with the `--mmproj` and `--draft-model` their row's menu chooses, and at
-launch it runs `install/cached.py`. Since it starts models `--offline`, an
-installed model's menu checks it for updates, which `prepare` installs, and
-deletes it with `install/models.py remove`. The Server offers that check as
-Update for an installation that serves text only though its family serves
-images and its record gives no reason (`vision_unavailable`), as an
-Inkling-2-Mini installation from 1.7.2 does: only a start that reaches the Hub
-takes its tower in ([Vision](models.md#vision)). While a model runs, the Server
-shows its context limit, from `/v1/models`, and its `/status`, asked every 2 s,
-or every 10 s while neither the window nor the menu bar's panel is open: requests,
-answering and prompt speed, time to first token, the tokens generated, read and
-taken from the cache, and the Metal memory it holds, with a row for each
-request, folded: from the server's line that starts it or the status that has it
-first, how far it has read its prompt or answered, or why it waits, back too
-where the engine suspends it, until the line that ends it, which names it by
-the same id, or a status no longer has it; a run whose engine failed before
-its first token ends as run again, and the restarted engine's run of the
-request is a row of its own. A start that fails
-says why, as its serve record
-has it, the log keeping the starts before it; one that failed for want of
-memory offers the start that would fit, under a memory limit that holds the
-model or with the context length on Auto. Its chat is its own, not the chat page: it streams
-`/v1/chat/completions` and keeps each conversation as a JSON file in
-`~/Library/Application Support/Splash/Chats`, its attachments as files of their
-own in that folder's `Attachments`, so a conversation outlives a switch of
-models. A message attaches images and PDFs, a PDF shown by its name and pages,
-where the model takes them, and is held back where the limits `/v1/models`
-gives leave them out. Each chat keeps its own draft, the new chat too, kept in
-that folder's `Drafts.plist` a second after the typing pauses and as the app
-quits, so that the drafts come back as the app opens again; New Chat
-takes along a draft the open chat's context cannot hold, as the composer says to
-start a new chat for it, unless the new chat holds a draft of its own. A
-message is its chat's once the server takes it, which
-it does by starting its response: until then the chat's file and its place in
-the list stay as they were, and a new chat is no conversation yet, listed,
-written and opened only once the server has taken its first message, which
-stays in the new chat's composer meanwhile as it was sent, Stop in Send's place.
-A message the server refuses, that never reaches it or that is stopped before
-it is taken changes no chat, and is in its chat's draft again, or still, with
-why unless it was stopped, never joined to another chat's, its chat open again
-where another was opened meanwhile. A quit keeps
-a later message in its chat, its answer stopped. One that fails
-after stays in its chat, its answer saying why. A chat
-takes the title the model sums its first exchange up
-in, asked in the background without thinking. The list puts the pinned chats
-first, the last pinned at the top, then the others by day; a chat's menu, at
-its row's end or its title in the toolbar, pins, renames and deletes it, and
-the row's Select picks chats, or all of them, to delete at once. The window's
-drawer, ⌘J or the toolbar's terminal button,
-holds terminals, each the user's login shell in the home folder, or for a coding
-agent in its folder, through
-SwiftTerm, and the server's and the downloads' logs as they are written.
-Quitting stops what runs. A quit from ⌘Q, the menus or the Dock asks first
-where it would cut off requests the model is answering, a download or a program
-a terminal runs; one from a script, the system as it logs out, a signal or an
-update quits at once. Its icon is `app/AppIcon.icon`, an Icon Composer document
-`actool` compiles, which needs the full Xcode; its mark, three arcs of water
-springing from a rippled surface, is the menu bar's too (`SplashMark`), and the
-chat page's (`server/favicon.svg`). `make check-app` runs its tests, one at a
-time; with `SPLASH_RUNTIME` naming a packaged runtime and `SPLASH_APP_MODELS`
+start.
+
+The API key reaches the server as `SPLASH_API_KEY`, from the Keychain, which
+takes it as its field is left or a start uses it, and nothing starts while the
+Keychain does not give it. Copy API Address gives the loopback address, or,
+while the server listens on all networks, this Mac's `.local` name, which the
+app then adds to its Host names.
+
+The server stops as SIGTERM stops it once the app has ended, by a crash too,
+since the app passes its process ID as `SPLASH_APP_PID`; the app's next launch
+stops one still running, as it does a download, by the process ID and start time
+it keeps. An app before 1.6 kept the ID alone, and the server's port: the next
+launch stops that server if the ID still holds the port's lock, and that
+download if the ID still runs the download command above; it leaves any other
+process alone and forgets the record.
+
+### Local models and model updates
+
+The app serves model files on this Mac the user adds with `splash serve --model
+local/NAME --model-dir PATH`, NAME being the file's or folder's name made a
+repository name, with the file options chosen in the model’s menu, and at launch
+it runs `install/cached.py`. Since it starts models `--offline`, an installed
+model's menu checks it for updates, which `prepare` installs, and deletes it
+with `install/models.py remove`. The Server offers that check as Update for an
+installation that serves text only though its family serves images and its
+record gives no reason (`vision_unavailable`), as an Inkling-2-Mini installation
+from 1.7.2 does, or gives one of towers that read fewer sources than its
+family's do now (`tower_sources`): only a start that reaches the Hub takes its
+tower in ([Vision](models.md#vision)). It offers it, too, where the installation
+a start serves, by Text only as set, has a draft its family named before its own
+(the family report's `former_drafts`), as a Qwen4-35B-A3B installation from
+1.7.8 has RadixArk's: only a start that reaches the Hub takes the family's own
+([Drafts](models.md#drafts)). The download's row counts the draft's bytes under
+its bar while the model's own files have not begun, all that such an update
+fetches.
+
+### The Server screen
+
+While a model runs, the Server shows its context limit, from `/v1/models`, and
+its `/status`, asked every 2 s, or every 10 s while neither the window nor the
+menu bar's panel is open: requests, answering and prompt speed, time to first
+token, the tokens generated, read and taken from the cache, and the Metal memory
+it holds, with a row for each request, folded: from the server's line that
+starts it or the status that has it first, how far it has read its prompt or
+answered, or why it waits, back too where the engine suspends it, until the line
+that ends it, which names it by the same id, or a status no longer has it; a run
+whose engine failed before its first token ends as run again, and the restarted
+engine's run of the request is a row of its own.
+
+A start that fails says why, as its serve record has it, the log keeping the
+starts before it; one that failed for want of memory offers the start that would
+fit, under a memory limit that holds the model or with the context length on
+Auto.
+
+### The Chat
+
+The app's chat is its own, not the chat page: it streams `/v1/chat/completions`
+and keeps each conversation as a JSON file in `~/Library/Application
+Support/Splash/Chats`, its attachments as files of their own in that folder's
+`Attachments`, so a conversation outlives a switch of models. One that can't be
+written, as on a full disk, says so above its message field, and is written with
+the next change to any chat or as the app quits. A message attaches images and
+PDFs, a PDF shown by its name and pages, where the model takes them, and is held
+back where the limits `/v1/models` gives leave them out.
+
+Each chat keeps its own draft, the new chat too, kept in that folder's
+`Drafts.plist` a second after the typing pauses and as the app quits, so that
+the drafts come back as the app opens again; New Chat takes along a draft the
+open chat's context cannot hold, or whose attachments the limits leave out only
+with the chat's earlier ones, which each message sends again, as the composer
+says to start a new chat for it, unless the new chat holds a draft of its own.
+
+A message is its chat's once the server takes it, which it does by starting its
+response: until then the chat's file and its place in the list stay as they
+were, and a new chat is no conversation yet, listed, written and opened only
+once the server has taken its first message, which stays in the new chat's
+composer meanwhile as it was sent, Stop in Send's place. A message the server
+refuses, that never reaches it or that is stopped before it is taken changes no
+chat, and is in its chat's draft again, or still, with why unless it was
+stopped, never joined to another chat's, its chat open again where another was
+opened meanwhile. A quit keeps a later message in its chat, its answer stopped.
+One that fails after stays in its chat, its answer saying why.
+
+A chat takes the title the model sums its first exchange up in, asked in the
+background without thinking. The list puts the pinned chats first, the last
+pinned at the top, then the others by day; a chat's menu, at its row's end or
+its title in the toolbar, pins, renames and deletes it, and the row's Select
+picks chats, or all of them, to delete at once.
+
+### Terminals, logs and quitting
+
+The window's drawer, ⌘J or the toolbar's terminal button, holds terminals, each
+the user's login shell in the home folder, or for a coding agent in its folder,
+through SwiftTerm, and the server's and the downloads' logs as they are written.
+Quitting stops what runs. A quit from ⌘Q, the menus or the Dock asks first where
+it would cut off requests the model is answering, a download or a program a
+terminal runs; one from a script, the system as it logs out, a signal or an
+update quits at once.
+
+### Icon and tests
+
+The app's icon is `app/AppIcon.icon`, an Icon Composer document `actool`
+compiles, which needs the full Xcode; its mark, three arcs of water springing
+from a rippled surface, is the menu bar's too (`SplashMark`), and the chat
+page's (`server/favicon.svg`). `make check-app` runs its tests, one at a time;
+with `SPLASH_RUNTIME` naming a packaged runtime and `SPLASH_APP_MODELS`
 installed models, they also drive the app end to end and, with
 `SPLASH_APP_SNAPSHOTS`, render its windows to that folder.
 
@@ -202,9 +296,8 @@ release, `https://github.com/incoai/splash/releases/latest/download/appcast.xml`
 (`APPCAST_URL` in `dev/tools/package_app.py`), a URL every app shipped keeps,
 and opens a disk image it downloads only once it has checked who signed it:
 the release key, an EdDSA key whose public half is `SPARKLE_PUBLIC_KEY` there,
-or, to replace a lost release key, the app's Developer ID. An app built while
-`SPARKLE_PUBLIC_KEY` is empty checks for nothing. Sparkle asks on the second
-launch whether to check by itself, once a day, and installs an update by
+or, to replace a lost release key, the app's Developer ID. Sparkle asks on the
+second launch whether to check by itself, once a day, and installs an update by
 quitting the app, which stops what runs first, without asking.
 `package_app.py` puts `Sparkle.framework` in `Contents/Frameworks` without its
 XPC services, which only a sandboxed app needs, and signs its installer, its
@@ -248,11 +341,12 @@ candidate, `x.y.z-rc.N`, is a prerelease, never the latest.
 ### Releases
 
 A release is made from its annotated tag, on the Mac that holds the Developer
-ID and the release key, once `make package` and `make package-bottle`
-([package](#package)) have left the command line's files of its version in
-`dist/`, and published by hand. Its notes are `docs/release-notes/<version>.md`,
-committed before the tag; [1.6.0's](release-notes/1.6.0.md) are the first kept
-there, and earlier releases' are only on their GitHub releases:
+ID and the release key, and published by hand, once `make package` and
+`make package-bottle` ([package](#package)) have left in `dist/` the command
+line's files of its version, made from a clean checkout of the tag's commit.
+Its notes are `docs/release-notes/<version>.md`, committed before the tag and
+the archive; [1.6.0's](release-notes/1.6.0.md) are the first kept there, and
+earlier releases' are only on their GitHub releases:
 
 ```sh
 git tag -a $VERSION -m $VERSION    # on the release commit
@@ -266,10 +360,12 @@ make release-app RELEASE_VERSION=$VERSION \
 release from being whole, and stops on any of it: a change in the checkout,
 untracked files included, which is why the notes are committed first; a HEAD
 that is not the tag's commit, as the app shows the tag's `x.y.z`; an identity no
-keychain holds; no notary credentials; an empty `SPARKLE_PUBLIC_KEY`; a
+keychain holds; no notary credentials; no
+release key, in the login keychain or `SPARKLE_KEY_FILE`; a
 `dist/release/<version>` already made; and, unless it is a release candidate,
 `x.y.z-rc.N`, which carries the app alone, a `dist/` without the version's
-runtime archive, its `.sha256` file, its bottle and the formula naming them.
+runtime archive, built from a clean checkout of HEAD as its `release.json`
+records, its `.sha256` file, its bottle and the formula naming them.
 While a renewed certificate and the one it renews are both valid, their
 identities share a name, and `SIGN_IDENTITY` is the SHA-1 that
 `security find-identity -v -p codesigning` lists for the one to sign with.
@@ -308,7 +404,7 @@ and its end, replaces `dist/Splash.app` with an ad hoc build, runs the notary
 service's checks on it, prints the commands it leaves out, the signature of the
 app's 70-odd files as one, and writes `dist/release/<version>-dry-run`,
 replacing an earlier one, which a release never reads. That folder has no
-notary logs, and no `appcast.xml` while `SPARKLE_PUBLIC_KEY` is empty.
+notary logs, and no `appcast.xml` without the release key.
 
 The setup, once, on a personal Apple Developer account:
 
@@ -405,8 +501,9 @@ names this version, to `TEST_RELEASE_REPO` with the developer's own
 exist; `publish_test.py --no-latest` uploads without moving `latest`. It
 prints the command testers run with a read token for the repository in
 `SPLASH_TOKEN`: curl reads the token's header from its standard input, so the
-token is in no command line or URL. The installer requires an Apple Silicon
-Mac on macOS 26.4 or newer. It downloads the version `latest` names, or
+token is in no command line or URL. After `--no-latest`, the command names this
+version in `SPLASH_VERSION`. The installer requires an Apple Silicon Mac on
+macOS 26.4 or newer. It downloads the version `latest` names, or
 `SPLASH_VERSION`, checks its SHA-256, unpacks it under
 `~/Library/Application Support/Splash/app`, points `current` at it, writes a
 `splash` command into `/opt/homebrew/bin` or `/usr/local/bin` when writable,

@@ -17,16 +17,23 @@ from dev.tests.installer_fixtures import (
     GGML,
     MOE,
     PROCESSOR,
+    QWEN4,
+    RADIXARK_DRAFT,
+    RELEASE,
     FakeHub,
+    borrowing,
     cached_snapshot,
     draft_dir,
     family_config,
     fixture,
+    mlx_shards,
     mlx_target,
     pins,
     prepared_towers,
     selection,
     tensor_table,
+    tiktoken_target,
+    tokenizer_release,
     vision_fixture,
     write_gguf,
     write_target,
@@ -67,10 +74,24 @@ class LocalModelTest(unittest.TestCase):
             ("huggingface_hub.HfFileSystem", offline("HfFileSystem")),
             ("huggingface_hub.snapshot_download", offline("snapshot_download")),
             ("huggingface_hub.hf_hub_download", offline("hf_hub_download")),
+            ("install.hub.PIN_OWNERS", self.root / "pin-owners"),
         ):
             patch = mock.patch(name, replacement)
             patch.start()
             self.addCleanup(patch.stop)
+        # The consoles of a 64 GB Mac, on any Mac: upstream.weights_note goes by its
+        # GPU's budget.
+        checked = upstream._model_check
+
+        def on_64_gb(*arguments):
+            result = checked(*arguments)
+            if "memory_budget_bytes" in result:
+                result["memory_budget_bytes"] = int(49.5 * 2**30)
+            return result
+
+        patch = mock.patch.object(upstream, "_model_check", on_64_gb)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def prepare(self, target, draft=None, **options):
         with (
@@ -157,14 +178,55 @@ class LocalModelTest(unittest.TestCase):
             ],
             40,
         )
-        # The GGUF's directory names the same target: the projector beside it
-        # is not loaded unless mmproj names it, and the files of a
-        # subdirectory, such as a draft's, are not the target's.
+        # The directory names the same target; the projector beside it loads only where
+        # mmproj names it.
         self.projector(target.parent / "mmproj-F32.gguf")
         nested = draft_dir(target.parent / "DFlash2", MOE)
         record = assembly.verify(self.prepare(target.parent, nested))
         self.assertIn("target/model-Q4_K_M.gguf", record["files"])
         self.assertEqual(record["vision_format"], "none")
+
+    def test_a_lora_adapter_is_linked_for_the_engine_to_apply(self):
+        target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        draft = draft_dir(self.root / "draft", MOE)
+        # The installer links the adapter's two files, whatever else lies
+        # beside them; the engine checks what they hold as it loads them.
+        adapter = self.root / "my adapter"
+        adapter.mkdir()
+        for name in (*assembly.LORA_FILES, "README.md"):
+            (adapter / name).write_text(name)
+        without = self.prepare(target, draft)
+        prepared = self.prepare(target, draft, lora=adapter)
+        record = assembly.verify(prepared, full=True)
+        self.assertEqual(
+            [name for name in record["files"] if name.startswith("lora/")],
+            ["lora/adapter_config.json", "lora/adapter_model.safetensors"],
+        )
+        for name in assembly.LORA_FILES:
+            self.assertEqual((prepared / "lora" / name).readlink(), adapter / name)
+        # The model with the adapter is another one than the model without,
+        # which stays as it was prepared before adapters were.
+        self.assertNotEqual(prepared, without)
+        self.assertFalse((without / "lora").exists())
+        self.assertEqual(
+            models.local_selection_link(self.models, target, draft, None, False),
+            models.local_selection_link(self.models, target, draft, None, False, None),
+        )
+        self.assertEqual(
+            models.local_selection_link(
+                self.models, target, draft, None, False, adapter
+            ).resolve(),
+            prepared,
+        )
+        # A changed adapter is another model again.
+        (adapter / "adapter_model.safetensors").write_text("retrained")
+        self.assertNotEqual(self.prepare(target, draft, lora=adapter), prepared)
+        (adapter / "adapter_config.json").unlink()
+        with self.assertRaisesRegex(
+            local.ModelError,
+            "is not a PEFT LoRA adapter's directory: it holds no adapter_config.json",
+        ):
+            self.prepare(target, draft, lora=adapter)
 
     def test_a_gguf_projector_is_loaded_when_mmproj_names_it(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
@@ -201,15 +263,19 @@ class LocalModelTest(unittest.TestCase):
 
     def test_without_a_draft_the_familys_is_taken_from_the_hub_cache(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        # Splash ships no hf command, so the remedy says where it comes from.
         remedy = (
-            f"download {MOE.draft_repo}, or pass the directory of a {MOE.name} "
-            "DFlash2 draft as draft"
+            f"run 'hf download {MOE.draft_repo}' (hf comes with 'pip install -U "
+            f"huggingface_hub'), or pass a local {MOE.name} DFlash2 draft directory "
+            "with --draft-model on the command line or draft= in Python"
         )
         with self.assertRaisesRegex(
             models.ModelError,
-            f"cannot resolve {MOE.draft_repo}: no draft was given, and preparing "
-            "local files asks no Hub; the Hub cache records no commit for the "
-            f"default branch; {remedy}",
+            re.escape(
+                f"cannot resolve {MOE.draft_repo}: no draft was given, and preparing "
+                "local files asks no Hub; the Hub cache records no commit for the "
+                f"default branch; {remedy}"
+            ),
         ):
             self.prepare(target)
         cached_snapshot(
@@ -223,9 +289,7 @@ class LocalModelTest(unittest.TestCase):
         )
         # Its snapshot is pinned, as an installation's are.
         self.assertEqual(pins(self.cache), [DRAFT_COMMIT])
-        # A download of a newer draft moves the branch, which preparing again
-        # follows: the newer draft is pinned in place of the older one, and
-        # the directory it replaces is removed.
+        # A download of a newer draft moves the branch, which preparing again follows.
         newer = "e" * 40
         cached_snapshot(self.cache, MOE.draft_repo, newer, lambda p: draft_dir(p, MOE))
         self.cache_main(MOE.draft_repo, newer)
@@ -240,27 +304,109 @@ class LocalModelTest(unittest.TestCase):
         missing = "f" * 40
         self.cache_main(MOE.draft_repo, missing)
         with self.assertRaisesRegex(
-            models.ModelError, f"the Hub cache has no snapshot of {missing}; {remedy}"
+            models.ModelError,
+            re.escape(f"the Hub cache has no snapshot of {missing}; {remedy}"),
         ):
             self.prepare(target)
 
+    def test_a_tiktoken_target_takes_its_releases_tokenizer_from_the_hub_cache(self):
+        borrowing(self)
+        target = tiktoken_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            "it holds only a tiktoken tokenizer, which Splash does not load, and "
+            f"its tokenizer is {RELEASE.repo}'s tokenizer-compat/: cannot resolve "
+            f"{RELEASE.repo}: .*; run 'hf download {RELEASE.repo} --revision "
+            f'{RELEASE.revision} --include "tokenizer-compat/\\*"\'',
+        ):
+            self.prepare(target, draft, language_only=True)
+        cached_snapshot(self.cache, RELEASE.repo, RELEASE.revision, tokenizer_release)
+        prepared = self.prepare(target, draft, language_only=True)
+        record = assembly.verify(prepared)
+        self.assertEqual(record["sources"]["tokenizer"], RELEASE.identity())
+        snapshot = self.cache / hub.folder_name(RELEASE.repo) / "snapshots"
+        self.assertEqual(
+            (prepared / "tokenizer/tokenizer.json").readlink(),
+            snapshot / RELEASE.revision / "tokenizer-compat/tokenizer.json",
+        )
+        self.assertEqual(
+            (prepared / "tokenizer/config.json").readlink(), target / "config.json"
+        )
+        self.assertEqual(pins(self.cache), [RELEASE.revision])
+        # One that is not the release's is refused for that, before its draft
+        # is looked for: none is cached, and none given.
+        other = tiktoken_target(self.root / "other", DENSE, {"tiktoken.model": b"x"})
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"{other}'s tiktoken.model is not {RELEASE.repo}'s",
+        ):
+            self.prepare(other, language_only=True)
+
+    def test_a_draft_the_family_named_before_stands_in_for_its_own(self):
+        """Also beside a part of the family's own; once the cache holds both whole, the
+        family's own is taken."""
+        target = self.root / "model" / "model-Q2_0.gguf"
+        target.parent.mkdir(parents=True)
+        write_target(target, fixture(native=True, family=QWEN4), tensor_table(QWEN4))
+        own, former = QWEN4.draft_repo, RADIXARK_DRAFT
+        with self.assertRaisesRegex(models.ModelError, f"cannot resolve {own}: "):
+            self.prepare(target)
+        cached_snapshot(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        self.cache_main(former, "b" * 40)
+        for part in (False, True):
+            if part:
+                # `hf download` of incoai's stopped before its weights: it
+                # records the commit first, then links each file as it ends.
+                cached_snapshot(
+                    self.cache,
+                    own,
+                    DRAFT_COMMIT,
+                    lambda p: (draft_dir(p, QWEN4) / "model.safetensors").unlink(),
+                )
+                self.cache_main(own, DRAFT_COMMIT)
+            with (
+                contextlib.redirect_stdout(io.StringIO()) as output,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                prepared = local.prepare_local_model(target, models_dir=self.models)
+            self.assertEqual(
+                output.getvalue(),
+                f"Drafting with {former}@{'b' * 12}, Qwen4-35B-A3B's former draft: "
+                f"the Hub cache lacks its draft, {own}; run 'hf download {own}' (hf "
+                "comes with 'pip install -U huggingface_hub') to draft with it.\n",
+            )
+            self.assertEqual(
+                assembly.verify(prepared)["sources"]["draft"],
+                {"repo": former, "revision": "b" * 40},
+            )
+        cached_snapshot(
+            self.cache,
+            own,
+            DRAFT_COMMIT,
+            lambda p: (p / "model.safetensors").write_bytes(b"draft"),
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            prepared = local.prepare_local_model(target, models_dir=self.models)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(
+            assembly.verify(prepared)["sources"]["draft"],
+            {"repo": own, "revision": DRAFT_COMMIT},
+        )
+        self.assertEqual(pins(self.cache), [DRAFT_COMMIT])
+
     def test_inkling_s_checkpoint_serves_its_tower_without_a_processor(self):
-        # An MLX conversion of Inkling 2 keeps its tower under transformers'
-        # names and saves no processor, whose class takes its defaults alone;
-        # its release's states them (transformers' Inkling2ImageProcessor).
+        # Its conversions save no processor, whose class then takes its defaults.
         family = families.named("Inkling-2-Mini")
         shards = {
             "model.vision_tower.layers.0.lambda_1": "model-00001-of-00002.safetensors",
-            "model.language_model.embed_tokens.weight": "model-00001-of-00002.safetensors",
-            "lm_head.weight": "model-00002-of-00002.safetensors",
+            "model.llm.embed.weight": "model-00001-of-00002.safetensors",
         }
         target = mlx_target(self.root / "Inkling-2-Mini-4bit", family)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
-        for name in set(shards.values()):
-            (target / name).write_text(name)
+        mlx_shards(target, family, shards, "model-00002-of-00002.safetensors")
         draft = draft_dir(self.root / "draft", family)
         prepared = self.prepare(target, draft)
         record = assembly.verify(prepared, full=True)
@@ -338,15 +484,11 @@ class LocalModelTest(unittest.TestCase):
         # The engine's own check (its vision-check) binds the tower's
         # tensors, of which this checkpoint holds one.
         family = families.named("Inkling-2-Mini")
-        shards = {
-            "model.vision_tower.embeddings.patch_embedding.weight": "vision.safetensors",
-            "model.language_model.embed_tokens.weight": "text.safetensors",
+        tower = {
+            "model.vision_tower.embeddings.patch_embedding.weight": "vision.safetensors"
         }
         target = mlx_target(self.root / "Inkling-2-Mini-4bit", family)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
+        mlx_shards(target, family, tower, "text.safetensors")
         write_safetensors(
             target / "vision.safetensors",
             {
@@ -357,7 +499,6 @@ class LocalModelTest(unittest.TestCase):
                 )
             },
         )
-        (target / "text.safetensors").write_text("text")
         draft = draft_dir(self.root / "draft", family)
         with (
             mock.patch.object(upstream, "check_vision", CHECK_VISION),
@@ -404,12 +545,7 @@ class LocalModelTest(unittest.TestCase):
             "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
         }
         target = mlx_target(self.root / "Qwen3.8-27B-4bit", DENSE)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
-        for name in set(shards.values()):
-            (target / name).write_text(name)
+        mlx_shards(target, DENSE, shards, "model-00002-of-00002.safetensors")
         draft = draft_dir(self.root / "draft", DENSE)
         with self.assertRaisesRegex(
             models.ModelError,
@@ -491,6 +627,7 @@ class LocalModelTest(unittest.TestCase):
         with self.assertRaisesRegex(
             models.ModelError,
             f"the split GGUF model-UD-Q4_K_M in {directory} is incomplete: "
+            "of its 3 parts it lacks 3; found "
             f"{parts[0]}, {parts[1]}",
         ):
             self.prepare(directory / parts[0], draft)
@@ -511,9 +648,7 @@ class LocalModelTest(unittest.TestCase):
             "target's file",
         ):
             self.prepare(directory, draft)
-        # A whole file beside the parts, such as their merge, is no part but
-        # a target of its own, which the directory of their one name selects
-        # before the parts, as :VARIANT does.
+        # A whole file beside the parts, such as their merge, goes before them.
         (directory / "model-Q8_0.gguf").unlink()
         self.gguf(directory / "model-UD-Q4_K_M.gguf")
         prepared = self.prepare(directory / parts[0], draft)
@@ -524,10 +659,7 @@ class LocalModelTest(unittest.TestCase):
         )
 
     def test_a_part_is_its_directory_entry_however_it_is_spelled(self):
-        """A part named in another case or Unicode form than its directory
-        entry, as a case- and normalization-insensitive file system (APFS)
-        finds it, is that entry: its split GGUF's parts are found as the
-        directory names them, and only a missing part is refused."""
+        """As a case- and normalization-insensitive file system (APFS) finds it."""
         directory = self.root / "parts"
         directory.mkdir()
         model = unicodedata.normalize("NFC", "Modèle-Q4_K_M")
@@ -547,6 +679,7 @@ class LocalModelTest(unittest.TestCase):
                 self.assertRaisesRegex(
                     models.ModelError,
                     f"the split GGUF {model} in {directory} is incomplete: "
+                    "of its 3 parts it lacks 3; found "
                     f"{parts[0]}, {parts[1]}$",
                 ),
             ):
@@ -649,9 +782,7 @@ class LocalModelTest(unittest.TestCase):
             assembly.hold(prepared)
 
     def test_a_files_digest_is_read_before_the_installation_lock(self):
-        # A file's first digest is read before the installation lock, which
-        # installations and starting servers wait for; its record is taken
-        # again under the lock, where a file written since is read again.
+        # Installations and starting servers wait for that lock.
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         draft = draft_dir(self.root / "draft", MOE)
         weights = draft / "model.safetensors"

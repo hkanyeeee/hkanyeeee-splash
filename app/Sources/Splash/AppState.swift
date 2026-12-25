@@ -6,9 +6,6 @@ import Observation
 /// conversations.
 @MainActor @Observable
 final class AppState {
-    /// The window's two parts: the Server, where models download, start and change, which the
-    /// button at the toolbar's end opens, and the Chat with the model that runs. The window opens
-    /// on the Server.
     enum Section: Hashable { case server, chat }
 
     /// Where the app keeps what it writes: the logs of its server and downloads, and the chats.
@@ -53,21 +50,20 @@ final class AppState {
     let drawer: Drawer
     var showsDrawer = false
     var drawerHeight: CGFloat = 280
-    /// The models on this Mac to pick from, as last listed (`refresh`): those of a family the runtime
-    /// serves (`families`). A model of another, which a newer or development build of Splash installs
-    /// into the models folder every Splash on the Mac shares, can only fail to start: it is left
-    /// out, as a model whose files are gone is. Model files on this Mac not prepared yet have no
-    /// family until a start prepares them, and stay; so does every model until the runtime says
-    /// which families it serves.
-    var installed: [InstalledModel] {
+    /// The models to pick from: of a family this runtime serves or a file not prepared yet, but none whose files are gone.
+    var installed: [InstalledModel] { offered.filter { $0.missingFrom == nil } }
+    /// The installed models whose files are gone, but for the one downloading; none while cached models are looked for.
+    var incomplete: [InstalledModel] {
+        guard !findingCachedModels else { return [] }
+        return offered.filter { $0.missingFrom != nil && $0.id != installer.model && $0.id != arriving }
+    }
+    private var offered: [InstalledModel] {
         guard !families.isEmpty else { return listedModels }
         return listedModels.filter { model in model.family.map { families[$0] != nil } ?? true }
     }
     /// The models on this Mac as last listed, of every family.
     private var listedModels: [InstalledModel] = []
-    /// What each model family the runtime serves makes of the launch options, by its name, as the
-    /// runtime reports it at launch; none before, or where the report failed: every option then
-    /// shows and passes, and every model is offered.
+    /// What each family makes of the launch options; empty until the runtime reports it, when every option and model shows.
     private(set) var families: [String: ModelFamily] = [:]
     private(set) var blocker: Blocker?
     /// Whether the checks of `launch` are done; nothing starts before.
@@ -75,16 +71,18 @@ final class AppState {
     /// What `launch` waits for while it stops what an earlier run of the app left running, which
     /// can take some seconds; the window says it under its spinner.
     private(set) var launchWait: String?
-    /// Whether the window is open, and the menu bar's panel; while neither is, the server's status
-    /// is asked less often (`Server.unwatched`). The menus' commands of the window open it where
-    /// it is closed (`SplashCommands`).
+    /// Whether the window and the menu bar's panel show; while neither does, the server's status is asked less often.
     var windowShows = true { didSet { server.unwatched = !windowShows && !panelShows } }
     @ObservationIgnored var panelShows = false { didSet { server.unwatched = !windowShows && !panelShows } }
     var section = Section.server
     /// The launch options the next start uses; their API key reaches the Keychain once typed
     /// (`keepKey`).
     var options: ServeSettings {
-        didSet { options.save(defaults) }
+        didSet {
+            options.save(defaults)
+            if options.textOnly != oldValue.textOnly && !localModels.isEmpty { refresh() }
+            shareGpu()
+        }
     }
     /// The API key the Keychain holds, as last read or written.
     @ObservationIgnored private var keptKey: String?
@@ -104,9 +102,7 @@ final class AppState {
     /// The model to pick once the latest listing has it (`refresh`).
     @ObservationIgnored private var picking: String?
 
-    /// The app on `runtime`, writing in `folders`, its API key in `keychain`, its settings in
-    /// `defaults`, its terminals running `shell`: none has a default, so that the app names the
-    /// user's at its one call site (`AppDelegate`) and no test reaches them by leaving one out.
+    /// None has a default, so that no test reaches the user's folders, keychain or defaults by leaving one out.
     init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults, shell: @escaping () -> Shell) {
         self.runtime = runtime
         self.keychain = keychain
@@ -114,6 +110,9 @@ final class AppState {
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
+        downloaded = defaults.data(forKey: Preference.components).flatMap {
+            try? PropertyListDecoder().decode([InstalledComponent].self, from: $0)
+        } ?? []
         drawer = Drawer(shell: shell)
         chats = ChatStore(folder: folders.chats)
         draft = Draft(files: chats.attachments, kept: chats.drafts) { [chats] in chats.selection }
@@ -122,7 +121,13 @@ final class AppState {
         catalog = Catalog(contentsOf: runtime.suggestedModels)
         transcript = Transcript(runtime: runtime, attachments: chats.attachments)
         installer.installed = { [weak self] in self?.didInstall($0) }
-        installer.changed = { [weak self] in self?.refresh() }
+        installer.componentInstalled = { [weak self] model, component in
+            self?.didDownload(component, for: model)
+        }
+        installer.changed = { [weak self] removed in
+            if let removed { self?.modelFiles[removed] = nil }
+            self?.refresh()
+        }
         // The last terminal closed, the drawer showing terminals closes too.
         drawer.emptied = { [weak self] in
             guard let self, drawer.part == .terminal else { return }
@@ -130,14 +135,22 @@ final class AppState {
         }
         // A start prepares model files on this Mac, which then have a family, and the model that
         // runs stays listed only while it runs.
-        server.phaseChanged = { [weak self] in self?.refresh() }
+        server.phaseChanged = { [weak self] in
+            self?.refresh()
+            self?.shareGpu()
+        }
+        // The models on a disk come and go with it.
+        for change in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: change, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { _ = self?.refresh() }
+            }
+        }
         // Asked from the page, which then has the keyboard: the composer takes it back.
         transcript.askAgain = { [weak self] in
             self?.retry()
             self?.draft.focus()
         }
         readKey()
-        refresh()
     }
 
     /// Whether the app runs on this Mac and has done its checks: the window then shows the Server
@@ -147,10 +160,7 @@ final class AppState {
     /// Whether models can download, and start where the Keychain gives the API key (`canStart`).
     var ready: Bool { available && !quitting }
 
-    /// Whether `model` can start now, or the one that runs give way to it: the app is ready, the
-    /// Keychain gives the API key (`keyProblem`), and `model` is not being deleted. `start` asks
-    /// it, and so do the Server's buttons, the menu bar's panel and the composer's model menu, of
-    /// each model they start.
+    /// Whether `model` can start now, or the one that runs give way to it.
     func canStart(_ model: String) -> Bool { ready && keyProblem == nil && !removing(model) }
 
     /// Whether `model` is being deleted.
@@ -199,11 +209,18 @@ final class AppState {
         }
     }
 
-    /// What runs, in a sentence: VoiceOver announces it, and the Chat's composer says it while a
-    /// model starts, stops or fails.
-    var status: String {
+    /// What runs, in a sentence: the Chat's composer says it while a model starts, stops or fails.
+    var status: String { sentence(serverStatus.phrase) }
+
+    /// `status` as VoiceOver announces it, at each change (`MainView`): a start's step as
+    /// `Server.announcedStep` words it.
+    var announcement: String {
+        sentence(server.phase == .starting ? server.announcedStep : serverStatus.phrase)
+    }
+
+    private func sentence(_ phrase: String) -> String {
         guard server.phase != .stopped, let model = server.model else { return "No model running" }
-        return "\(displayName(of: model)) · \(serverStatus.phrase)"
+        return "\(displayName(of: model)) · \(phrase)"
     }
 
     /// What the installer does, a download, a check or a deletion, in the words the menus use.
@@ -231,26 +248,33 @@ final class AppState {
         return server.settings.differs(from: settings(for: model), model: model, family: family(of: model))
     }
 
-    /// What the family of `model`, a listed one, makes of the launch options; unknown for model
-    /// files on this Mac not prepared yet, or before the runtime has reported its families. Only a
-    /// model whose record says Weights set to Auto would load some of its weights otherwise can use
-    /// that option, and Thinking offers what its record says its chat template renders.
+    /// Gives the model running the GPU use set where it runs with another: the one option it takes at
+    /// once, set while it runs or while it started.
+    private func shareGpu() {
+        guard server.phase == .ready, let model = server.model else { return }
+        let set = settings(for: model)["--gpu-share"]
+        if set != server.settings["--gpu-share"] { server.share(set) }
+    }
+
+    /// Unknown until the runtime has reported it, and for a file not prepared yet.
     func family(of model: String?) -> ModelFamily {
         let listed = installed.first { $0.id == model }
+        // The assembly describes the original template only.
+        let custom = model.flatMap { modelFiles[$0]?.chatTemplate } != nil
         return (listed?.family.flatMap { families[$0] } ?? .unknown)
-            .weights(quantizable: listed?.quantizableWeights).thinking(listed?.reasoning)
+            .weights(quantizable: listed?.quantizableWeights).thinking(custom ? nil : listed?.reasoning)
     }
 
-    /// The name to show for model `id`; its variant tells installed variants of a model apart.
+    /// With its variant where another model has the same name, or its ID where that one is of the same variant.
     func displayName(of id: String) -> String {
         let name = catalog.name(of: id)
-        guard installed.filter({ catalog.name(of: $0.id) == name }).count > 1 else { return name }
-        return "\(name) (\(Catalog.variant(of: id)))"
+        let others = offered.filter { $0.id != id && catalog.name(of: $0.id) == name }
+        guard !others.isEmpty else { return name }
+        let variant = Catalog.variant(of: id)
+        return "\(name) (\(others.contains { Catalog.variant(of: $0.id) == variant } ? id : variant))"
     }
 
-    /// Checks this Mac and the app's location, waits for the list of the models on it and for the
-    /// families the runtime serves, which pick those it offers, stops what the app left running last
-    /// time, and then, in the background, installs the models the Hugging Face cache holds.
+    /// Checks this Mac, stops what the app left running last time, and then installs the Hugging Face cache's models.
     func launch() async {
         defer { launched = true }
         // The shell's Hugging Face settings, read beside the checks, for all the app runs after them.
@@ -277,10 +301,12 @@ final class AppState {
         // Which families the runtime serves, read beside the listing and the stops, and known before
         // the window shows the models, so that it lists from the first only those it offers.
         let served = Task { await runtime.families() }
+        refresh()
         await listed()
         await installer.stopLeftover { self.launchWait = "Stopping the download Splash left running…" }
         await server.stopLeftover { self.launchWait = "Stopping the model Splash left running…" }
         families = await served.value
+        server.families = families
         launchWait = nil
         installCached()
     }
@@ -293,6 +319,8 @@ final class AppState {
         let null = URL(filePath: "/dev/null")
         let install = { [weak self] in
             guard let self else { return }
+            // Quitting lets go of the records' program, which `busy` still counts, and starts no installations.
+            guard !self.quitting else { self.cachedInstaller = nil; return }
             self.cachedInstaller = try? ChildProcess(command: self.runtime.cachedInstallCommand, environment: self.runtime.environment,
                                                      log: null) { [weak self] _ in
                 self?.cachedInstaller = nil
@@ -318,9 +346,7 @@ final class AppState {
         }
     }
 
-    /// Keeps the options' API key in the Keychain where it differs from the one kept: as its field
-    /// is left, as a start uses it and as the app quits, rather than at each key typed, which could
-    /// have the Keychain ask each time.
+    /// Not at each key typed, as the Keychain may ask each time.
     func keepKey() {
         if options.apiKey != keptKey { keep(options.apiKey) }
     }
@@ -349,7 +375,9 @@ final class AppState {
         guard canStart(model) else { return }
         selection = model
         chats.stop()
-        server.start(model, settings: settings(for: model))
+        // A local file can have changed since the last listing. Filter the original choices
+        // against the preparation actually used for the start.
+        server.start(model, settings: model.hasPrefix("/") ? requestedSettings(for: model) : settings(for: model))
     }
 
     func stop() {
@@ -380,9 +408,7 @@ final class AppState {
         return (model, !(server.phase == .stopping && server.next == nil))
     }
 
-    /// The model the menu bar's panel and the composer's model menu check: the one a switch goes
-    /// to, else the one that starts or serves; none while it stops or once it failed, so that
-    /// choosing it starts it again.
+    /// The model the menus check; none once it failed, so that choosing it starts it again.
     var checkedModel: String? {
         if let next = server.next { return next }
         return server.phase == .starting || server.phase == .ready ? server.model : nil
@@ -397,13 +423,10 @@ final class AppState {
 
     func download(_ model: String) {
         guard ready else { return }
-        installer.install(model, textOnly: settings(for: model).textOnly)
+        installer.start(model, textOnly: settings(for: model).textOnly)
     }
 
-    /// What quitting now would cut off: the requests the model answers, as its last status said
-    /// (`Server.Activity.running`), or the Chat's reply as it streams; a download, which stops,
-    /// its finished files kept; and the programs the drawer's terminals run. A model that idles,
-    /// sleeps, starts or switches is no loss: quitting stops it, as it always does.
+    /// What quitting now would cut off.
     struct QuitCost {
         var model: String?
         var requests = 0
@@ -432,17 +455,13 @@ final class AppState {
         // and not ended count at once.
         let live = server.requests.count(where: \.running)
         let requests = server.phase == .ready ? max(server.activity.running, live, chats.streaming == nil ? 0 : 1) : 0
-        // A download, or a check's update, stops, its finished files kept in the Hub cache for the
-        // next ask to go on from; a check that has found nothing loses nothing,
-        // and a deletion, quick, ends first.
-        let downloading = installer.running && (installer.work == .download || installer.progress != nil)
+        // A download, or a check's update, stops with its finished files kept; a deletion ends first.
+        let downloading = installer.running && (installer.work.isDownload || installer.progress != nil)
         return QuitCost(model: server.model.map(displayName(of:)), requests: requests,
                         download: downloading ? installer.model.map(displayName(of:)) : nil, programs: drawer.runningPrograms)
     }
 
-    /// Stops the download, the model and the installer of cached models, which the app waits for
-    /// as it quits, and the drawer's terminals, and starts nothing after. The installer of cached
-    /// models gets SIGINT, as Ctrl+C sends, and SIGKILL 5 s later.
+    /// Stops all the app started, and starts nothing after.
     func quit() {
         quitting = true
         chats.quit()
@@ -453,9 +472,7 @@ final class AppState {
         cachedInstaller?.stop(SIGINT, killAfter: .seconds(5))
     }
 
-    /// The next prompt, the open conversation and the draft, for the composer to count; nil while
-    /// a reply streams, there is nothing to count, or the draft can't go: a count would read and
-    /// upload what the server refuses, at every pause in the typing.
+    /// What the composer counts; nil while a reply streams, there is nothing to count, or the draft can't go.
     var contextRequest: ChatContext.Request? {
         guard let target, let limit = target.context, limit > 0, chats.streaming == nil, attachmentProblem == nil else { return nil }
         let history = chats.current?.messages ?? []
@@ -465,42 +482,36 @@ final class AppState {
                                    started: server.since, files: chats.attachments, conversation: chats.selection)
     }
 
-    /// Whether the composer shows its ring: a model with a context runs, and the open chat has a
-    /// prompt to count. Whether it is counted yet never decides it, so that the ring stays as
-    /// chats open and their prompts are counted, and only its figure changes.
+    /// Whether the composer shows its ring, whatever has been counted, so that only its figure changes.
     var showsContext: Bool {
         guard let limit = target?.context, limit > 0 else { return false }
         return !(chats.current?.messages ?? []).isEmpty || !draft.isEmpty
     }
 
-    /// The count the composer's ring shows: the next prompt's, or the last one of the open
-    /// conversation while the next is counted or a reply streams; nil, an empty ring, for a chat
-    /// not counted yet.
+    /// The next prompt's count, or the last one while that is counted; nil for a chat not counted yet.
     var contextUsage: ContextUsage? {
         guard showsContext, let target else { return nil }
         return chatContext.shown(in: chats.selection, history: chats.current?.messages ?? [], target: target,
                                  started: server.since)
     }
 
-    /// Whether the draft can go: its images are all attached, a model answers, no reply streams,
-    /// and the model's context can hold the prompt, as far as it has been counted. A count not
-    /// done, or failed, holds nothing back: the server checks the prompt too, and says so if it is
-    /// too long.
+    /// Whether the draft can go, as far as the app knows; the server checks it too.
     var canSendDraft: Bool {
         guard !draft.isEmpty, draft.attaching == 0, server.answers, chats.streaming == nil,
               attachmentProblem == nil else { return false }
         return overflow == nil
     }
 
-    /// Why the draft's attachments can't go to the model that runs (`attachmentProblem(_:vision:limits:)`).
+    /// Why the draft's attachments can't go to the model that runs, with those of the open chat
+    /// (`attachmentProblem(_:earlier:vision:limits:)`).
     var attachmentProblem: String? {
-        Self.attachmentProblem(draft.attachments, vision: server.acceptsImages, limits: server.limits)
+        Self.attachmentProblem(draft.attachments, earlier: chats.current?.messages.flatMap { $0.attachments ?? [] } ?? [],
+                               vision: server.acceptsImages, limits: server.limits)
     }
 
-    /// Why `attachments` can't go to a model with `vision` and `limits`: one it can't take, a PDF
-    /// over its bytes or pages, or more than the request takes of them together; nil when they can
-    /// go, or the model doesn't say its limits.
-    nonisolated static func attachmentProblem(_ attachments: [Attachment], vision: Bool, limits: Server.Limits?) -> String? {
+    /// Why `attachments` can't go, alone or with `earlier`, which each message sends again; nil when they can.
+    nonisolated static func attachmentProblem(_ attachments: [Attachment], earlier: [Attachment] = [], vision: Bool,
+                                              limits: Server.Limits?) -> String? {
         guard !attachments.isEmpty else { return nil }
         let pdfs = attachments.filter { $0.kind == .pdf }
         guard vision else { return pdfs.isEmpty ? "This model can’t see images" : "This model can’t read PDFs" }
@@ -511,18 +522,27 @@ final class AppState {
         if let pdf = pdfs.first(where: { ($0.pages ?? 0) > limits.pdf_pages }) {
             return "\(pdf.name ?? "This PDF") has more than the model’s \(limits.pdf_pages) pages"
         }
-        if pdfs.reduce(0, { $0 + $1.bytes }) > limits.pdf_bytes {
-            return "These PDFs are larger together than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
-        }
         if attachments.contains(where: { $0.kind == .image && $0.bytes > limits.image_bytes }) {
             return "An image is larger than the model’s \(Format.size(Int64(limits.image_bytes))) limit"
         }
-        if attachments.reduce(0, { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 1) }) > limits.images {
-            return "The images and PDF pages are more than the model’s \(limits.images)"
+        // A new chat leaves the earlier ones behind.
+        return problem(together: attachments, "These", limits)
+            ?? problem(together: earlier + attachments, "This chat’s", limits).map { $0 + ". Start a new chat to attach more." }
+    }
+
+    /// Why one request can't take `all`, named by `whose`; a PDF's pages count among its images, and base64 makes all a third larger.
+    nonisolated private static func problem(together all: [Attachment], _ whose: String, _ limits: Server.Limits) -> String? {
+        let pdfs = all.filter { $0.kind == .pdf }
+        let pages = pdfs.reduce(0) { $0 + ($1.pages ?? 1) }
+        if pdfs.reduce(0, { $0 + $1.bytes }) > limits.pdf_bytes {
+            return "\(whose) PDFs are larger together than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
         }
-        // Sent as base64, a third larger.
-        if (attachments.reduce(0, { $0 + $1.bytes }) + 2) / 3 * 4 > limits.request_bytes {
-            return "The attachments are larger than one message to the model takes"
+        if all.count - pdfs.count + pages > limits.images {
+            return "\(whose) images and PDF pages are more than the model’s \(limits.images)"
+        }
+        if pages > limits.pdf_pages { return "\(whose) PDFs have more pages together than the model’s \(limits.pdf_pages)" }
+        if (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 > limits.request_bytes {
+            return "\(whose) attachments are larger than one message to the model takes"
         }
         return nil
     }
@@ -533,11 +553,11 @@ final class AppState {
         contextRequest.flatMap(chatContext.usage(for:)).flatMap { $0.fits ? nil : $0 }
     }
 
-    /// Opens a new chat. A draft the open chat's context cannot hold goes with it, as the
-    /// composer's note says to start a new chat for it (`overflow`); every other draft stays in its
-    /// chat (`Draft.carry`).
+    /// A draft the composer said to start a new chat for goes with it; every other stays in its chat (`Draft.carry`).
     func newChat() {
-        let open = chats.selection, carried = overflow != nil
+        let open = chats.selection
+        let alone = Self.attachmentProblem(draft.attachments, vision: server.acceptsImages, limits: server.limits)
+        let carried = overflow != nil || (attachmentProblem != nil && alone == nil)
         chats.newChat()
         if carried { draft.carry(from: open) }
     }
@@ -548,14 +568,7 @@ final class AppState {
         draft.forget(ids)
     }
 
-    /// Sends the draft to the running model. The composer gives the message up as it shows in its
-    /// conversation (`ChatStore.send`): at once in an open one, and in a new chat, which has none,
-    /// once the server has taken it and the chat opens. Until then the composer holds a new chat's
-    /// first message as it was sent, so that a refusal leaves the window as it was, the composer
-    /// saying why: with the chat opened and listed at Send, a refusal took the composer to the
-    /// conversation's foot and back, and a row into the list and out. A message that comes back
-    /// comes back to its chat's draft, and its chat, which the store opens again where another was
-    /// opened meanwhile (`ChatStore.stream`).
+    /// A new chat shows only once the server has taken its message; one that comes back returns to its chat's draft.
     func sendDraft() {
         guard canSendDraft, let target else { return }
         let message = draft.message, chat = chats.selection
@@ -647,38 +660,45 @@ final class AppState {
         return settings.address().appending(path: "v1").absoluteString
     }
 
-    /// Lists the models installed here, the suggested ones first in the list's order, then the model
-    /// files on this Mac the user added, measured, with the family of their preparation once
-    /// prepared; the model that runs stays listed as it was while it runs, its files gone or taken
-    /// off the list. It reads them off the main thread, as the Hugging Face cache may be on another
-    /// volume and a folder picked large, and the list stays as it was until it is done; only the
-    /// latest listing counts. `picking` is picked once that listing is done, as the pick of a model
-    /// not listed falls to the first one listed (`selection`).
+    /// Only the latest listing counts, and the model that runs stays listed as it was; `picking` is picked once it is done.
     @discardableResult
     func refresh(picking model: String? = nil) -> Task<Void, Never> {
         let runtime = runtime
         let paths = localModels
+        let files = modelFiles
+        let downloads = downloaded.map(\.path)
+        let textOnly = options["--language-only"]
         if let model { picking = model }
         listings += 1
         let count = listings
         let task = Task {
-            let (models, prepared, local) = await Task.detached {
-                (runtime.installedModels(), runtime.preparedFamilies(), paths.map(InstalledModel.local))
+            let (found, gone) = await Task.detached {
+                let models = runtime.installedModels() + paths.map { path in
+                    var local = InstalledModel.local(path)
+                    var settings = ServeSettings(projector: files[path]?.projector, draft: files[path]?.draft, lora: files[path]?.lora)
+                    settings["--language-only"] = textOnly
+                    if !local.missing, let prepared = runtime.preparedLocal(path, settings: settings) {
+                        local.family = prepared.family
+                        local.quantizableWeights = prepared.quantizableWeights
+                        local.reasoning = prepared.reasoning
+                    }
+                    return local
+                }
+                return (models, Set(downloads.filter { !FileManager.default.fileExists(atPath: $0) }))
             }.value
             guard count == listings else { return }
-            let found = models + local.map { model in
-                var model = model
-                model.family = prepared[model.id]
-                return model
+            if missingDownloads != gone { missingDownloads = gone }
+            let whole = { (model: InstalledModel) in model.missingFrom == nil }
+            let kept = listedModels.filter { model in
+                server.running && server.model == model.id && whole(model)
+                    && !found.contains { $0.id == model.id && whole($0) }
             }
-            let all = found + listedModels.filter { model in
-                server.running && server.model == model.id && !found.contains { $0.id == model.id }
-            }
+            let all = found.filter { model in !kept.contains { $0.id == model.id } } + kept
             let rank = { (id: String) in self.catalog.variants.firstIndex { $0.id == id } ?? Int.max }
             let listed = all.filter { !$0.local }.sorted { (rank($0.id), $0.id) < (rank($1.id), $1.id) }
                 + all.filter(\.local)
             if listed != listedModels { listedModels = listed }
-            if let arriving, listed.contains(where: { $0.id == arriving }) { self.arriving = nil }
+            if let arriving, listed.contains(where: { $0.id == arriving && whole($0) }) { self.arriving = nil }
             if let picked = picking {
                 picking = nil
                 selection = picked
@@ -710,75 +730,140 @@ final class AppState {
 
     /// Takes model files off the list, and what they started with; the files stay where they are.
     func removeLocal(_ path: String) {
+        if case .component(_, let target) = installer.work, target == path {
+            installer.cancel()
+            installer.dismiss()
+        }
         localModels.removeAll { $0 == path }
         modelFiles[path] = nil
         refresh()
     }
 
-    /// What model files on this Mac start with besides: a GGUF's vision projector, without which
-    /// it serves text alone, and a draft in place of its family's released one.
+    /// File overrides belong to one model. Only a local GGUF can supply its own projector.
     struct ModelFiles: Equatable {
         var projector: String?
         var draft: String?
+        var lora: String?
+        var chatTemplate: String?
     }
 
-    /// What each of the model files on this Mac starts with besides, by its path, kept as they
-    /// are set; read once, as the rows that show them render often.
     var modelFiles: [String: ModelFiles] = [:] {
         didSet {
-            let kept = modelFiles.filter { $0.value != ModelFiles() }
-                .mapValues { ["projector": $0.projector, "draft": $0.draft].compactMapValues { $0 } }
+            guard oldValue != modelFiles else { return }
+            let kept = modelFiles.filter { $0.value != ModelFiles() }.mapValues {
+                ["projector": $0.projector, "draft": $0.draft, "lora": $0.lora,
+                 "chatTemplate": $0.chatTemplate].compactMapValues { $0 }
+            }
             defaults.set(kept, forKey: Preference.localModelFiles)
+            if localModels.contains(where: { oldValue[$0] != modelFiles[$0] }) { refresh() }
         }
     }
 
-    /// The model files' projector and draft `defaults` keep.
     private static func keptModelFiles(_ defaults: UserDefaults) -> [String: ModelFiles] {
         let kept = defaults.dictionary(forKey: Preference.localModelFiles) as? [String: [String: String]] ?? [:]
-        return kept.mapValues { ModelFiles(projector: $0["projector"], draft: $0["draft"]) }
+        return kept.mapValues {
+            ModelFiles(projector: $0["projector"], draft: $0["draft"], lora: $0["lora"], chatTemplate: $0["chatTemplate"])
+        }
     }
 
-    /// The settings `model` starts with: the launch options it takes, and, for model files on this
-    /// Mac, their own projector and draft.
+    /// The download history is independent of any model's current override.
+    private var downloaded: [InstalledComponent]
+    /// The folders of the history that the last listing did not find, as on a disk not connected.
+    private var missingDownloads: Set<String> = []
+
+    func components(_ kind: ModelComponent) -> [InstalledComponent] {
+        downloaded.filter { $0.kind == kind && !missingDownloads.contains($0.path) }
+    }
+
+    func componentPath(_ kind: ModelComponent, for model: String) -> String? {
+        switch kind {
+        case .draft: modelFiles[model]?.draft
+        case .lora: modelFiles[model]?.lora
+        }
+    }
+
+    func setComponent(_ kind: ModelComponent, path: String?, for model: String) {
+        guard componentPath(kind, for: model) != path else { return }
+        switch kind {
+        case .draft: modelFiles[model, default: ModelFiles()].draft = path
+        case .lora: modelFiles[model, default: ModelFiles()].lora = path
+        }
+    }
+
+    func downloadComponent(_ kind: ModelComponent, repo: String, for model: String) {
+        guard ready, !installer.running, isInstalled(model) else { return }
+        installer.start(repo, .component(kind, model: model))
+    }
+
+    private func didDownload(_ component: InstalledComponent, for model: String) {
+        guard ready, isInstalled(model) else { return }
+        let latest = [component] + downloaded.filter {
+            $0.kind != component.kind || ($0.repo != component.repo && $0.path != component.path)
+        }
+        downloaded = latest
+        if let data = try? PropertyListEncoder().encode(latest) {
+            defaults.set(data, forKey: Preference.components)
+        }
+        setComponent(component.kind, path: component.path, for: model)
+        refresh()
+    }
+
+    /// Combine the model’s own files with the launch options its family supports.
     func settings(for model: String) -> ServeSettings {
-        var settings = options.usable(by: family(of: model))
-        let files = modelFiles[model]
-        settings.projector = files?.projector
-        settings.draft = files?.draft
+        let family = family(of: model)
+        var settings = requestedSettings(for: model).usable(by: family)
+        settings.takesWeights = family.uses("--weights")
         return settings
     }
 
-    /// Whether `model` can be deleted now: not the model that runs, which is deleted once it is
-    /// stopped, nor during a download, while a start prepares its model's files, or while the
-    /// Hugging Face cache is looked through for models.
+    private func requestedSettings(for model: String) -> ServeSettings {
+        var settings = options
+        let files = modelFiles[model]
+        if model.hasPrefix("/") { settings.projector = files?.projector }
+        settings.draft = files?.draft
+        settings.lora = files?.lora
+        settings.chatTemplate = files?.chatTemplate
+        return settings
+    }
+
+    /// Not the model that runs, and nothing during a download, a preparation or the look through the Hugging Face cache.
     func canDelete(_ model: String) -> Bool {
         ready && !installer.running && !serving(model) && server.phase != .starting && server.next == nil
             && !findingCachedModels
     }
 
-    /// Deletes `model`, a model Splash installed, with the files of it nothing else uses: every
-    /// installation of it, Text only's too, whatever the launch options; one installed with Text
-    /// only alone by that option, as the model alone names no installation then.
+    /// Deletes every installation of `model`, with the files nothing else uses.
     func delete(_ model: String) {
         guard canDelete(model) else { return }
-        installer.remove(model, textOnly: installed.first { $0.id == model }?.textOnly == true)
+        installer.start(model, .removal)
     }
 
     /// Asks the Hub whether `model` or its draft has moved on, and installs what has, as its
     /// download did: the starts skip that question (`--offline`).
     func checkForUpdates(_ model: String) {
         guard ready, !serving(model) else { return }
-        installer.install(model, .check, textOnly: settings(for: model).textOnly)
+        installer.start(model, .check, textOnly: settings(for: model).textOnly)
     }
 
-    /// The models installed text only, Text only off, whose family serves images: installations
-    /// made before Splash served them (Inkling-2-Mini's before 1.7.3). A check for updates takes
-    /// the vision tower in, as a start that reaches the Hub does (`_lacks_tower` in
-    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    /// The models installed text only whose family serves images now; a check for updates gives them the tower.
     var awaitingVision: [InstalledModel] {
         installed.filter { model in
-            model.towerless && !model.textOnly && !settings(for: model.id).textOnly
-                && model.family.flatMap { families[$0] }?.uses("--language-only") == true
+            guard !model.textOnly, !settings(for: model.id).textOnly,
+                  let family = model.family.flatMap({ families[$0] }), family.uses("--language-only")
+            else { return false }
+            return model.towerless || model.refusedTowerSources.map { $0 < family.towerSources ?? 0 } == true
+        }
+    }
+
+    /// The models with a draft their family named before its own; a check for updates installs the family's.
+    var awaitingDraft: [InstalledModel] {
+        installed.filter { model in
+            guard modelFiles[model.id]?.draft == nil else { return false }
+            let textOnly = settings(for: model.id).textOnly
+            guard let draft = textOnly == model.textOnly ? model.draft : textOnly ? model.textOnlyDraft : nil,
+                  let family = model.family.flatMap({ families[$0] })
+            else { return false }
+            return family.formerDrafts?.contains(draft) == true
         }
     }
 

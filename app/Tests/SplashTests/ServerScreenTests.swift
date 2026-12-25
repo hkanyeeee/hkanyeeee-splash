@@ -5,19 +5,14 @@ import Testing
 
 @testable import Splash
 
-/// What the Server screen, the menu bar's panel and the composer offer as models start, fail,
-/// serve and are deleted.
+/// What the Server screen, the menu bar's panel and the composer offer in each state of the models.
 @MainActor
 @Suite(.serialized)
 struct ServerScreenTests {
-    /// A start that failed leaves nothing running, nothing to stop, and the failure what would let
-    /// it start; the bar's Try Again starts the model again. Dismissing the failure clears it with
-    /// what it offered.
     @Test func aFailedStartLeavesNothingRunningUntilTriedAgain() async throws {
         let fake = try FakeRuntime("splash-failed-start", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
         try fake.install("a/b")
-        // A launcher whose start fails for want of memory, as its serve record says.
         try """
         import json, os, sys
         from pathlib import Path
@@ -34,10 +29,8 @@ struct ServerScreenTests {
         state.options["--port"] = String(fake.port)
         state.start("a/b")
         try await waitFor(state.serverStatus.look == .failed, "the failure")
-        // The least memory limit that holds the model.
         let remedy = Server.Remedy.memoryLimit(ServeSettings.memoryLimits(memory: Catalog.memory).first.map { "\($0)G" })
         #expect(!state.server.running && state.stopItem == nil && state.server.remedy == remedy)
-        // Try Again, the bar's one button, starts it again.
         #expect(state.selection == "a/b")
         let failed = state.server.since
         state.start("a/b")
@@ -48,9 +41,6 @@ struct ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// A model being deleted doesn't start, from the menu bar's panel, the composer or the Server's
-    /// bar, while the others do (`canStart`): choosing it leaves the model that runs as it is, and
-    /// the model picked being deleted holds none of the others back.
     @Test func aModelBeingDeletedDoesNotStartWhileOthersDo() async throws {
         let fake = try FakeRuntime("splash-deleting", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -58,7 +48,6 @@ extension ServerScreenTests {
         try fake.install(first)
         try fake.install(second)
         let hold = fake.root.appending(path: "holding")
-        // An installer whose removal runs while the test holds it.
         try """
         import pathlib, time
         while pathlib.Path("\(hold.path)").exists():
@@ -74,7 +63,6 @@ extension ServerScreenTests {
             state.delete(model)
         }
 
-        // The second picked and serving, the first being deleted.
         state.start(second)
         try await waitFor(state.server.phase == .ready, "\(second) ready")
         delete(first)
@@ -86,7 +74,6 @@ extension ServerScreenTests {
         try FileManager.default.removeItem(at: hold)
         try await waitFor(!state.installer.running, "the deletion")
 
-        // The first picked and being deleted, nothing serving: the second starts.
         state.stop()
         try await waitFor(!state.server.running, "the stop")
         state.selection = first
@@ -100,12 +87,7 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// A request's row follows the engine as each status says: back to waiting for memory as the
-    /// engine suspends it, then reading its prompt again. A status the server answers from a
-    /// snapshot older than what a row shows moves it not; one from a newer one, as through a long
-    /// prefill, does. One that no longer has a request seen before it ends its row, whose line
-    /// never came, and a quit no longer counts it. Each status here has a request of its own, first
-    /// seen in it, to tell when it is taken.
+    /// Each status carries a marker request first seen in it, which tells when it has been taken.
     @Test func aRequestsRowFollowsTheEngineBackAndEndsWithItsStatus() async throws {
         let fake = try FakeRuntime("splash-request-rows", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -117,7 +99,6 @@ extension ServerScreenTests {
         func request(_ id: Int, _ phase: String, read: Int = 0, written: Int = 0) -> String {
             #"{"id": \#(id), "phase": "\#(phase)", "prompt_tokens": 900, "prompt_processed": \#(read), "generated_tokens": \#(written), "age_ms": 100}"#
         }
-        /// Has the status say `requests`, and `marker` first seen, and waits until a status has.
         func status(_ requests: [String], marker: Int) async throws {
             try signal("running.json", "[\((requests + [request(marker, "queued")]).joined(separator: ", "))]")
             try await waitFor(state.server.requests.contains { $0.id == marker }, "the status with request \(marker)")
@@ -130,23 +111,19 @@ extension ServerScreenTests {
         try await waitFor(state.server.phase == .ready, "ready")
         try await status([request(1, "decode", read: 900, written: 52)], marker: 11)
         #expect(stage(1) == .answering(52))
-        // Suspended for memory, then its prompt read again.
         try await status([request(1, "waiting_resources", read: 900, written: 52)], marker: 12)
         #expect(stage(1) == .waiting("Waiting for memory"))
         try await status([request(1, "prefill", read: 300, written: 52)], marker: 13)
         #expect(stage(1) == .reading(300))
-        // From a snapshot ten minutes old, which has it answering: each status since ended the
-        // marker before it.
+        // A snapshot ten minutes old is ignored.
         try signal("stale")
         try await status([request(1, "decode", read: 900, written: 60)], marker: 14)
         #expect(stage(1) == .reading(300))
         #expect(running() == [1, 13, 14] && state.quitCost.requests == 3)
-        // From a snapshot a moment old, newer than the rows: it moves request 1 on, and the
-        // markers it no longer has ended.
+        // A snapshot newer than the rows is taken, though not a current one.
         try signal("stale", "100")
         try await status([request(1, "prefill", read: 600, written: 52)], marker: 15)
         #expect(stage(1) == .reading(600) && running() == [1, 15])
-        // Taken then, without any of them but its marker: they ended, their lines never come.
         try FileManager.default.removeItem(at: fake.root.appending(path: "stale"))
         try await status([], marker: 16)
         #expect(running() == [16])
@@ -155,8 +132,67 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// The server's line for its own failure of a request the engine took names the request, as
-    /// the backend's lines do: it ends that request's row, which stays the one row.
+    /// What a busy or recovering engine does not take is sent again after the next status.
+    @Test func gpuUseReachesTheModelRunningAtOnce() async throws {
+        let fake = try FakeRuntime("splash-gpu-use", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        func signal(_ name: String) throws {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        func sent() -> String? { try? String(contentsOf: fake.root.appending(path: "gpu-share"), encoding: .utf8) }
+        state.options["--port"] = String(fake.port)
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        try signal("loaded")
+        // Set while the model starts, which its command line no longer holds.
+        state.options["--gpu-share"] = "75"
+        try signal("warm")
+        try await waitFor(sent() == "75", "Balanced sent once ready")
+        state.options["--gpu-share"] = "50"
+        try await waitFor(sent() == "50", "Power Saver sent")
+        #expect(!state.optionsChanged)
+        state.options["--gpu-share"] = nil
+        try await waitFor(sent() == "100", "High Performance sent")
+        try signal("busy-gpu-share")
+        state.options["--gpu-share"] = "75"
+        try await waitFor(sent() == "75", "a busy server asked again")
+        try signal("recovering")
+        try await waitFor(state.server.recovering, "the engine to recover")
+        state.options["--gpu-share"] = "50"
+        // Then answered with 202, as by an engine in a long command.
+        try signal("later-gpu-share")
+        try FileManager.default.removeItem(at: fake.root.appending(path: "recovering"))
+        try await waitFor(sent() == "50", "Power Saver sent once the engine recovered")
+        #expect(!state.optionsChanged)
+        // Once taken, no more, so that a share another client sets stays: past the next status.
+        try FileManager.default.removeItem(at: fake.root.appending(path: "gpu-share"))
+        try await Task.sleep(for: .seconds(2.5))
+        #expect(sent() == nil)
+    }
+
+    @Test func anOverloadedStatusDoesNotEndRecovery() async throws {
+        let fake = try FakeRuntime("splash-status-overloaded", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        state.options["--port"] = String(fake.port)
+        for name in ["loaded", "warm", "recovering"] {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        try await waitFor(state.server.recovering, "the engine to start recovering")
+        let answers = Seen { state.server.answers }
+        let overload = fake.root.appending(path: "overload-status")
+        try "".write(to: overload, atomically: true, encoding: .utf8)
+        try await waitFor(!FileManager.default.fileExists(atPath: overload.path), "a refused status")
+        try "off".write(to: fake.root.appending(path: "cache-off"), atomically: true, encoding: .utf8)
+        try await waitFor(state.server.cacheOff == "off", "the next status")
+        #expect(answers.values == [false])
+        try FileManager.default.removeItem(at: fake.root.appending(path: "recovering"))
+        try await waitFor(state.server.answers, "the actual recovery")
+    }
+
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {
         let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
         let failed = try #require(RequestEntry("12:00:03 Error · request 7 · request_timeout · POST /v1/chat/completions"))
@@ -166,9 +202,6 @@ extension ServerScreenTests {
         #expect(rows.map(\.id) == [7] && rows.first?.end == failed)
     }
 
-    /// The server's Retry line for a run whose engine failed before its first token names the run
-    /// as its Started line did, and ends its row; the restarted engine's run of the request starts
-    /// a row of its own.
     @Test func aRetryLineEndsTheFailedRunsRow() throws {
         let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
         let retried = try #require(RequestEntry("12:00:03 Retry · request 7 · after the engine restart"))
@@ -182,9 +215,7 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// The Requests row counts the requests the model answered, as the status counts them and the
-    /// menu bar's panel says: the rows stop at the latest 1,000 and hold refused requests too. Its
-    /// rows say how many run.
+    /// The rows stop at the latest 1,000 and hold refused requests too.
     @Test func theRequestsRowCountsTheRequestsAnswered() throws {
         let refused = try #require(RequestEntry("12:00:01 Error · not_found · HEAD /api/hello"))
         var rows = (1...ServedRequest.kept).map { ServedRequest(id: $0, time: "12:00:00", stage: .answering(1)) }
@@ -198,13 +229,9 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// Model files on this Mac whose start with a projector and a draft chosen for them fails as
-    /// files Splash can't serve start again without them, which they no longer start with; failing
-    /// without, they are offered to be taken off the list.
     @Test func modelFilesThatFailStartAgainWithoutTheirProjectorAndDraft() async throws {
         let fake = try FakeRuntime("splash-files-failed", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
-        // A launcher whose start fails on files Splash can't serve, as its serve record says.
         try """
         import json, os, sys
         from pathlib import Path
@@ -234,9 +261,6 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// The toolbar has no band of its own (`MainView`): the Server screen, scrolled so that its first
-    /// rows would be where the toolbar is, shows nothing of them there, in either appearance; the
-    /// toolbar's band draws as it does at the screen's top.
     @Test func theServerScrolledShowsNothingUnderTheToolbar() async throws {
         let fake = try FakeRuntime("splash-scrolled", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -255,18 +279,15 @@ extension ServerScreenTests {
         }
     }
 
-    /// The rows of `picture`, of `window` drawn whole, that its title bar and toolbar take: those
-    /// above its content's layout rect.
+    /// The rows of pixels above the content's layout rect.
     static func toolbarBand(of picture: NSBitmapImageRep, in window: NSWindow) throws -> Data {
         let points = window.frame.height - window.contentLayoutRect.maxY
         let rows = Int((points * CGFloat(picture.pixelsHigh) / window.frame.height).rounded(.down))
         return Data(bytes: try #require(picture.bitmapData), count: rows * picture.bytesPerRow)
     }
 
-    /// An app launched on `fake` with the models of a Mac that has a few, named and sized as Splash
-    /// suggests them, of the families the runtime serves, so that the Server screen is taller than
-    /// the window, and two speech models, of families the runtime doesn't serve, which a newer or
-    /// development build installs. `families` is what the runtime reports of their families, as JSON.
+    /// An app with enough models that the screen is taller than the window, two of them speech models the
+    /// runtime does not serve; `families` is the runtime's report, as JSON.
     static func launchedWithModels(
         _ fake: FakeRuntime,
         families: String = #"{"Qwen3.8-27B": {"unusable": []}, "Qwen3.6-35B-A3B": {"unusable": []}, "Flint": {"unusable": []}}"#
@@ -286,10 +307,6 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// A switch of models changes the control bar at once: each frame drawn through a change shows
-    /// the bar of the state before it or of the state after it, never both over each other, as a
-    /// cross-fade drew them. The check leaves the row picked before at once, never fading there,
-    /// so that one shows at a time.
     @Test func aSwitchChangesTheControlBarAtOnce() async throws {
         let fake = try FakeRuntime("splash-switch", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -303,20 +320,17 @@ extension ServerScreenTests {
         let window = await Snapshot.window(MainView().environment(state), size: ServerPictures.size, appearance: .aqua)
         defer { window.orderOut(nil) }
         pump(0.5)
-        /// The window drawn now, a row of pixels at a time, from the top.
+        /// The window's rows of pixels, from the top.
         func rows() async throws -> [Data] {
             let picture = try #require(await Snapshot.picture(of: window))
             let data = try #require(picture.bitmapData)
             return (0..<picture.pixelsHigh).map { Data(bytes: data + $0 * picture.bytesPerRow, count: picture.bytesPerRow) }
         }
         let scale = CGFloat(try #require(await Snapshot.picture(of: window)).pixelsHigh) / window.frame.height
-        // The bar's words and buttons: its bottom 48 points, under its divider, from 150 points
-        // in, past the mark, which takes its pose within `glide`.
+        // The bar is the bottom 48 points; the first 150 hold the mark, which moves.
         let barRows = Int(48 * scale), skip = Int(150 * scale) * 4
         func bar(_ rows: [Data]) -> [Data] { rows.suffix(barRows).map { $0.dropFirst(skip) } }
-        /// The frames drawn through `change`, as rows, with those before it and once it has changed
-        /// and stopped changing, which a slow Mac, as a virtual one is, reaches long after the
-        /// animations' length.
+        /// The rows before `change`, in each frame through it, and once it has settled.
         func frames(of change: () -> Void) async throws -> (before: [Data], drawn: [[Data]], after: [Data]) {
             let before = try await rows()
             change()
@@ -338,8 +352,7 @@ extension ServerScreenTests {
         let pick = try await frames { state.selection = qwen }
         #expect(bar(pick.before) != bar(pick.after))
         #expect(pick.drawn.allSatisfy { bar($0) == bar(pick.before) || bar($0) == bar(pick.after) }, "picking \(qwen)")
-        // The rows of the screen that the pick changes, above the bar: those of the check that
-        // goes, on Flint's row, under those of the one that comes, on Qwen3.8-27B's.
+        // Above the bar: the check that goes is on a row under the one that comes.
         let changed = (0..<(pick.after.count - barRows)).filter { pick.before[$0] != pick.after[$0] }
         let gap = try #require(zip(changed, changed.dropFirst()).max { $0.1 - $0.0 < $1.1 - $1.0 })
         let gone = changed.filter { $0 >= gap.1 }
@@ -354,15 +367,10 @@ extension ServerScreenTests {
                 "switching to \(qwen)")
     }
 
-    /// Picking a model whose family uses other launch options changes the page's height below the
-    /// models, and moves nothing above: the page's document took the new height an update late, and
-    /// its hosting view centered the content meanwhile, which moved the whole page by half the
-    /// change and slid it back, the rows under the pointer passing it as they went.
     @Test func pickingAnotherFamilyMovesNothingAboveItsOptions() async throws {
         let fake = try FakeRuntime("splash-family-pick", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
-        // Flint's family as the runtime reports it (`ServeSettingsTests.flint`): without Text only, which
-        // the Qwen families' models use, among the options of the page's first card.
+        // Without Text only, which the Qwen families have among the first card's options.
         let unusable = ServeSettingsTests.flint.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
         let state = try await Self.launchedWithModels(
             fake, families: #"{"Qwen3.8-27B": {"unusable": []}, "Qwen3.6-35B-A3B": {"unusable": []}, "Flint": {"unusable": [\#(unusable)]}}"#)
@@ -377,7 +385,7 @@ extension ServerScreenTests {
         let window = await Snapshot.window(MainView().environment(state), size: ServerPictures.size, appearance: .aqua)
         defer { window.orderOut(nil) }
         pump(0.5)
-        /// The page's first 140 points under the toolbar, Activity's card, as drawn now.
+        /// The page's first 140 points, Activity's card.
         func top() async throws -> Data {
             let picture = try #require(await Snapshot.picture(of: window))
             let scale = CGFloat(picture.pixelsHigh) / window.frame.height
@@ -398,11 +406,8 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// The page of `window` drawn through `change`: as drawn before it, ten times after it, each
-    /// after `every` seconds of the run loop (30 ms: 0.3 s in all), with how long after, and once it
-    /// has stopped changing, which a slow Mac reaches long after the animations' length: the whole
-    /// picture, or what `same` compares of two, where the rest of the window never stops changing.
-    /// Each wait for it holds the main thread, at most 10 s.
+    /// Pictures before `change`, ten times after it, `interval` seconds apart, and once two in a row
+    /// compare the `same`, for which it holds the main thread at most 10 s.
     static func pictures(of window: NSWindow, every interval: TimeInterval = 0.03,
                          same: ((NSBitmapImageRep, NSBitmapImageRep) -> Bool)? = nil,
                          through change: () -> Void) async throws
@@ -428,8 +433,7 @@ extension ServerScreenTests {
         return (before, drawn, after)
     }
 
-    /// The pixels of `picture`, of `window`, in the page's part between the toolbar and the control
-    /// bar, from `left` to `right` points in from the window's left edge, a row at a time.
+    /// The rows of pixels between the toolbar and the control bar, from `left` to `right` points.
     static func page(_ picture: NSBitmapImageRep, of window: NSWindow, left: CGFloat = 0, right: CGFloat? = nil) -> [Data] {
         let scale = CGFloat(picture.pixelsHigh) / window.frame.height
         let top = Int(((window.frame.height - window.contentLayoutRect.maxY) * scale).rounded(.up))
@@ -440,7 +444,7 @@ extension ServerScreenTests {
         return (top..<bottom).map { Data(bytes: data + $0 * picture.bytesPerRow + from, count: to - from) }
     }
 
-    /// Whether `picture` shows a warning sign's yellow anywhere in the page's part.
+    /// Whether the page's part has a warning sign's yellow.
     static func showsWarning(_ picture: NSBitmapImageRep, of window: NSWindow) -> Bool {
         let bytes = picture.bitsPerPixel / 8
         return page(picture, of: window).contains { row in
@@ -451,7 +455,6 @@ extension ServerScreenTests {
         }
     }
 
-    /// The window of the Server screen of `state`, the model `picked` picked, drawn.
     static func serverWindow(_ state: AppState, picked: String, appearance: NSAppearance.Name = .aqua) async -> NSWindow {
         state.selection = picked
         let window = await Snapshot.window(MainView().environment(state), size: ServerPictures.size, appearance: appearance)
@@ -459,21 +462,17 @@ extension ServerScreenTests {
         return window
     }
 
-    /// Qwen's and Flint's families as the runtime reports them: Flint without Text only, the
-    /// thinking options and the others its models can't use, and serving at most its window; the
-    /// Qwen families stretch theirs with YaRN.
+    /// Flint without Text only and the thinking options, serving at most its window; the Qwen families
+    /// stretch theirs with YaRN.
     static let realisticFamilies = {
         let flint = ServeSettingsTests.flint.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
         let moe = ServeSettingsTests.moe.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
         let qwen = #""context_tokens": 262144, "max_context_tokens": 1010000"#
-        return #"{"Qwen3.8-27B": {"unusable": ["--disable-ane", "--expert-memory", "--ple-memory", "--recalibrate-ane", "--sparse-kv-memory"], \#(qwen)}, "#
+        return #"{"Qwen3.8-27B": {"unusable": ["--disable-ane", "--expert-file-cache", "--expert-memory", "--ple-file-cache", "--ple-memory", "--recalibrate-ane", "--sparse-kv-memory"], \#(qwen)}, "#
             + #""Qwen3.6-35B-A3B": {"unusable": [\#(moe)], \#(qwen)}, "#
             + #""Flint": {"unusable": [\#(flint)], "context_tokens": 262144, "max_context_tokens": 262144}}"#
     }()
 
-    /// A model's phrase changes in place as the server starts it: every frame of the page shows the
-    /// row as it was or as it is once the phrase has changed. Animated with the page, the phrase
-    /// slid in over the check.
     @Test func aModelsPhraseChangesInPlace() async throws {
         let fake = try FakeRuntime("splash-phrase", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -483,8 +482,7 @@ extension ServerScreenTests {
         state.options["--port"] = String(fake.port)
         let window = await Self.serverWindow(state, picked: qwen)
         defer { window.orderOut(nil) }
-        // Still once the page shows Starting…: the control bar under it goes on moving while the
-        // server starts.
+        // Only the page: the control bar goes on moving while the server starts.
         let start = try await Self.pictures(of: window, same: { Self.page($0, of: window) == Self.page($1, of: window) }) {
             state.start(qwen)
         }
@@ -494,8 +492,6 @@ extension ServerScreenTests {
         #expect(between == 0, "\(between) of \(start.drawn.count) frames drew the phrase between none and Starting…")
     }
 
-    /// A launch option's value changes at once, as a control's does: every frame of the page shows
-    /// the value before or the value chosen, never one faded over the other.
     @Test func anOptionsValueChangesAtOnce() async throws {
         let fake = try FakeRuntime("splash-option-value", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -505,8 +501,7 @@ extension ServerScreenTests {
         state.options["--port"] = String(fake.port)
         let window = await Self.serverWindow(state, picked: "mlx-community/Qwen3.8-27B-4bit")
         defer { window.orderOut(nil) }
-        let limit = try #require(ServeSettings.memoryLimits(memory: Catalog.memory).first)
-        for value in ["\(limit)G", nil] {
+        for value in ["4G", nil] {
             let change = try await Self.pictures(of: window) { state.options["--max-memory"] = value }
             let before = Self.page(change.before, of: window), after = Self.page(change.after, of: window)
             #expect(before != after)
@@ -515,10 +510,6 @@ extension ServerScreenTests {
         }
     }
 
-    /// A launch option's warning comes and goes as a row of the page does: a context past the
-    /// model's window shows YaRN's caution only once the rows under it have moved down, and set
-    /// back to Auto, the caution goes at once, the rows under it moving up into its place. It
-    /// faded in over the rows still moving and out under those moving into its place.
     @Test func anOptionsWarningComesAndGoesAsARowDoes() async throws {
         let fake = try FakeRuntime("splash-option-warning", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -529,20 +520,20 @@ extension ServerScreenTests {
         // Past the window of 256K, short of the most, 1M.
         let coming = try await Self.pictures(of: window) { state.options["--max-context"] = "524288" }
         #expect(Self.showsWarning(coming.after, of: window), "the caution shows once the rows have moved")
-        // Drawn within the rows' move, `settle` (0.24 s).
-        let moving = coming.drawn.filter { $0.at < .milliseconds(200) }
-        let early = moving.filter { Self.showsWarning($0.picture, of: window) }.count
-        #expect(!moving.isEmpty && early == 0, "the caution showed in \(early) of \(moving.count) frames as the rows moved down")
+        if Motion.reduced {
+            #expect(coming.drawn.allSatisfy { Self.showsWarning($0.picture, of: window) }, "the caution should appear immediately")
+        } else {
+            // Within the rows' move, `settle` (0.24 s).
+            let moving = coming.drawn.filter { $0.at < .milliseconds(200) }
+            let early = moving.filter { Self.showsWarning($0.picture, of: window) }.count
+            #expect(!moving.isEmpty && early == 0, "the caution showed in \(early) of \(moving.count) frames as the rows moved down")
+        }
         let going = try await Self.pictures(of: window) { state.options["--max-context"] = nil }
         let shown = going.drawn.filter { Self.showsWarning($0.picture, of: window) }.count
         #expect(shown == 0, "the caution showed in \(shown) of \(going.drawn.count) frames after it went")
     }
 
-    /// The SSD cache the options asked for, off for want of room on the disk, says why under SSD
-    /// Cache while the model runs, and the note goes as it stops. Only serve.log said it, while the
-    /// options went on showing Auto. The page is searched whole, drawn apart from the window, for
-    /// the note's sign; with SPLASH_APP_SNAPSHOTS set, the frames of the note going are kept, light
-    /// and dark, for the sweep.
+    /// With SPLASH_APP_SNAPSHOTS set, keeps the frames of the note going.
     @Test(arguments: [NSAppearance.Name.aqua, .darkAqua]) func theSSDCacheOffSaysWhyWhileTheModelRuns(_ appearance: NSAppearance.Name) async throws {
         let fake = try FakeRuntime("splash-cache-off", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -553,15 +544,13 @@ extension ServerScreenTests {
         state.start("mlx-community/Qwen3.8-27B-4bit")
         for step in ["loaded", "warm"] { FileManager.default.createFile(atPath: fake.root.appending(path: step).path, contents: nil) }
         try await waitFor(state.server.phase == .ready, "ready")
-        // The launch options, Advanced open.
         let window = await Snapshot.window(GroupedPage(column: 640) { LaunchOptions(advanced: true) }.environment(state),
                                            size: ServerPictures.size, appearance: appearance)
         defer { window.orderOut(nil) }
         pump(0.5)
         let scroll = try #require(window.contentView?.pageScroll)
         let document = try #require(scroll.documentView)
-        /// The top, in points from the document's top, of the first row of the whole page, drawn
-        /// apart from the window, that shows the warning sign's yellow; nil where none does.
+        /// The top, in points, of the first row of the whole page that shows the warning's yellow.
         func warning() throws -> CGFloat? {
             let picture = try #require(document.bitmapImageRepForCachingDisplay(in: document.bounds))
             document.cacheDisplay(in: document.bounds, to: picture)
@@ -589,11 +578,9 @@ extension ServerScreenTests {
         #expect(none == nil, "a note showed with the cache on")
         try "1.3 GiB available on /System/Volumes/Data is too little beyond the 10.0 GiB it keeps free"
             .write(to: fake.root.appending(path: "cache-off"), atomically: true, encoding: .utf8)
-        // The next status the app asks for, within 2 s, says it.
         try await waitFor(state.server.cacheOff != nil, "the status's off_reason")
         pump(0.5)
         let note = try #require(try warning(), "the cache off said nothing")
-        // The note in the window's middle, for the pictures of its going as the model stops.
         scroll.scroll(by: note - 250 - scroll.contentView.bounds.minY)
         pump(0.3)
         let stop = try await Self.pictures(of: window) { state.stop() }
@@ -603,9 +590,6 @@ extension ServerScreenTests {
         #expect(!Self.showsWarning(stop.after, of: window) && left == nil, "the note stayed after the model stopped")
     }
 
-    /// Restore Defaults coming and going moves nothing on the page: the launch options' header
-    /// keeps its height. The button is taller than the header's title, and the card under it moved
-    /// as it came and went.
     @Test func restoreDefaultsComingAndGoingMovesNothing() async throws {
         let fake = try FakeRuntime("splash-restore-defaults", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -613,18 +597,36 @@ extension ServerScreenTests {
         defer { state.quit() }
         let window = await Self.serverWindow(state, picked: "mlx-community/Qwen3.8-27B-4bit")
         defer { window.orderOut(nil) }
-        let limit = try #require(ServeSettings.memoryLimits(memory: Catalog.memory).first)
-        for value in ["\(limit)G", nil] {
-            // The page's left part, the options' names: none of it changes.
-            let change = try await Self.pictures(of: window) { state.options["--max-memory"] = value }
+        // The setting is in a collapsed group: only the count on the right may change.
+        for value in ["64", nil] {
+            let change = try await Self.pictures(of: window) { state.options["--queue-size"] = value }
             let before = Self.page(change.before, of: window, right: 400)
             let moved = (change.drawn.map(\.picture) + [change.after]).filter { Self.page($0, of: window, right: 400) != before }.count
-            #expect(moved == 0, "setting the memory limit to \(value ?? "Auto") moved the page in \(moved) frames")
+            #expect(moved == 0, "showing or hiding Restore Defaults moved the page in \(moved) frames")
+        }
+
+        // A visible setting also gains a six-point dot, the only change on the left.
+        let change = try await Self.pictures(of: window) { state.options["--max-memory"] = "4G" }
+        let before = Self.page(change.before, of: window, right: 400)
+        let after = Self.page(change.after, of: window, right: 400)
+        let scale = CGFloat(change.after.pixelsHigh) / window.frame.height
+        let bytes = change.after.bitsPerPixel / 8
+        var mark = CGRect.null
+        for y in before.indices where before[y] != after[y] {
+            for x in before[y].indices where before[y][x] != after[y][x] {
+                mark = mark.union(CGRect(x: x / bytes, y: y, width: 1, height: 1))
+            }
+        }
+        #expect(abs(mark.width / scale - 6) <= 1 && abs(mark.height / scale - 6) <= 1)
+        let reset = try await Self.pictures(of: window) { state.options["--max-memory"] = nil }
+        #expect(Self.page(reset.after, of: window, right: 400) == before)
+        for frame in change.drawn + reset.drawn {
+            let page = Self.page(frame.picture, of: window, right: 400)
+            #expect(page == before || page == after, "the setting moved during the transition")
         }
     }
 
-    /// How far the page of `rows` is drawn below where `reference` has it, in points: the shift that
-    /// lines up the most of their rows that aren't one color throughout.
+    /// How far `rows` is drawn below `reference`, in points: the shift that lines up the most of them.
     static func shift(of rows: [Data], from reference: [Data], scale: CGFloat) -> CGFloat {
         let drawn = rows.indices.filter { Set(rows[$0]).count > 2 }
         let best = (-Int(160 * scale)...Int(160 * scale)).max { a, b in
@@ -634,10 +636,6 @@ extension ServerScreenTests {
         return CGFloat(best) / scale
     }
 
-    /// A notice going above while the page shows its end moves nothing in view: the page scrolls to
-    /// its new end with its content. The scroll view clamped its scroll to the shorter content at
-    /// once while the content moved up within `settle`: the page jumped down by the notice's height
-    /// and slid back up.
     @Test func aNoticeGoingAboveMovesNothingInView() async throws {
         let fake = try FakeRuntime("splash-notice-above", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -645,13 +643,11 @@ extension ServerScreenTests {
         defer { state.quit() }
         let qwen = "mlx-community/Qwen3.8-27B-4bit"
         state.options["--port"] = String(fake.port)
-        // A start the engine refuses, whose failure the page shows above the models.
         for name in ["loaded", "refused"] { FileManager.default.createFile(atPath: fake.root.appending(path: name).path, contents: nil) }
         state.start(qwen)
         try await waitFor(state.serverStatus.look == .failed, "the failure")
         let window = await Self.serverWindow(state, picked: qwen)
         defer { window.orderOut(nil) }
-        // At the page's end.
         let scroll = try #require(window.contentView?.pageScroll)
         let end = try #require(scroll.documentView).frame.height - scroll.contentView.bounds.height + scroll.contentInsets.bottom
         scroll.scroll(by: end - scroll.contentView.bounds.minY)
@@ -660,14 +656,11 @@ extension ServerScreenTests {
         let dismiss = try await Self.pictures(of: window) { state.server.dismissFailure() }
         let before = Self.page(dismiss.before, of: window)
         let shifts = (dismiss.drawn.map(\.picture) + [dismiss.after]).map { Self.shift(of: Self.page($0, of: window), from: before, scale: scale) }
-        // The scroll moves on the display's frames, and a picture is taken between them: less than
-        // a frame of `settle`'s motion at its fastest, some 16 points for a notice's 100.
+        // The scroll and the picture are at most one frame of `settle`'s motion apart: some 16 points.
         #expect(shifts.allSatisfy { abs($0) <= 16 }, "the page in view moved by \(shifts) points")
     }
 }
 
-/// Sections of a grouped page whose rows come and go as a test says: a section whose card comes
-/// with its first row, under its header, between two that stay.
 @MainActor @Observable final class GroupedSample {
     var card = false
 }
@@ -690,8 +683,7 @@ private struct GroupedSampleSections: View {
 }
 
 extension ServerScreenTests {
-    /// Whether `picture` shows a tint of the color channel `channel` (0 red, 1 green, 2 blue) over
-    /// the others in the page's part of `window`.
+    /// Whether the page's part has a tint of `channel` (0 red, 1 green, 2 blue).
     static func shows(channel: Int, in picture: NSBitmapImageRep, of window: NSWindow) -> Bool {
         let bytes = picture.bitsPerPixel / 8
         return page(picture, of: window).contains { row in
@@ -702,7 +694,6 @@ extension ServerScreenTests {
         }
     }
 
-    /// A grouped page with the sample's sections, drawn.
     static func groupedSample(_ sample: GroupedSample) async -> (NSWindow, URL) {
         let (state, folder) = AppState.forTests()
         let window = await Snapshot.window(GroupedPage(column: 640) { GroupedSampleSections(sample: sample) }.environment(state),
@@ -711,9 +702,6 @@ extension ServerScreenTests {
         return (window, folder)
     }
 
-    /// A section's card that comes with its first row comes as a row does, once what makes room
-    /// for it has moved: it faded in at once over the rows still moving down, as the download's
-    /// under the first run's welcome.
     @Test func aSectionsCardComesOnceThereIsRoom() async throws {
         let sample = GroupedSample()
         let (window, folder) = await Self.groupedSample(sample)
@@ -723,22 +711,25 @@ extension ServerScreenTests {
         }
         let change = try await Self.pictures(of: window) { sample.card = true }
         #expect(Self.shows(channel: 0, in: change.after, of: window))
-        let moving = change.drawn.filter { $0.at < .milliseconds(200) }
-        let early = moving.filter { Self.shows(channel: 0, in: $0.picture, of: window) }.count
-        #expect(!moving.isEmpty && early == 0, "the card showed in \(early) of \(moving.count) frames as the rows moved")
+        if Motion.reduced {
+            #expect(change.drawn.allSatisfy { Self.shows(channel: 0, in: $0.picture, of: window) }, "the card should appear immediately")
+        } else {
+            let moving = change.drawn.filter { $0.at < .milliseconds(200) }
+            let early = moving.filter { Self.shows(channel: 0, in: $0.picture, of: window) }.count
+            #expect(!moving.isEmpty && early == 0, "the card showed in \(early) of \(moving.count) frames as the rows moved")
+        }
     }
 }
 
 extension ServerScreenTests {
-    /// On the first run, the suggestion downloaded goes from the page at once: once the page has
-    /// moved to make room for the download's row, nothing of it shows where it was. It stayed drawn
-    /// there, over the download's row fading in, until the change's animations ended.
     @Test func theFirstDownloadsSuggestionGoesAtOnce() async throws {
         let fake = try FakeRuntime("splash-first-download", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
-        try FileManager.default.copyItem(at: Showcase.runtime.suggestedModels, to: Runtime(root: fake.root).suggestedModels)
+        try """
+        a/First-GGUF:Q4\tFirst model\t1\t1\tSmall download
+        a/Second-GGUF:Q4\tSecond model\t1\t1\tAnother model
+        """.write(to: Runtime(root: fake.root).suggestedModels, atomically: true, encoding: .utf8)
         try "print('\(Self.realisticFamilies)')".write(to: fake.root.appending(path: "install/families.py"), atomically: true, encoding: .utf8)
-        // An installer that downloads until the test ends.
         try "import time\nwhile True:\n    time.sleep(0.05)\n".write(to: fake.root.appending(path: "install/models.py"), atomically: true, encoding: .utf8)
         let state = fake.state()
         defer { state.quit() }
@@ -758,8 +749,7 @@ extension ServerScreenTests {
         }
         pump(1)
         let after = try #require(await Snapshot.picture(of: window))
-        /// Whether `picture` has dark text where the settled page has none, in the download's row
-        /// under its bar, where the suggestion's name was.
+        /// Whether dark text shows where the suggestion's name was, under the download's bar.
         func stale(_ picture: NSBitmapImageRep) -> Bool {
             let scale = CGFloat(picture.pixelsHigh) / window.frame.height, bytes = picture.bitsPerPixel / 8
             func light(_ p: NSBitmapImageRep, _ x: Int, _ y: Int) -> Int {
@@ -776,7 +766,6 @@ extension ServerScreenTests {
     }
 }
 
-/// A grouped page of the launch options between sections, the one under them with a red row.
 private struct LaunchOptionsSample: View {
     var row = ScrollTarget()
 
@@ -791,8 +780,7 @@ private struct LaunchOptionsSample: View {
 }
 
 extension ServerScreenTests {
-    /// The height, in points from the window's top, of the first row of `picture` that shows red
-    /// in the page's part.
+    /// The height, in points from the window's top, of the page's first red row.
     static func redTop(_ picture: NSBitmapImageRep, of window: NSWindow) -> CGFloat? {
         let scale = CGFloat(picture.pixelsHigh) / window.frame.height, bytes = picture.bitsPerPixel / 8
         let top = Int(((window.frame.height - window.contentLayoutRect.maxY) * scale).rounded(.up))
@@ -805,13 +793,7 @@ extension ServerScreenTests {
         }.map { CGFloat($0 + top) / scale }
     }
 
-    /// Opening Advanced with the page at its end moves nothing under the launch options up: the
-    /// options it opens push the section under them down. The frame after the click drew the
-    /// card without Advanced's row, the section under it moved up by the row's height, as the
-    /// switches among the options came in. The pictures start at the first frame after the
-    /// click's update and come every 5 ms: the scroll to Advanced's first step drew the section
-    /// 14.5 points up in that frame (+25.5 points of scroll, +11 of push), which pictures 30 ms
-    /// apart missed unless other tests' work on the main thread shifted them.
+    /// Pictures every 5 ms from the click's first frame, as a jump lasts a single frame.
     @Test func openingAdvancedAtThePagesEndMovesNothingUp() async throws {
         let (state, folder) = AppState.forTests()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -823,30 +805,74 @@ extension ServerScreenTests {
         let end = try #require(scroll.documentView).frame.height - scroll.contentView.bounds.height + scroll.contentInsets.bottom
         scroll.scroll(by: end - scroll.contentView.bounds.minY)
         pump(0.3)
-        // The Advanced row, by the plain view in its background (`ViewAnchor`, which opening it
-        // scrolls to the top), so that the click doesn't depend on how a Mac draws its chevron.
+        // The view in the Advanced row's background.
         func plainViews(in view: NSView) -> [NSView] {
             view.subviews.flatMap { (type(of: $0) == NSView.self ? [$0] : []) + plainViews(in: $0) }
         }
         let row = try #require(plainViews(in: scroll.documentView!).last { $0.frame.width >= 300 })
         let frame = row.convert(row.bounds, to: nil)
         let point = NSPoint(x: frame.minX + 40, y: frame.midY)
+        let start = scroll.contentView.bounds.minY
         let closed = scroll.documentView!.frame.height
         let change = try await Self.pictures(of: window, every: 0.005) {
             Self.click(point, in: window)
-            // The click's update.
             pump(0)
         }
         let before = try #require(Self.redTop(change.before, of: window))
         let tops = change.drawn.map { Self.redTop($0.picture, of: window) }
-        #expect(scroll.documentView!.frame.height > closed + 300, "Advanced opened")
+        let growth = scroll.documentView!.frame.height - closed
+        let groups = LaunchOptions.groups(for: .unknown, settings: state.options).count
+        #expect(groups == 6)
+        #expect(abs(growth - CGFloat(groups) * (Grouped.line + 2 * Grouped.rowPadding + 1)) <= 2,
+                "Advanced should reveal only the group headings, grew by \(growth) points")
+        #expect(scroll.contentView.bounds.minY == start, "the headings fit without scrolling")
         #expect(tops.allSatisfy { ($0 ?? .infinity) >= before - 1 }, "the section under the disclosure, at \(before), was drawn at \(tops)")
     }
 
-    /// Closing Advanced before its options have unfolded ends the scroll to them within the time
-    /// an unfolding takes, though the scroll never reaches the options' laid-out place: a display
-    /// link left running would call it each frame for as long as the page showed. With Reduce
-    /// Motion the options open at once, and the link ends within that time too.
+    @Test func openingAdvancedScrollsOnlyAsFarAsNeeded() async throws {
+        let (state, folder) = AppState.forTests()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let row = ScrollTarget()
+        let window = await Snapshot.window(GroupedPage(column: 640) { LaunchOptionsSample(row: row) }.environment(state),
+                                           size: ServerPictures.size, appearance: .aqua)
+        defer { window.orderOut(nil) }
+        let scroll = try #require(window.contentView?.pageScroll)
+        let anchor = try #require(row.view)
+        let document = try #require(scroll.documentView)
+        let clip = scroll.contentView
+        let visible = clip.bounds.height - scroll.contentInsets.bottom
+        let last = anchor.convert(anchor.bounds, to: document).maxY + Grouped.rowPadding
+        let closed = document.frame.height
+        func click() {
+            let frame = anchor.convert(anchor.bounds, to: nil)
+            Self.click(NSPoint(x: frame.minX + 40, y: frame.midY), in: window)
+            pump(0)
+        }
+        let start = last + Grouped.line * 2 - visible
+        scroll.scroll(by: start - clip.bounds.minY)
+        pump(0.1)
+        click()
+        pump(Motion.settleSpring.settlingDuration * 2)
+        let growth = document.frame.height - closed
+        #expect(growth > Grouped.line * 2)
+        #expect(abs(clip.bounds.maxY - scroll.contentInsets.bottom - last - growth) <= 1)
+        let opened = clip.bounds.minY
+        #expect(opened > start)
+        click()
+        pump(Motion.settleSpring.settlingDuration * 2)
+        #expect(clip.bounds.minY == opened)
+
+        scroll.scroll(by: start - clip.bounds.minY)
+        pump(0.1)
+        click()
+        scroll.scroll(by: Grouped.line)
+        let manual = clip.bounds.minY
+        pump(Motion.settleSpring.settlingDuration * 2)
+        #expect(clip.bounds.minY == manual)
+        #expect(row.link == nil)
+    }
+
+    /// A display link left running would call the scroll each frame for as long as the page shows.
     @Test func closingAdvancedWhileItUnfoldsEndsTheScroll() async throws {
         let (state, folder) = AppState.forTests()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -855,23 +881,24 @@ extension ServerScreenTests {
                                            size: ServerPictures.size, appearance: .aqua)
         defer { window.orderOut(nil) }
         pump(0.3)
-        // The page at its end, where the Advanced row shows however many options are above it.
+        // Only a few rows of room, so that the scroll starts.
         let scroll = try #require(window.contentView?.pageScroll)
-        let end = try #require(scroll.documentView).frame.height - scroll.contentView.bounds.height + scroll.contentInsets.bottom
-        scroll.scroll(by: end - scroll.contentView.bounds.minY)
-        pump(0.3)
         let anchor = try #require(row.view)
-        let frame = anchor.convert(anchor.bounds, to: nil)
-        let point = NSPoint(x: frame.minX + 40, y: frame.midY)
-        Self.click(point, in: window)
+        let frame = anchor.convert(anchor.bounds, to: scroll.documentView)
+        scroll.scroll(by: frame.maxY + 2 * Grouped.line + scroll.contentInsets.bottom - scroll.contentView.bounds.maxY)
+        pump(0.1)
+        func click() {
+            let frame = anchor.convert(anchor.bounds, to: nil)
+            Self.click(NSPoint(x: frame.minX + 40, y: frame.midY), in: window)
+        }
+        click()
         pump(0.05)
         #expect(row.link != nil || Motion.reduced, "opening Advanced started no scroll")
-        Self.click(point, in: window)
+        click()
         pump(Motion.settleSpring.settlingDuration)
         #expect(row.link == nil, "the scroll still ran after Advanced closed")
     }
 
-    /// A click at `point`, in `window`'s coordinates.
     static func click(_ point: NSPoint, in window: NSWindow) {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -880,8 +907,6 @@ extension ServerScreenTests {
     }
 }
 
-/// A grouped page whose first section grows as a test says, and under it a row with a button that
-/// is enabled as it grows, as the suggestions' Download buttons are as a first download ends.
 @MainActor @Observable final class ButtonSample {
     var grown = false
 }
@@ -905,9 +930,6 @@ private struct ButtonSampleSections: View {
 }
 
 extension ServerScreenTests {
-    /// A labeled control moves with its row as one: as the row moves down, the button's title
-    /// stays on its bezel and in line with the row's label. The suggestions' Download buttons drew
-    /// their titles some 20 points under their bezels as the first download's end moved them.
     @Test func aLabeledButtonMovesWithItsRowAsOne() async throws {
         let sample = ButtonSample()
         let (state, folder) = AppState.forTests()
@@ -916,8 +938,7 @@ extension ServerScreenTests {
                                            size: ServerPictures.size, appearance: .aqua)
         defer { window.orderOut(nil) }
         pump(0.3)
-        /// The middle, in points from the window's top, of the dark pixels from `left` to `right`
-        /// points in, in the page's part.
+        /// The middle, in points from the window's top, of the dark pixels between `left` and `right`.
         func middle(_ picture: NSBitmapImageRep, _ left: CGFloat, _ right: CGFloat) -> CGFloat? {
             let rows = Self.page(picture, of: window, left: left, right: right), bytes = picture.bitsPerPixel / 8
             let dark = rows.indices.filter { y in
@@ -929,27 +950,23 @@ extension ServerScreenTests {
             return CGFloat(first + last) / 2 / (CGFloat(picture.pixelsHigh) / window.frame.height)
         }
         let change = try await Self.pictures(of: window) { sample.grown = true }
-        // The row's label, at the column's start, and the button's title, at its end.
         func apart(_ picture: NSBitmapImageRep) -> CGFloat? {
             guard let label = middle(picture, 110, 300), let title = middle(picture, 560, 730) else { return nil }
             return title - label
         }
         let settled = try #require(apart(change.after))
-        // A frame that still draws the button's title dimmed, as it was disabled, has no dark title.
+        // A frame with the title still dimmed has no dark pixels.
         let drawn = change.drawn.compactMap { apart($0.picture) }
         #expect(drawn.count >= change.drawn.count / 2 && drawn.allSatisfy { abs($0 - settled) <= 2 },
                 "the button's title was \(drawn) points under the row's label, \(settled) once still")
     }
 }
 
-/// The Server screen drawn to `server-*.png` in `SPLASH_APP_SNAPSHOTS`, light and dark, for people
-/// to review its look with the models of a Mac that has a few: at its top, and scrolled so that its
-/// first rows would be where the toolbar is.
+/// The Server screen drawn to `server-*.png` in `SPLASH_APP_SNAPSHOTS`, for people to review.
 @MainActor
 @Suite(.serialized, .enabled(if: Snapshot.directory != nil))
 struct ServerPictures {
-    /// About the window's least size, at which the column the screen's cards are in reaches under
-    /// the toolbar's controls at its start.
+    /// About the window's least size, at which the cards reach under the toolbar's controls.
     static let size = CGSize(width: 820, height: 620)
 
     @Test func atItsTopAndScrolled() async throws {
@@ -963,12 +980,25 @@ struct ServerPictures {
             try? await Task.sleep(for: .seconds(0.3))
         }
     }
+
+    @Test func aLoopedModelsOptions() async throws {
+        let fake = try FakeRuntime("splash-server-loop", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let qwen4 = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+        try fake.install(qwen4, family: "Qwen4-35B-A3B", bytes: Format.gigabytes(24))
+        let state = try await ServerScreenTests.launchedWithModels(
+            fake, families: #"{"Qwen4-35B-A3B": {"unusable": []}, "Qwen3.8-27B": {"unusable": ["--loop-adapter"]}, "Qwen3.6-35B-A3B": {"unusable": ["--loop-adapter"]}, "Flint": {"unusable": ["--loop-adapter"]}}"#)
+        defer { state.quit() }
+        state.selection = qwen4
+        state.options["--loop-adapter"] = "\(LaunchOption.loopedQwen4):mlx/default_t2"
+        await Snapshot.save("server-loop", size: CGSize(width: 1120, height: 1100), ServerView(advanced: true).environment(state))
+        state.selection = "mlx-community/Qwen3.8-27B-4bit"
+        await Snapshot.save("server-no-loop", size: CGSize(width: 1120, height: 1100), ServerView(advanced: true).environment(state))
+    }
 }
 
-/// A switch of models on the Server screen drawn to `switch-*.png` in `SPLASH_APP_SNAPSHOTS`,
-/// light and dark, for people to review its motion: each change of it, the pick, the stop, the
-/// start, the warm-up and ready, at 0, 25, 50, 75 and 100% of `settle`, and at twice that, once a
-/// section that comes has faded in.
+/// A switch of models drawn to `switch-*.png` in `SPLASH_APP_SNAPSHOTS`, at 0 to 100% and 200% of
+/// `settle`, for people to review.
 @MainActor
 @Suite(.serialized, .enabled(if: Snapshot.directory != nil))
 struct ServerSwitchPictures {
@@ -997,7 +1027,7 @@ struct ServerSwitchPictures {
                         .write(to: directory.appending(path: "switch-\(name)-\(percent)-\(suffix).png"))
                 }
             }
-            /// Waits for `condition`, letting the app's own work on the main actor run meanwhile.
+            /// Lets the app's own work on the main actor run meanwhile.
             func until(_ condition: () -> Bool) async {
                 while !condition() {
                     pump(0.002)

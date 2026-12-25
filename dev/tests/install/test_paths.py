@@ -1,7 +1,5 @@
-"""install/paths.py: where a source checkout and a packaged install keep their
-data, the directory SPLASH_DATA_DIR names for the models and the key of both,
-and the runtime directory of the servers' locks, which it never moves, as a
-program started in a given environment reads them."""
+"""install/paths.py: where a source checkout and a packaged install keep their data,
+with SPLASH_DATA_DIR and without."""
 
 import json
 import os
@@ -19,7 +17,7 @@ READ = (
     "sys.path.insert(0, sys.argv[1])\n"
     "from install import paths\n"
     "print(json.dumps({name: str(getattr(paths, name))"
-    " for name in ('DATA', 'MODELS', 'RUNTIME')}))\n"
+    " for name in ('DATA', 'MODELS', 'RUNTIME', 'PIN_OWNERS')}))\n"
 )
 
 
@@ -43,9 +41,8 @@ class PathsTests(unittest.TestCase):
         return tree
 
     def run_paths(self, packaged, data_dir=None):
-        """paths.py as a program reads it whose HOME is the test's and whose
-        SPLASH_DATA_DIR is `data_dir`, None leaving it out: none of this
-        account's data, and none of the variable the tests run with."""
+        """paths.py as a program with the test's HOME reads it, SPLASH_DATA_DIR being
+        `data_dir`, unset for None."""
         environment = {"HOME": str(self.home)}
         if data_dir is not None:
             environment["SPLASH_DATA_DIR"] = data_dir
@@ -73,6 +70,7 @@ class PathsTests(unittest.TestCase):
                         "DATA": support,
                         "MODELS": tree / "install/models",
                         "RUNTIME": tree / "build/runtime",
+                        "PIN_OWNERS": support / "pin-owners",
                     },
                 )
 
@@ -86,16 +84,18 @@ class PathsTests(unittest.TestCase):
                         "DATA": support,
                         "MODELS": support / "models",
                         "RUNTIME": support / "runtime",
+                        "PIN_OWNERS": support / "pin-owners",
                     },
                 )
 
     def test_splash_data_dir_holds_the_models_and_key_not_the_runtime(self):
-        # The servers' locks and serve records stay where they are without
-        # it: every server, an upgrade and a build see them all.
+        # Every server, an upgrade and a build must see the same locks and serve
+        # records.
         nobody = Path(pwd.getpwnam("nobody").pw_dir)
+        support = self.home / "Library/Application Support/Splash"
         runtime = {
             False: self.tree(packaged=False) / "build/runtime",
-            True: self.home / "Library/Application Support/Splash/runtime",
+            True: support / "runtime",
         }
         for data_dir, named in (
             (str(self.root / "data"), self.root / "data"),
@@ -111,6 +111,7 @@ class PathsTests(unittest.TestCase):
                             "DATA": named,
                             "MODELS": named / "models",
                             "RUNTIME": runtime[packaged],
+                            "PIN_OWNERS": support / "pin-owners",
                         },
                     )
 

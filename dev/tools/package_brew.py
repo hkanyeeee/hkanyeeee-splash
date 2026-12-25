@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from functools import partial
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -18,14 +19,16 @@ sys.path.insert(0, str(ROOT))
 from dev.tools import package  # noqa: E402
 
 
-def brew(*args, capture=False, **kwargs):
+def run_brew(config_home, *args, capture=False, **kwargs):
     return subprocess.run(
         ["brew", *map(str, args)],
         check=True,
         text=True,
         stdout=subprocess.PIPE if capture else None,
+        umask=0o022,  # The bottle keeps the modes brew unpacks, for every account.
         env={
             **os.environ,
+            "XDG_CONFIG_HOME": config_home,
             "HOMEBREW_NO_AUTO_UPDATE": "1",
             "HOMEBREW_NO_INSTALL_CLEANUP": "1",
         },
@@ -33,8 +36,8 @@ def brew(*args, capture=False, **kwargs):
     ).stdout
 
 
-def seed_cache(formula, artifact, option):
-    # Keep published URLs intact; Homebrew still verifies the cached checksum.
+def seed_cache(brew, formula, artifact, option):
+    # Homebrew still verifies the cached file's checksum.
     cache = Path(brew("--cache", option, formula, capture=True).strip())
     cache.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(artifact, cache)
@@ -46,7 +49,6 @@ def main(argv=None):
     release.add_argument("--version", required=True)
     release.add_argument("--dist", type=Path, default=ROOT / "dist")
     actions = parser.add_subparsers(dest="action", required=True)
-    # Only a build reads the runtime archive, whose name holds the macOS minimum.
     build = actions.add_parser("build", parents=[release])
     build.add_argument("--macos-min", required=True, help="minimum macOS, e.g. 26.4")
     actions.add_parser("check", parents=[release])
@@ -55,6 +57,12 @@ def main(argv=None):
     formula_file = dist / "splash.rb"
     if not formula_file.is_file():
         parser.error(f"missing {formula_file}; run make package first")
+    # Keep the temporary formula's trust entry out of the user's configuration.
+    with tempfile.TemporaryDirectory(prefix="splash-brew-") as config_home:
+        run(parser, args, dist, formula_file, partial(run_brew, config_home))
+
+
+def run(parser, args, dist, formula_file, brew):
     cellar = Path(brew("--cellar", capture=True).strip())
     prefix = Path(brew("--prefix", capture=True).strip())
     if (cellar / "splash").exists() or os.path.lexists(prefix / "bin/splash"):
@@ -70,6 +78,8 @@ def main(argv=None):
             Path(brew("--repository", tap, capture=True).strip()) / "Formula/splash.rb"
         )
         shutil.copyfile(formula_file, tap_formula)
+        if "trust" in brew("commands", "--quiet", capture=True).split():
+            brew("trust", "--formula", name)
         info = json.loads(brew("info", "--json=v2", name, capture=True))["formulae"][0]
         if info["versions"]["stable"] != args.version:
             parser.error("formula version does not match --version")
@@ -78,7 +88,7 @@ def main(argv=None):
             archive = (
                 dist / f"{package.archive_name(args.version, args.macos_min)}.tar.gz"
             )
-            seed_cache(name, archive, "--build-from-source")
+            seed_cache(brew, name, archive, "--build-from-source")
             brew("install", "--build-bottle", name)
             brew("test", name)
             root_url = info["urls"]["stable"]["url"].rsplit("/", 1)[0]
@@ -112,12 +122,11 @@ def main(argv=None):
             bottles = info.get("bottle", {}).get("stable", {}).get("files", {})
             if not bottles:
                 parser.error("formula has no bottle; run make package-bottle first")
-            # Cache each supplied platform so Homebrew can choose normally,
-            # including an older compatible bottle on a newer macOS release.
+            # Homebrew may pick an older compatible bottle on a newer macOS.
             for tag, details in bottles.items():
                 artifact = dist / unquote(Path(urlsplit(details["url"]).path).name)
                 if artifact.is_file():
-                    seed_cache(name, artifact, f"--bottle-tag={tag}")
+                    seed_cache(brew, name, artifact, f"--bottle-tag={tag}")
             selected = Path(
                 brew("--cache", "--force-bottle", name, capture=True).strip()
             )
@@ -130,8 +139,7 @@ def main(argv=None):
             receipt = json.loads((installed / "INSTALL_RECEIPT.json").read_text())
             if not receipt.get("poured_from_bottle"):
                 raise RuntimeError("Homebrew fell back to a source installation")
-            # brew test sets up a developer build environment. Validate the
-            # user's entry point directly so this check needs no toolchain.
+            # Not `brew test`, which needs a toolchain.
             help_text = subprocess.check_output(
                 [prefix / "bin/splash", "--help"], text=True
             )
@@ -141,7 +149,6 @@ def main(argv=None):
                 "Package check passed: Homebrew poured the bottle and the bundled launcher works."
             )
     finally:
-        # The preflight above ensures these can only be our installation.
         try:
             if (cellar / "splash").exists():
                 brew("uninstall", "--formula", name)

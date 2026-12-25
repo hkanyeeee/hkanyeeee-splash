@@ -13,10 +13,17 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 COMPLETIONS = REPO / "install/completions"
+LOCAL_PATH_OPTIONS = (
+    "--model-dir",
+    "--draft-model",
+    "--mmproj",
+    "--lora",
+    "--chat-template-file",
+)
 SUGGESTED = ("suggested/Model-GGUF:UD-Q4_K_M", "suggested/Model-4bit")
 LOCAL = ("community/custom-splash", "community/linked-splash")
 GGUF = ("unsloth/Model-GGUF:Q8_0", "unsloth/Model-GGUF:UD-Q4_K_M")
-UPSTREAM = (*GGUF, "mlx-community/Model-4bit")
+UPSTREAM = (*GGUF, "community/Model-GGUF:Q4--v2", "mlx-community/Model-4bit")
 
 
 def bash_paths():
@@ -138,7 +145,9 @@ class CompletionTests(unittest.TestCase):
         (models / ".selections/0123").symlink_to(selection, target_is_directory=True)
         for invalid in (
             "bad owner/model",
+            "bad--owner/model",
             "community/bad--name",
+            "community/model:bad..variant",
             "community/bad..name",
             "community/model:bad variant",
             "community/model:a:b",
@@ -241,9 +250,8 @@ class CompletionTests(unittest.TestCase):
                 self.assertEqual(self.run_helper(directory, "["), [])
 
     def paths_data_directory(self, value, cwd):
-        """The data directory install/paths.py takes SPLASH_DATA_DIR `value`
-        for, run as the helper runs (this test's HOME, in `cwd`); None where
-        paths.py refuses it."""
+        """What install/paths.py makes of SPLASH_DATA_DIR `value`, run in `cwd`; None
+        where it refuses it."""
         result = subprocess.run(
             [
                 sys.executable,
@@ -263,10 +271,6 @@ class CompletionTests(unittest.TestCase):
         return Path(result.stdout.strip()) if result.returncode == 0 else None
 
     def test_model_helper_lists_the_models_of_the_data_directory(self):
-        # SPLASH_DATA_DIR as install/paths.py reads it, which the expected
-        # listings come from: ~ and ~USER expanded, and only an absolute path.
-        # A value paths.py refuses lists no model, neither one of the working
-        # directory's nor of a directory the shell's own tilde forms name.
         data = self.root / "data"
         working = self.root / "working"
         for root in (data, self.home / "data", working / "data"):
@@ -406,7 +410,7 @@ class CompletionTests(unittest.TestCase):
         (self.root / "local dir").mkdir()
         (self.root / "local dir/target.gguf").touch()
         for shell in bash_paths():
-            for flag in ("--model-dir", "--draft-model", "--mmproj"):
+            for flag in LOCAL_PATH_OPTIONS:
                 # Words as Bash 4 and later split flag= and flag=t.
                 for words in ([flag, "="], [flag, "=", "t"]):
                     with self.subTest(shell=shell, words=words):
@@ -437,7 +441,7 @@ class CompletionTests(unittest.TestCase):
     def test_zsh_completes_local_model_paths_with_spaces(self):
         _, directory = self.layout()
         (self.root / "local target.gguf").touch()
-        for flag in ("--model-dir", "--draft-model", "--mmproj"):
+        for flag in LOCAL_PATH_OPTIONS:
             with self.subTest(flag=flag):
                 result = self.shell_tab(
                     directory / "_splash", f"splash serve {flag} local\\ t"
@@ -451,7 +455,7 @@ class CompletionTests(unittest.TestCase):
         _, directory = self.layout()
         target = self.root / "local target.gguf"
         target.touch()
-        for flag in ("--model-dir", "--draft-model", "--mmproj"):
+        for flag in LOCAL_PATH_OPTIONS:
             with self.subTest(flag=flag):
                 self.assertEqual(
                     self.fish_complete(

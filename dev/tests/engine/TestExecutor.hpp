@@ -50,9 +50,8 @@ public:
   uint64_t residentBytes() const noexcept override { return 0; }
 };
 
-// The buffers of a state a prefill command captures (Executor::reserveState):
-// the command seals them into the state, and dropped unsealed they return to
-// the model's pool.
+// The buffers of a state a prefill command captures: the command seals them into the state, or dropped they return to
+// the pool.
 class Reservation final : public StateReservation {
 public:
   explicit Reservation(std::shared_ptr<uint64_t> pool) : pool_(std::move(pool)) {}
@@ -70,6 +69,8 @@ private:
 struct OffloadControl {
   bool ready = false;
   bool released = false;
+  // Without it a state writes in place alone, as while claims keep the staging buffer from growing back.
+  bool staging = true;
 };
 
 // A state write in flight; its disk copy is a DiskState.
@@ -87,9 +88,8 @@ private:
   std::shared_ptr<const CompositeState> disk_ = std::make_shared<DiskState>();
 };
 
-// With a pool, it is a captured state whose buffers return to the model's
-// pool once the cache lets go of them, like State's. A persistent tier also
-// writes its copy while it stays in RAM (persist).
+// With a pool its buffers return to it once the cache lets go. A persistent tier also writes its copy while it stays in
+// RAM (persist).
 class OffloadState final : public CompositeState {
 public:
   explicit OffloadState(std::shared_ptr<OffloadControl> control,
@@ -102,7 +102,8 @@ public:
   }
   uint64_t bytes() const noexcept override { return 64; }
   bool writable() const noexcept override { return true; }
-  bool canOffload() const noexcept override { return true; }
+  bool canOffload() const noexcept override { return control_->staging; }
+  bool canPersist() const noexcept override { return true; }
   std::unique_ptr<StateOffload> offload(std::function<void()>) const override {
     return std::make_unique<OffloadTicket>(control_);
   }
@@ -114,10 +115,8 @@ private:
   std::shared_ptr<uint64_t> pool_;
 };
 
-// A captured state whose copy a persistent tier writes while it stays in
-// RAM (persist), and a reclaim writes as it leaves RAM through a staging
-// copy (offload), as the model's states are written; the copy is a
-// DiskState.
+// A captured state whose copy, a DiskState, a persistent tier writes while it stays in RAM (persist), and a reclaim as
+// it leaves (offload).
 class KeptState final : public CompositeState {
 public:
   explicit KeptState(std::shared_ptr<OffloadControl> control) : control_(std::move(control)) {}
@@ -208,13 +207,22 @@ private:
   std::vector<ModelStepResult> results_;
 };
 
-// A model that runs no kernels, behaving as model::Runtime does where the
-// engine, loop and transport tests rely on it: lanes, captured states in
-// their reserved buffers, constrained lanes' masks (the verify mask inside
-// the command, MaskOverlapTicket), score logits, and no decode of a lane
-// left only its emitted anchor. Its other members are the tests' knobs and
-// records.
+// A model that runs no kernels, behaving as model::Runtime does where the engine, loop and transport tests rely on it.
+// Its other members are the tests' knobs and records.
 class Executor final : public model::Model {
+  // The engine activates no request without the pixels of each image past the prefix it restores, in span order.
+  void requirePixels(const ModelRequest &request) {
+    uint64_t held = 0;
+    for (const ImageSpan &span : request.images) {
+      if (span.pixelsOmitted && span.end() > request.restoredTokens)
+        throw std::logic_error("an image without its pixels lies past the restored prefix");
+      held += span.carriedPixelBytes(splash::ops::kImagePatchPixels);
+    }
+    if (held != request.imagePixels.size())
+      throw std::logic_error("a request's pixels are not its images'");
+    lastImagePixels.assign(request.imagePixels.begin(), request.imagePixels.end());
+  }
+
 public:
   explicit Executor(
       uint32_t maximumLanes = model::ExecutionLimits::defaultLanes)
@@ -226,6 +234,7 @@ public:
   }
 
   StateAdmission begin(const ModelRequest &request) override {
+    requirePixels(request);
     ++beginAttempts;
     lastBeginId = request.id;
     lastRestoredTokens = request.restoredTokens;
@@ -233,6 +242,8 @@ public:
     beganFlags[request.id] = request.flags;
     beganSampling[request.id] = request.sampling;
     outputLimits[request.id] = request.maxNewTokens;
+    if (visionUnreadable && !request.images.empty())
+      return {{}, StateFailure::VisionUnreadable};
     if (beginGrowthBlocked && beginGrowthBlocked())
       return {{}, StateFailure::MemoryPressure, beginAllocationFailure};
     if (deniedBegins) {
@@ -262,6 +273,8 @@ public:
     return {{}, StateFailure::ConcurrencyLimit};
   }
   void suspend(uint64_t id) override {
+    if (id == borrower)
+      borrower = 0;
     Request &entry = requests.at(id);
     if (!entry.resident)
       throw std::logic_error("request is already suspended");
@@ -279,11 +292,14 @@ public:
       *kvGrowthBlocked = false;
   }
   StateAdmission resume(const ModelRequest &request) override {
+    requirePixels(request);
     ++resumeAttempts;
     lastRestoredTokens = request.restoredTokens;
     outputLimits[request.id] = request.maxNewTokens;
     if (resumeDenied)
       return {{}, StateFailure::MemoryPressure, metal::AllocationFailure::HostPressure};
+    if (resumeGrowthBlocked && resumeGrowthBlocked())
+      return {{}, StateFailure::MemoryPressure, metal::AllocationFailure::EngineBudget};
     const uint64_t id = request.id;
     Request &entry = requests.at(id);
     for (uint32_t lane = 0; lane < maximumLanes; ++lane) {
@@ -326,6 +342,7 @@ public:
   void setDraftContextPlan(uint64_t id, DraftContextPlan plan) override {
     plans[id] = std::move(plan);
   }
+  model::PromptReads *promptReads() const noexcept override { return reads; }
   std::vector<ModelStepResult> prefill(const BatchPlan &,
                                        std::span<const ModelBatchItem> items) {
     prefillWidths.push_back(static_cast<uint32_t>(items.size()));
@@ -373,9 +390,9 @@ public:
         captures.push_back({item.requestId, capture.tokens, end});
         captured.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
       }
-      // The step that completes the prompt selects its first token; a replay
-      // never does again. A constrained prompt's end waits for the first
-      // mask instead, and a score request's returns its option logits.
+      borrower = 0;
+      // The step that completes the prompt selects its first token, a replay's never again; a constrained prompt waits
+      // for its mask, a score request returns its option logits.
       const bool last = !state.replaying &&
                         state.position == prompts.at(item.requestId).size();
       const bool awaitsMask = state.constrained && last;
@@ -416,9 +433,7 @@ public:
     std::vector<ModelStepResult> result;
     for (const auto &item : items) {
       requireRows(item, item.logicalPosition);
-      // The production runtime stores a decode lane's rows, up to its verify
-      // block's most, from the lane's position; the engine must have covered
-      // them with page-table entries.
+      // The engine must have covered a decode lane's rows, up to its verify block's most, with page-table entries.
       if (uint64_t{item.pageTable.size()} * engine::KvCache::pageTokens <
           item.logicalPosition + model::ExecutionLimits::targetVerifyRows) {
         throw std::invalid_argument("page_table_too_short");
@@ -431,10 +446,7 @@ public:
         result.push_back({item.requestId, 0, {}, false, DecodeStage::Regular,
                           0, 0});
       } else {
-        // The fake's step at the last budgeted token stands for the
-        // runtime's emission of that anchor as it selects it, under the
-        // same limit; an anchor selected under a higher limit was not
-        // emitted, and the runtime decodes no lane left only that anchor.
+        // The runtime emits the anchor it selects at the output limit, and decodes no lane left only that anchor.
         if (limit < state.anchorLimit && limit < state.generated + 2)
           throw std::logic_error("terminal anchor was not emitted on selection");
         const auto speculative = speculativeCounts.find(item.requestId);
@@ -461,7 +473,13 @@ public:
           if (capture.tokens > stored)
             continue;
           captures.push_back({item.requestId, capture.tokens, stored});
-          step.capturedStates.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
+          if (dynamic_cast<Borrowed *>(capture.reservation.get())) {
+            staged = capture.tokens;
+          } else {
+            if (item.requestId == borrower)
+              borrower = 0;
+            step.capturedStates.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
+          }
         }
         if (speculative != speculativeCounts.end()) {
           step.draftedTokens = speculative->second.first;
@@ -475,10 +493,8 @@ public:
     }
     return result;
   }
-  // What the runtime's GPU page tables rely on: a revision names one page
-  // list, starts at one and only moves forward, and the list at the next
-  // revision keeps the pages below its first changed one. The cache starts
-  // a request's revisions again once the engine suspends or ends it.
+  // A revision names one page list, starts at one and only moves forward, and the next keeps the pages below its first
+  // changed one.
   void checkPageTables(std::span<const ModelBatchItem> items) {
     for (const ModelBatchItem &item : items) {
       if (!item.pageTableRevision)
@@ -508,10 +524,8 @@ public:
     // runs no other.
     if (const auto broken = model::commandViolation(commandLimits(), plan, items))
       throw std::invalid_argument(std::string(*broken));
-    // A lane reads the K/V only a copy holds through memory reserved for it
-    // before its command, as the production runtime's readers require: a
-    // decoding lane's floor of the hot block cache, a prefill's staging of
-    // the pages its command reads.
+    // A lane reads K/V that only a copy holds through memory reserved before its command: a decoding lane's floor, or a
+    // prefill's staging.
     for (const ModelBatchItem &item : items) {
       if (!item.pageSources || !item.pageSources->indexPages())
         continue;
@@ -529,10 +543,7 @@ public:
     const auto constrained = [&](const ModelBatchItem &item) { return requests.at(item.requestId).constrained; };
     if (plan.kind == WorkKind::Decode && plan.decodeStage == DecodeStage::Regular &&
         std::ranges::any_of(items, constrained)) {
-      // A cycle with a constrained lane after its first token waits for that
-      // lane's mask inside the ticket, as the production constrained ticket
-      // does, and its other lanes decode as they do in a command of their
-      // own.
+      // A cycle with a constrained lane past its first token waits for that lane's mask inside the ticket.
       if (std::ranges::count_if(items, constrained) > 1)
         throw std::logic_error("the test model takes the verify mask of one lane per command");
       overlap = std::make_shared<MaskOverlapState>();
@@ -570,24 +581,46 @@ public:
       submitObserver();
     return ticket;
   }
-  // A command holds groupRows rows in up to `passes` passes over as many
-  // layers, the rows of one lane at most past a chunk, and streams the
-  // history of one lane at most; it runs `lanes` lanes.
+  // A command holds groupRows rows in up to `passes` passes, and streams the history of one lane at most.
   model::CommandLimits commandLimits() const noexcept override {
     return {.commandRows = groupRows,
             .layers = passes,
-            .maximumPasses = passes,
-            .lanesPastChunk = 1,
+            .minimumUnitRows = splitRows ? splitRows : 1u,
             .lanes = lanes,
             .indexPageLanes = 1,
             .streamsWeights = streamedExperts};
   }
   bool capturesInDecode() const noexcept override { return decodeStateCaptures; }
+  bool lendPrefill = false;
+  struct Borrowed final : StateReservation {};
+  uint64_t borrower = 0;
+  uint32_t staged = 0;
+  std::shared_ptr<StateReservation> borrowReply(uint64_t id) override {
+    if (!lendPrefill || laneFootprintBytes < State().bytes())
+      return {};
+    if (borrower != id)
+      staged = 0;
+    borrower = id;
+    return std::make_shared<Borrowed>();
+  }
+  uint32_t stagedReply(uint64_t id) const noexcept override { return id == borrower ? staged : 0; }
+  std::shared_ptr<const CompositeState> finishReply(uint64_t id) override {
+    if (!stagedReply(id))
+      return {};
+    auto &entry = requests.at(id);
+    releaseLane(id);
+    entry.resident = false;
+    borrower = 0;
+    const uint64_t cost = State().bytes();
+    if (pooledLaneBytes < cost)
+      return {};
+    pooledLaneBytes -= cost;
+    static_cast<void>(giveBackStates(cost));
+    return restoredCopy();
+  }
   // With timing, the profile's work (TimedWork); otherwise the default.
-  model::CommandWork prefillWork(std::span<const model::PrefillLane> lanes, uint32_t first,
-                                 uint32_t passesLeft) const override {
-    return timing ? timing->prefillWork(lanes, first, passesLeft)
-                  : model::Model::prefillWork(lanes, first, passesLeft);
+  model::CommandWork prefillWork(std::span<const model::PrefillLane> lanes) const override {
+    return timing ? timing->prefillWork(lanes) : model::Model::prefillWork(lanes);
   }
   std::span<model::ElasticPool *const> pools() noexcept override {
     pools_[0] = experts;
@@ -599,9 +632,7 @@ public:
     const uint32_t held = staged == historyStaging.end() ? 0 : staged->second;
     return pages > held ? uint64_t{pages - held} * stagingPageBytes : 0;
   }
-  // Each lane's floor is spilledReadFloorBytes, linear where the real cache
-  // rounds to whole extents (model::KvBlockCache::lanesShortfallBytes); the
-  // lanes waiting for theirs count no stale extents, which a Start may take.
+  // Linear where the real cache rounds to whole extents (model::KvBlockCache::lanesShortfallBytes).
   uint64_t hotFloorBytes(uint32_t lanes) const override { return uint64_t{lanes} * spilledReadFloorBytes; }
   uint64_t hotFloorShortfall(std::span<const uint64_t> ids) const override {
     return static_cast<uint64_t>(std::ranges::count_if(ids, [&](uint64_t id) { return !spilledReadFloors.contains(id); })) *
@@ -624,9 +655,8 @@ public:
     if (const std::function<void()> completion = std::exchange(timedCompletion_, {}))
       completion();
   }
-  // A state's buffers for a resident lane's page boundary, or nullptr with the
-  // cause: refused for the next `deniedReservations` calls, at
-  // `denyReservationAt`, and while `reservationRoom` reports no memory.
+  // A state's buffers, or nullptr with the cause: for the next `deniedReservations` calls, at `denyReservationAt`, and
+  // while `reservationRoom` reports none.
   std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens,
                                                  metal::AllocationFailure &refusal) override {
     if (!requests.at(id).resident || !tokens || tokens % engine::KvCache::pageTokens)
@@ -653,9 +683,7 @@ public:
     ++reservations;
     return std::make_shared<Reservation>(evictedStateBytes);
   }
-  // The production model copies the lane's state at its position into
-  // buffers it takes as reserveState() does; so does the fake, refusing as
-  // reserveState() refuses.
+  // A copy of the lane's state at its position, refused as reserveState() refuses.
   std::shared_ptr<const CompositeState> snapshot(uint64_t id) override {
     metal::AllocationFailure refusal;
     const std::shared_ptr<StateReservation> buffers =
@@ -665,9 +693,7 @@ public:
     ++snapshots;
     return seal(static_cast<Reservation &>(*buffers));
   }
-  // Without a cache slot the production model writes the lane's state to
-  // the disk tier; the fake has one when `stateTier` is set, with quota for
-  // every state.
+  // The model writes a lane's state to the disk tier where it has no cache slot; the fake where `stateTier` is set.
   bool canSnapshotToDisk() const noexcept override { return stateTier != nullptr; }
   std::unique_ptr<StateOffload> snapshotToDisk(uint64_t, std::function<void()>) override {
     ++diskSnapshots;
@@ -680,15 +706,16 @@ public:
   uint64_t startStateBytes() const noexcept override { return memory ? laneTake().allocated : 0; }
   // What a start with images builds for them (Model::imageStartBytes).
   uint64_t imageBytes = 0;
+  // Whether a start with images finds the vision tower unreadable.
+  bool visionUnreadable = false;
   uint64_t imageStartBytes(const ModelRequest &request) const override {
-    return request.images.empty() ? 0 : imageBytes;
+    for (const auto &span : request.images)
+      if (span.end() > request.restoredTokens)
+        return imageBytes;
+    return 0;
   }
-  // The production model's pool releases the buffers beyond a lane's with
-  // keepLane, else all of them (QwenStateStorage::idleBytes); the fake's are
-  // those of the states the cache let go of and of `evictedStates` more (none
-  // under KeptState), of the pool a start leaves with `afterStart`, less what
-  // refills a lane's footprint with keepLane, else with the footprint pooled.
-  // Nothing without `memory`.
+  // What the pool would release: the buffers beyond a lane's with keepLane, else all; `evictedStates` states' more, or
+  // those of the pool a start leaves (`afterStart`).
   uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept override {
     if (!memory)
       return 0;
@@ -701,11 +728,14 @@ public:
     const uint64_t refill = std::min(returned, laneFootprintBytes - std::min(laneFootprintBytes, pooled));
     return reclaimableIdleStateBytes - lane.idle + returned - refill;
   }
-  // A decoding lane's floor of the hot block cache, held until the lane is
-  // suspended or ends, or a prefill's staging of the pages it reads; refused
-  // as refusedSpilledReads, spilledReadsRoom and refusedStaging say.
+  // A decoding lane's floor of the hot block cache, in place of its prompt's staging, or a prefill's staging.
   model::ModelMemoryAdmission reserveSpilledReads(uint64_t id, model::SpilledReadNeed need) override {
     if (need.kind == WorkKind::Decode) {
+      const uint64_t staged = historyStaging.contains(id) ? historyStaging.extract(id).mapped() * stagingPageBytes : 0;
+      if (memory && staged) {
+        memory->release("spilled_reads", staged);
+        spilledReadBytes.at(id) -= staged;
+      }
       if (refusedSpilledReads.contains(id) || (spilledReadsRoom && !spilledReadsRoom(id)))
         return {.allocationFailure = spilledReadsRefusal};
       if (!spilledReadFloors.contains(id)) {
@@ -715,7 +745,7 @@ public:
         staleHotBytes -= stale;
       }
       spilledReadFloors.insert(id);
-      return {.ok = true};
+      return {};
     }
     if (refusedStaging.contains(id))
       return {.allocationFailure = metal::AllocationFailure::EngineBudget};
@@ -726,8 +756,10 @@ public:
         return {.allocationFailure = result.failure};
     uint32_t &staged = historyStaging[id];
     staged = std::max(staged, need.pages);
-    return {.ok = true};
+    return {};
   }
+  uint32_t idleReads = 0;
+  bool readIdle() override { return idleReads && idleReads--; }
   uint64_t releaseIdleBuffer(bool keepLane) noexcept override {
     keptLane = keepLane;
     poolStates(std::exchange(*evictedStateBytes, 0));
@@ -757,6 +789,8 @@ public:
     return std::nullopt;
   }
   void end(uint64_t id) override {
+    if (id == borrower)
+      borrower = 0;
     ++ends;
     if (const auto found = requests.find(id); found != requests.end() && found->second.resident) {
       releaseLane(id);
@@ -773,13 +807,8 @@ public:
   static uint64_t rows(uint32_t block, uint32_t firstToken) {
     return (uint64_t{block} << 32) | firstToken;
   }
-  // With `kv`, a step's page tables name allocated extents only and find
-  // every prompt block before `position`, its base page and each page of its
-  // window unit (unitPages of them) where its window table holds one (absent,
-  // kv::kAbsentPage, before the window); with windowPages, the window's
-  // pages hold every layer (kv::PageForm::Full) and their units, and
-  // windowDigest folds in what the step read there, of the base page and the
-  // window unit's.
+  // With `kv`, page tables name allocated extents only and every prompt block before `position`, with the window units
+  // a window holds; windowDigest folds in what the step read there.
   void requireRows(const ModelBatchItem &item, uint64_t position) {
     if (!kv)
       return;
@@ -837,9 +866,7 @@ public:
     std::vector<uint32_t> scoreTokens;
     // Waits for its first token's mask.
     bool awaitingMask = false;
-    // The tokens its decode steps emitted, and the output limit under which
-    // its anchor was selected: by the step that completed its prompt, its
-    // first mask's or its latest decode step.
+    // The tokens its decode steps emitted, and the output limit under which its anchor was selected.
     uint32_t generated = 0;
     uint32_t anchorLimit = 0;
   };
@@ -850,9 +877,7 @@ public:
     std::vector<uint32_t> pages;
   };
   std::unordered_map<uint64_t, PageTableShadow> pageTables;
-  // The storage whose pages the fake writes and checks: prefill marks the
-  // page of every block it starts, as the production model writes its rows
-  // there, and each later step requires the marks of the blocks before it.
+  // The storage whose pages the fake marks as it writes them, and whose marks each later step requires.
   TestKvStorage *kv = nullptr;
   // A windowed target's window, in pages, and the digest of what each step
   // read in its windows (requireRows).
@@ -868,9 +893,7 @@ public:
   // State reservations granted, and asked for.
   uint32_t reservations = 0;
   uint32_t reservationAttempts = 0;
-  // Each state a step captured: its request, its boundary and the step's
-  // end, past the boundary for one inside the step (a decode cycle's: the
-  // tokens it stores).
+  // Each state a step captured: its request, its boundary and the step's end.
   struct Capture {
     uint64_t requestId = 0;
     uint32_t tokens = 0;
@@ -881,23 +904,22 @@ public:
   uint32_t snapshots = 0;
   uint32_t diskSnapshots = 0;
   std::shared_ptr<OffloadControl> stateTier;
-  // With it, captured states are KeptStates whose copies land when it says
-  // so.
+  // With it, captured states land their copies when it says so.
   std::shared_ptr<OffloadControl> keptTier;
-  // With it, captured states are OffloadStates, written as the cache lets
-  // them leave RAM, their copies landing when it says so.
+  // With it, captured states are written to the SSD tier as the cache lets them leave RAM.
   std::shared_ptr<OffloadControl> offloadTier;
   // Its decode cycles capture states (Model::capturesInDecode), as every
-  // target that folds its state does (QwenTarget::foldsState): all but one
-  // whose commit alone writes its auxiliary state.
+  // target that folds its state does (QwenTarget::foldsState).
   bool decodeStateCaptures = true;
   uint32_t deniedReservations = 0;
   std::optional<uint32_t> denyReservationAt;
   uint32_t beginAttempts = 0;
   // The request of the latest begin(), for hooks that refuse only some.
   uint64_t lastBeginId = 0;
-  // The restored prefix the latest begin() or resume() activated with.
+  // The restored prefix the latest begin() or resume() activated with, and
+  // the image pixels it held.
   uint32_t lastRestoredTokens = 0;
+  std::vector<uint8_t> lastImagePixels;
   // Begins the budget refuses, and resumes the host refuses.
   uint32_t deniedBegins = 0;
   uint32_t suspensions = 0;
@@ -917,17 +939,18 @@ public:
   std::function<bool()> reservationRoom;
   metal::AllocationFailure reservationFailure = metal::AllocationFailure::EngineBudget;
   std::function<bool()> beginGrowthBlocked;
+  // While this says so, a resume is refused memory for the engine's budget,
+  // not by the host.
+  std::function<bool()> resumeGrowthBlocked;
   std::vector<std::vector<uint32_t>> resumedPrompts;
   std::vector<uint32_t> prefillWidths;
+  model::PromptReads *reads = nullptr;
   bool restoredDraft = false;
   metal::AllocationFailure beginAllocationFailure =
       metal::AllocationFailure::EngineBudget;
   uint64_t reclaimableIdleStateBytes = 0;
-  // The pooled buffers a lane starts from, up to laneFootprintBytes (one
-  // lane's state buffers); only a reclaim that does not keep the lane
-  // releases them. The buffers of states the cache let go of (at a reclaim)
-  // and of a lane that leaves (with memory) refill them, and the rest are
-  // idle (reclaimableIdleStateBytes).
+  // The pooled buffers a lane starts from, up to laneFootprintBytes, which only a reclaim that does not keep the lane
+  // releases; more is idle.
   uint64_t pooledLaneBytes = 0;
   uint64_t laneFootprintBytes = 0;
   // The buffers of states the cache has let go of, and of reservations no
@@ -950,9 +973,8 @@ public:
   std::optional<uint32_t> poisonToken;
   // Set when prefill itself ends the request: the value is `finished` (stop).
   std::optional<bool> prefillAnchor;
-  // Whether the step that completes an unconstrained request's prompt reports
-  // its first token (ModelStepResult::firstToken), as the runtime does. It is
-  // 42, which the first decode step's tokens start with.
+  // Whether the step that completes a prompt reports its first token, 42, which the first decode step's tokens start
+  // with.
   bool firstTokens = false;
   std::shared_ptr<std::atomic<bool>> holdDecodeUntil;
   std::shared_ptr<std::atomic<bool>> holdPrefillUntil;
@@ -984,10 +1006,13 @@ public:
   // chunk's, or a prefill group's, as where experts stream.
   uint32_t groupRows = model::ExecutionLimits::prefillTokenBudget;
   // The target's layers, over which a prefill command runs in as many passes
-  // at most (CommandLimits::layers, maximumPasses).
+  // at most (CommandLimits::layers).
   uint32_t passes = 1;
   // Whether its experts stream (CommandLimits::streamsWeights).
   bool streamedExperts = false;
+  // The least rows of a command its Neural Engine FFN split takes, none
+  // without one (CommandLimits::minimumUnitRows).
+  uint32_t splitRows = 0;
   // The tokens a decode step emits.
   uint32_t decodeTokens = 1;
   // The masks the model took.
@@ -1006,25 +1031,20 @@ public:
   // it could not read (ModelStepResult::unreadableKvBlocks).
   std::unordered_map<uint64_t, std::vector<uint64_t>> unreadableBlocks;
 
-  // With `memory`, the model allocates under `admission`: lane and state
-  // buffers as "states" (heldStateBytes), hot block floors
-  // (spilledReadFloorBytes) and staging (stagingPageBytes a page) as
-  // "spilled_reads".
+  // With `memory`, the model allocates under `admission`: lane and state buffers as "states", hot block floors and
+  // staging as "spilled_reads".
   FakeMemory *memory = nullptr;
   metal::AllocationAdmission admission;
   uint64_t spilledReadFloorBytes = 0, stagingPageBytes = 0;
-  // The hot block cache's extents past the floors that no lane reads (a
-  // Spill lane that ended left them): a lane's floor takes them before it
-  // allocates, and no shortfall counts them, as a Start may take them.
+  // The hot block cache's extents that no lane reads: a lane's floor takes them first, and no shortfall counts them.
   uint64_t staleHotBytes = 0;
   uint64_t heldStateBytes = 0;
   std::unordered_map<uint64_t, uint64_t> spilledReadBytes;
   // The expert store as an elastic pool (pools()), whose residency prices
   // the timed commands' reads and which their routing serves.
   FakeElasticPool *experts = nullptr;
-  // With it (time()), the model reports the profile's work and its commands
-  // take the profile's time and sample its work; with a clock too, each
-  // completes once the clock reaches its end (TimedTicket).
+  // With it, commands take the profile's time and sample its work; with a clock too, each completes once the clock
+  // reaches its end.
   std::optional<TimedWork> timing;
   std::function<double()> clock;
   // Runs as each command that takes those times (or commandTimes') is
@@ -1117,9 +1137,7 @@ private:
       spilledReadBytes.erase(found);
     }
   }
-  // A command that completes at once, or with a clock once it reaches its
-  // end, taking the times a test gives it (commandTimes), or its work's time
-  // on the profile.
+  // A command that completes at once or on the clock, taking the test's times or its work's on the profile.
   std::unique_ptr<ModelBatchTicket> timedTicket(std::vector<ModelStepResult> results, const BatchPlan &plan,
                                                 std::span<const ModelBatchItem> items,
                                                 const std::function<void()> &completion) {
@@ -1133,20 +1151,19 @@ private:
     timedCompletion_ = completion;
     return std::make_unique<TimedTicket>(std::move(results), times, clock, *commandEnd_);
   }
-  // A command's time and work on the profile at the experts' residency now: a
-  // decode reads its misses (decodeBytesPerToken a row) of its rows' topK
-  // experts a layer.
+  // A command's time and work on the profile at the experts' residency now.
   CommandTimes timedTimes(const BatchPlan &plan, std::span<const ModelBatchItem> items) {
     const TimingProfile &profile = timing->profile();
     const double share = timing->residentShare();
     CommandTimes times;
     if (plan.kind == WorkKind::Prefill) {
       std::vector<model::PrefillLane> lanes;
-      for (const ModelBatchItem &item : items)
-        lanes.push_back({.position = static_cast<uint32_t>(item.logicalPosition),
-                         .rows = item.tokenCount,
-                         .indexPages = item.pageSources ? item.pageSources->indexPages() : 0});
-      times = timing->times(lanes, plan.layer, plan.passes - plan.pass);
+      uint64_t indexPages = 0;
+      for (const ModelBatchItem &item : items) {
+        lanes.push_back({.position = static_cast<uint32_t>(item.logicalPosition), .rows = item.tokenCount});
+        indexPages += item.pageSources ? item.pageSources->indexPages() : 0;
+      }
+      times = timing->times(lanes, plan.layer, plan.passes - plan.pass, indexPages);
     } else {
       const auto width = static_cast<uint32_t>(items.size());
       const uint32_t rows = width * model::ExecutionLimits::draftQueryRows;
@@ -1199,9 +1216,7 @@ private:
   std::function<void()> timedCompletion_;
 };
 
-// A streamed target whose expert reads are small beside its chunks' work
-// (the M6's Flash-Next with an 85 GB/s SSD), so that every command runs in
-// the most passes the engine tests' model allows.
+// A streamed target whose expert reads are small beside its chunks' work, so that commands run in the most passes.
 inline const TimingProfile &passingTarget() {
   static const TimingProfile profile = [] {
     TimingProfile result = kM6FlashNextQ2;
@@ -1228,13 +1243,12 @@ inline const TimingProfile &heavyHistoryTarget() {
   return profile;
 }
 
-// A dense target whose prefill takes 4 ms a row and nothing else, and whose
-// decode commands take 10 ms: beside a decoding lane a command is cut to the
-// floor of 512 rows, as G holds only 125 of them.
-inline const TimingProfile &fourMillisecondRows() {
+// A dense target of 3 ms a prefill row and 10 ms a decode command: beside a decoding lane G holds 160 rows, so commands
+// are cut to 512.
+inline const TimingProfile &threeMillisecondRows() {
   static const TimingProfile profile{
-      .name = "four-millisecond-rows",
-      .rowMilliseconds = 4.0,
+      .name = "three-millisecond-rows",
+      .rowMilliseconds = 3.0,
       .decodeMilliseconds = {10.0, 10.0, 10.0, 10.0},
   };
   return profile;

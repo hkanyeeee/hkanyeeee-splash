@@ -1,8 +1,5 @@
-// The vision encoder's checks of what it reads, each buffer at its extent and
-// refused one element short: every weight of the tower when the encoder is
-// built, and an image's pixels and embedding rows when it encodes; and the
-// tower's blocks, refused one fewer or one more than its layout names. The
-// test only encodes; every tensor is a view of one unwritten buffer.
+// The vision encoder's checks of what it reads, each buffer at its extent and refused one element short. The test only
+// encodes; every tensor is a view of one unwritten buffer.
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/CommandGraph.hpp"
@@ -10,6 +7,7 @@
 #include "model/Qwen3_8.hpp"
 #include "ops/Vision.hpp"
 
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -57,8 +55,6 @@ void run(metal::MetalBackend &backend) {
     vision.encode(graph, kGrid, image, output);
   };
 
-  // A weight `with` puts in place of its buffer, the last block's for each
-  // block's.
   const auto requireWeightExtent = [&](const metal::MetalBuffer &buffer, uint64_t elements, const std::string &name,
                                        const auto &with) {
     requireExtent(backend, buffer, elements * kBf16Bytes, kBf16Bytes, name,
@@ -106,6 +102,15 @@ void run(metal::MetalBackend &backend) {
   requireAffineExtent(&VisionWeights::mergerUpProjection, merged, merged, "vision merger up projection");
   requireAffineExtent(&VisionWeights::mergerDownProjection, layout.outputHiddenSize, merged,
                       "vision merger down projection");
+  // A positive multiple of four patches, and sizes whose pages do not overflow.
+  for (const uint32_t patches : {0U, 6U})
+    test::rejects([&] { const ops::Vision vision(backend, model, patches); },
+                  "vision scratch must cover a positive multiple of four patches",
+                  "an encoder of " + std::to_string(patches) + " patches was accepted");
+  for (const auto sizes : {std::array<uint64_t, 2>{uint64_t{1} << 63, uint64_t{1} << 63},
+                           std::array<uint64_t, 2>{~uint64_t{0} - 1, 0}})
+    test::rejects([&] { static_cast<void>(ops::ScratchArena::bytes(sizes)); }, "vision scratch byte count overflows",
+                  "an overflowing scratch was sized");
   for (const uint32_t depth : {layout.depth - 1, layout.depth + 1}) {
     VisionWeights changed = model;
     changed.blocks.resize(depth, model.blocks.back());
@@ -122,6 +127,20 @@ void run(metal::MetalBackend &backend) {
                 [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
                   encode(graph, model, pixels, view);
                 });
+
+  // Once a start prepared them, no image creates a pipeline: neither one of the fewest patches nor one of 64 x 64.
+  ops::ImageEncoder::preparePipelines(backend, model);
+  backend.beginServing();
+  for (const ops::ImageGrid grid : {kGrid, ops::ImageGrid{64, 64}}) {
+    const ops::Vision vision(backend, model, static_cast<uint32_t>(grid.patches()));
+    metal::CommandGraph graph;
+    vision.encode(graph, grid, test::sharedBuffer(backend, grid.pixelBytes(layout.patchSize)),
+                  test::sharedBuffer(backend, uint64_t{grid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes));
+    backend.preparePipelines(graph.dispatches());
+  }
+  test::require(!backend.pipelinesCreatedWhileServing(),
+                "an image created " + std::to_string(backend.pipelinesCreatedWhileServing()) +
+                    " pipelines the start did not prepare");
 }
 
 } // namespace

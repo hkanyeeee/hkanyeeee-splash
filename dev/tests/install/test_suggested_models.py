@@ -1,5 +1,4 @@
-"""install/suggested-models.tsv, the models the desktop app offers and shell
-completion completes: its rows' format, and README.md's Models table, which
+"""install/suggested-models.tsv: its rows' format, and README.md's Models table, which
 must list only its IDs."""
 
 import collections
@@ -70,6 +69,18 @@ class SuggestedModelsTests(unittest.TestCase):
         self.assertTrue(models)
         self.assertEqual([model for model in models if model not in suggested], [])
 
+    def test_the_app_suggests_qwen4_as_a_gguf_on_every_mac(self):
+        # The MLX 4-bit one leaves its thinking open more often; its row only names an
+        # installed copy.
+        qwen4 = [row for row in suggested_rows() if row[1] == "Qwen4-35B-A3B"]
+        self.assertTrue(qwen4)
+        for memory in sorted({int(row[2]) for row in qwen4}):
+            with self.subTest(memory=memory):
+                fitting = [row for row in qwen4 if int(row[2]) <= memory]
+                most = max(int(row[2]) for row in fitting)
+                offered = next(row[0] for row in fitting if int(row[2]) == most)
+                self.assertIsNotNone(serve_options.split_model_id(offered)[1])
+
     def test_the_unsupported_model_error_names_each_model_the_readme_lists(self):
         # A user who read a model's name in the README finds it in the
         # engine's refusal of a model it does not serve.
@@ -80,8 +91,16 @@ class SuggestedModelsTests(unittest.TestCase):
                 upstream.check_model("mlx-affine", "none", config)
         supported = str(refused.exception).partition("; supported: ")[2]
         self.assertTrue(supported, refused.exception)
-        names = set(re.findall(r"[^,() ][^,()]*[^,() ]", supported))
-        self.assertEqual([row[0] for row in readme_table() if row[0] not in names], [])
+        # Each name the refusal or a README row gives, such as a family and
+        # its fine-tune in "Qwen3.5-122B-A10B (including Ornith-1.5-122B)".
+        name = re.compile(r"[^,() ][^,()]*[^,() ]")
+        names = set(name.findall(supported))
+        listed = [
+            each
+            for row in readme_table()
+            for each in name.findall(row[0].replace("including ", ""))
+        ]
+        self.assertEqual([each for each in listed if each not in names], [])
 
 
 if __name__ == "__main__":

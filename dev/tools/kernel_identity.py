@@ -1,33 +1,9 @@
 #!/usr/bin/env python3
 """Compare the AIR of kernels in two Metal libraries.
 
-Run as ``python dev/tools/kernel_identity.py BASELINE CANDIDATE [--match
-PATTERN ...]``, each a metallib or a directory whose splash.metallib or
-build/splash.metallib it compares. metal-objdump disassembles each function of
-a library as an LLVM module of its own, which holds no source path or build
-id. Two functions are identical when their modules' text is, but for the
-module's offset in its library, which the disassembly prints before it, and
-the names of the other symbols a module defines, its internal functions and
-their threadgroup and constant variables, and the names a module's types are
-given: the numbers of its lambdas' anonymous classes (%class.anon.N), the
-mangled names of its classes in the type-based alias metadata (!"_ZTS..."),
-and the names of its structs (%struct.X). C++ names the symbols for their
-signatures and numbers the lambdas across the source file, so a template
-value added with its old value renames the symbols, the lambdas and the alias
-names without changing any code; and the library's linker gives each struct
-layout the name of the first module's struct of that layout, so a struct of
-an existing layout added anywhere in the library renames it in every kernel
-(GgufColumnParams renamed GgufDecodeParams, five uint32s, in 1,502 kernels).
-Each is compared in the order it first appears.
-
-By default it compares the kernels the decode path may run: every function
-but those named for prefill (prefill_*, gguf_prefill_*), the vision encoder
-and the other towers' dense operators (vision_*, dense_*, norm_layer) or the
-prefill FFN's Neural Engine split (ane_ffn_*), which leaves the decode,
-verify and draft kernels and the shared ones. --match takes shell
-patterns of the names to compare instead. It prints per function whether it
-is identical, different or in one library only, and exits 1 unless every one
-is identical.
+Other symbols and types compare by their order of appearance, as the linker renumbers
+them when unrelated code changes. Without --match the prefill kernels, the towers' and
+the Neural Engine split's are left out. Exits 1 on any difference.
 """
 
 from __future__ import annotations
@@ -50,20 +26,16 @@ DEFINITION = re.compile(
     re.MULTILINE,
 )
 SYMBOL = re.compile(r"@([-\w$.]+)")
-# The names a module's types are given, which the module's own definitions and
-# metadata spell out: a lambda's anonymous class, a class's mangled name in the
-# type-based alias metadata, and a struct's name, plain or quoted
-# (%"struct.FmtQ2K::Meta").
+# A module's type names, plain or quoted, and the class names in its alias metadata.
+TYPE = r"(?:struct|class|union)\."
 TYPE_NAMES = (
-    (re.compile(r"%class\.anon(?:\.\d+)*"), "%class.anon.defined.{}"),
+    (re.compile(rf'%(?:{TYPE}[-\w$.]+|"{TYPE}[^"]*")'), "%type.defined.{}"),
     (re.compile(r'!"_ZTS[^"]*"'), '!"_ZTS.defined.{}"'),
-    (re.compile(r'%(?:struct\.[-\w$.]+|"struct\.[^"]*")'), "%struct.defined.{}"),
 )
 
 
 def library(path: Path) -> Path:
-    """The metallib a path names: itself, or the splash.metallib of a build
-    directory or of a checkout's build/."""
+    """The metallib a path names: itself, or a build directory's or checkout's."""
     if path.is_file():
         return path
     for metallib in (path / "splash.metallib", path / "build/splash.metallib"):
@@ -73,9 +45,8 @@ def library(path: Path) -> Path:
 
 
 def normalized(name: str, module: str) -> str:
-    """Function `name`'s module with every other symbol it defines, and the
-    names of its anonymous classes, of its classes' alias metadata and of its
-    structs (TYPE_NAMES), renamed for the order in which each first appears."""
+    """`module` with its other symbols and type names, which unrelated code can
+    change, renamed for the order in which each first appears."""
     defined = {
         function or variable for function, variable in DEFINITION.findall(module)
     } - {name}
@@ -113,7 +84,6 @@ def functions(metallib: Path) -> dict[str, str]:
         raise RuntimeError(f"metal-objdump disassembled no function of {metallib}")
     if len(set(names)) != len(names):
         raise RuntimeError(f"{metallib} names a function twice")
-    # Blank lines separate the modules.
     return {
         name: hashlib.sha256(normalized(name, module.strip()).encode()).hexdigest()
         for name, module in zip(names, modules)
@@ -125,7 +95,6 @@ def matches(name: str, patterns) -> bool:
 
 
 def compare(baseline: dict[str, str], candidate: dict[str, str], chosen) -> dict:
-    """The verdict on each function of either library that `chosen` takes."""
     verdicts = {}
     for name in sorted(baseline.keys() | candidate.keys()):
         if not chosen(name):

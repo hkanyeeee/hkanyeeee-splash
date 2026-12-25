@@ -65,7 +65,7 @@ class ChatCompletionTests(HarnessTestCase):
                     "reuse_end": "prefix_end",
                     "reuse_end_tokens": 1,
                 },
-                "completion_tokens_details": {"reasoning_tokens": 3},
+                "completion_tokens_details": {"reasoning_tokens": 1},
             },
         )
         self.assertEqual(response["metrics"]["prefill"], {"tokens": 1})
@@ -198,10 +198,8 @@ class ChatCompletionTests(HarnessTestCase):
         self.assertEqual(response.usage.prompt_tokens_details.cached_tokens, 1)
 
     def test_usage_counts_reasoning_tokens_before_a_call_from_the_reasoning(self):
-        # Where a call may follow, its tag ends the reasoning, and a later
-        # </think> is dropped from the text.
-        # The fake vocabulary's </think> is token 26, and token 5 is a call,
-        # which begins with <tool_call>.
+        # Token 26 is </think>, and token 5 a call and the line break after it, which is
+        # no text.
         harness = self.harness(
             FakeRuntime(Plan([[1], [5], [26], [27]])),
             chat_format=replace(QWEN, think_end_id=26, call_open_id=5),
@@ -222,7 +220,7 @@ class ChatCompletionTests(HarnessTestCase):
             ],
             [("weather", '{"city":"Paris"}')],
         )
-        self.assertEqual(message.content, "\nanswer\n")
+        self.assertEqual(message.content, "answer\n")
         self.assertEqual(response.usage.completion_tokens_details.reasoning_tokens, 1)
 
     def test_stream_options_null_uses_defaults(self):

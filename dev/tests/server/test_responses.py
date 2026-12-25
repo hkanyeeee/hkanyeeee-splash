@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 
 from dev.tests.server_fixtures import (
@@ -13,7 +14,10 @@ from dev.tests.server_fixtures import (
     rich_weather_tool,
 )
 from server import protocol as native_wire
+from server.chat_format import MUSE_GLIMMER
 from server.dialects import responses as responses_dialect
+from server.output import BlockSequencer
+from server.tool_schema import ResponsesTool
 
 
 class ResponsesTests(HarnessTestCase):
@@ -66,7 +70,7 @@ class ResponsesTests(HarnessTestCase):
                     "reuse_end_tokens": 1,
                 },
                 "output_tokens": 3,
-                "output_tokens_details": {"reasoning_tokens": 3},
+                "output_tokens_details": {"reasoning_tokens": 1},
                 "total_tokens": 5,
             },
         )
@@ -432,9 +436,8 @@ class ResponsesTests(HarnessTestCase):
                 if stream
                 else json.loads(payload)
             )
-            # The call the token limit cut is no call in a complete response,
-            # where the empty message stands for the answer; a stream, which
-            # sent its start, ends it incomplete.
+            # The call the token limit cut: none in a complete response, incomplete in a
+            # stream, which sent its start.
             expected_items = [
                 ("reasoning", "completed"),
                 ("function_call", "incomplete") if stream else ("message", "completed"),
@@ -487,7 +490,7 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(events[7].item.status, "completed")
         self.assertEqual(events[-1].response.status, "completed")
         self.assertEqual(
-            events[-1].response.usage.output_tokens_details.reasoning_tokens, 3
+            events[-1].response.usage.output_tokens_details.reasoning_tokens, 1
         )
         self.assertEqual(
             events[-1].response.usage.input_tokens_details.cached_tokens, 1
@@ -757,6 +760,7 @@ class ResponsesTests(HarnessTestCase):
             {"type": "file_search", "vector_store_ids": ["vs_1"]},
             {"type": "code_interpreter", "container": {"type": "auto"}},
             {"type": "image_generation"},
+            {"type": "tool_search"},
             {"type": "mcp", "server_label": "docs", "server_url": "https://x.test"},
         ):
             for stream in (False, True):
@@ -771,8 +775,8 @@ class ResponsesTests(HarnessTestCase):
                     self.assertEqual(error["code"], "invalid_request_error")
                     self.assertEqual(
                         error["message"],
-                        "only function and custom tools are supported, not "
-                        f"{tool['type']!r}: OpenAI's servers run {tool['type']!r} "
+                        "only function, custom and client-run tool_search tools are "
+                        f"supported, not {tool['type']!r}: OpenAI's servers run {tool['type']!r} "
                         "tools, and Splash runs no tool itself; offer it as a "
                         "function tool your client runs, or leave it out",
                     )
@@ -932,7 +936,7 @@ class ResponsesTests(HarnessTestCase):
             tools=tools,
             tool_choice={"type": "function", "namespace": namespace, "name": names[0]},
         )
-        translated, namespaces = responses_dialect.to_chat_body(body, body["input"])
+        translated, named = responses_dialect.to_chat_body(body, body["input"])
         aliases = [f"{namespace}__{name}" for name in names]
         self.assertEqual(
             [tool["function"]["name"] for tool in translated["tools"]], aliases
@@ -942,8 +946,11 @@ class ResponsesTests(HarnessTestCase):
             {"type": "function", "function": {"name": aliases[0]}},
         )
         self.assertEqual(
-            namespaces,
-            {alias: (namespace, name) for alias, name in zip(aliases, names)},
+            named,
+            {
+                alias: ResponsesTool(namespace, name, "function")
+                for alias, name in zip(aliases, names)
+            },
         )
         # The name a call carries follows the tools' name rule.
         tools[0]["tools"][1]["name"] = "a" * 200
@@ -1198,7 +1205,7 @@ class ResponsesTests(HarnessTestCase):
                 {"text": {"format": {"type": "json_schema"}}},
                 "response_format.json_schema.schema is required",
             ),
-            ({"tools": [{"type": "web_search"}]}, "only function and custom tools"),
+            ({"tools": [{"type": "web_search"}]}, "only function, custom and"),
             (
                 {
                     "input": [
@@ -1211,6 +1218,14 @@ class ResponsesTests(HarnessTestCase):
                 },
                 "only data: image URLs",
             ),
+            (
+                {"input": [{"type": "compaction_trigger"}, {"content": "hello"}]},
+                "compaction_trigger must be the last",
+            ),
+            (
+                {"input": [{"type": "compaction", "encrypted_content": "gAAAAAB"}]},
+                "only the compaction items it wrote",
+            ),
         )
         for extra, message in cases:
             with self.subTest(extra=extra):
@@ -1222,7 +1237,7 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(runtime.requests, [])
 
     def test_responses_system_items_keep_their_input_position(self):
-        messages = responses_dialect.normalize_input(
+        messages, _ = responses_dialect.normalize_input(
             "Be concise.",
             [
                 {"type": "message", "role": "user", "content": "hello"},
@@ -1246,6 +1261,32 @@ class ResponsesTests(HarnessTestCase):
                 {"role": "user", "content": "hello"},
                 {"role": "assistant", "content": "hi"},
                 {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "again"},
+            ],
+        )
+
+    def test_many_assistant_items_merge_without_copying_again(self):
+        text = "x" * 1000
+        assistant = {"type": "message", "role": "assistant", "content": text}
+        reasoning = {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": text}],
+        }
+        started = time.monotonic()
+        messages, _ = responses_dialect.normalize_input(
+            None,
+            [assistant, reasoning] * 10_000
+            + [{"type": "message", "role": "user", "content": "again"}],
+        )
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(
+            messages,
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": text}] * 10_000,
+                    "reasoning_content": text * 10_000,
+                },
                 {"role": "user", "content": "again"},
             ],
         )
@@ -1372,6 +1413,64 @@ class ResponsesTests(HarnessTestCase):
         self.assertIs(terminal["store"], True)
         status, _, payload = harness.request("GET", f"/v1/responses/{terminal['id']}")
         self.assertEqual((status, json.loads(payload)), (200, terminal))
+
+    def test_a_compaction_continues_the_prompt_and_its_item_the_session(self):
+        tokenizer = FakeTokenizer()
+        plans = [Plan([[1], [26, 4]]) for _ in range(3)] + [Plan([[1]])]
+        harness = self.harness(FakeRuntime(*plans), tokenizer=tokenizer)
+        tools = [{"type": "function", "name": "weather", "parameters": {}}]
+        hi, rules = {"role": "user", "content": "hi"}, {"content": "Be brief."}
+        talk, rules = [{**rules, "role": "developer"}, hi], {**rules, "role": "system"}
+        trigger = {"type": "compaction_trigger"}
+        text = {"format": {"type": "json_object"}}
+
+        def post(items, **extra):
+            body = responses_body(input=items, tools=tools, text=text, **extra)
+            status, _, payload = harness.request("POST", "/v1/responses", body)
+            self.assertEqual(status, 200, payload)
+            return payload, tokenizer.templates[-1]
+
+        payload, (messages, options) = post([*talk, trigger], stream=True)
+        asked = {"role": "user", "content": responses_dialect.SUMMARY_REQUEST}
+        self.assertEqual(messages, [rules, hi, asked])
+        self.assertEqual(options["tools"][0]["function"]["name"], "weather")
+        forced = responses_body(tools=tools, tool_choice="required")
+        chat, _ = responses_dialect.to_chat_body(forced, [hi, trigger])
+        self.assertEqual(chat["tool_choice"], "none")
+        events = response_events(payload)
+        items = [e["item"] for e in events if e["type"].endswith("item.done")]
+        answer = events[-1]["response"]
+        self.assertEqual((answer["status"], answer["output"]), ("completed", items))
+        self.assertEqual([item["type"] for item in items], ["compaction"])
+
+        lead = responses_dialect.SUMMARY_LEAD
+        summary = {"role": "user", "content": lead + "plain answer"}
+        _, (messages, _) = post([*talk, *items, trigger])
+        self.assertEqual(messages, [rules, hi, summary, asked])
+        _, (messages, _) = post([hi, trigger], previous_response_id=answer["id"])
+        self.assertEqual(messages, [rules, summary, hi, asked])
+        payload, _ = post([*talk, trigger], stream=True)
+        self.assertEqual(response_events(payload)[-1]["type"], "response.failed")
+
+    def test_a_summary_sets_the_texts_of_two_messages_apart(self):
+        sequencer = BlockSequencer(chat_format=MUSE_GLIMMER)
+        sequencer.text("content", "First.")
+        sequencer.text("reasoning_content", "Now the rest.")
+        sequencer.text("content", "\n\nSecond.")
+        summary = responses_dialect._summary_block(sequencer.finish(False, False))
+        text = responses_dialect.SUMMARY_MARK + "First.\n\nSecond."
+        self.assertEqual(summary.text, text)
+
+    def test_an_output_object_without_content_is_its_json(self):
+        for output, content in (
+            ({"temperature": 21, "sky": "clear"}, '{"temperature":21,"sky":"clear"}'),
+            ({"content": "sunny"}, "sunny"),
+            ({"content": None}, ""),
+        ):
+            item = {"type": "function_call_output", "call_id": "c", "output": output}
+            with self.subTest(output=output):
+                messages, _ = responses_dialect.normalize_input(None, [item])
+                self.assertEqual(messages[0]["content"], content)
 
     def test_previous_response_preserves_function_call_and_output(self):
         tokenizer = FakeTokenizer()

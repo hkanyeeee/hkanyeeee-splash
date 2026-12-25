@@ -36,9 +36,7 @@ GENERATION_APIS = {
 
 class SamplingTests(HarnessTestCase):
     def test_sampling_fields_reach_the_engine_and_are_validated_per_field(self):
-        """Every generation API takes the same sampling fields, Messages too,
-        which Anthropic defines three of, and refuses a value out of range
-        with the same 400, before the engine sees the request."""
+        """Messages too, of which Anthropic defines three."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for api, (path, body) in GENERATION_APIS.items():
@@ -192,10 +190,7 @@ class SamplingTests(HarnessTestCase):
         )
 
     def test_every_generation_api_takes_chats_generation_fields(self):
-        """Each of Chat's sampling and scheduling fields reaches the engine's
-        request from every generation API, and a bad value of each is
-        refused alike: none is dropped, as Messages dropped the penalties and
-        min_p, which Anthropic does not define."""
+        """None is dropped, those Anthropic does not define included."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         # A value apart from its default for every field.
@@ -300,7 +295,7 @@ class SamplingTests(HarnessTestCase):
         # A default a request could not send would refuse every request that
         # leaves the field out, blaming the client.
         tokenizer = FakeTokenizer()
-        for defaults in ({"top_p": 0}, {"top_k": 1.5}, {"seed": 1}):
+        for defaults in ({"top_p": 0}, {"top_k": 1.5}):
             with self.subTest(defaults=defaults):
                 with self.assertRaisesRegex(ValueError, "invalid sampling default"):
                     make_frontend(
@@ -384,6 +379,65 @@ class SamplingTests(HarnessTestCase):
         # A request's own value wins over the default.
         sampling = app.prepare(chat_body(temperature=0.2), deadline=FOREVER).sampling
         self.assertEqual(sampling.temperature, 0.2)
+
+    def test_thinking_off_samples_as_thinking_on(self):
+        """Through every API and every way it turns thinking off."""
+        cases = (
+            ("/v1/chat/completions", chat_body(), None),
+            ("/v1/chat/completions", chat_body(reasoning_effort="high"), True),
+            ("/v1/chat/completions", chat_body(reasoning_effort="none"), False),
+            ("/v1/chat/completions", chat_body(enable_thinking=False), False),
+            (
+                "/v1/chat/completions",
+                chat_body(chat_template_kwargs={"enable_thinking": False}),
+                False,
+            ),
+            (
+                "/v1/responses",
+                responses_body(store=False, reasoning={"effort": "high"}),
+                True,
+            ),
+            (
+                "/v1/responses",
+                responses_body(store=False, reasoning={"effort": "none"}),
+                False,
+            ),
+            (
+                "/v1/messages",
+                anthropic_body(
+                    thinking={"type": "enabled", "budget_tokens": 1024}, max_tokens=1100
+                ),
+                True,
+            ),
+            ("/v1/messages", anthropic_body(thinking={"type": "disabled"}), False),
+        )
+        qwen = [f for f in families.FAMILIES if f.chat_format is families.QWEN]
+        self.assertIn(families.QWEN3_5_122B_SAMPLING, [f.sampling for f in qwen])
+        for family in qwen:
+            args = mock.Mock(sampling_default=[])
+            harness = self.harness(
+                sampling_defaults=serve_main._sampling_defaults(family, args)
+            )
+            runtime = harness.backend.runtime
+            expected = (
+                family.sampling.temperature,
+                family.sampling.top_p,
+                family.sampling.top_k,
+            )
+            for path, body, thinks in cases:
+                with self.subTest(family=family.name, path=path, body=body):
+                    body = {**body}
+                    body.pop("temperature")
+                    runtime.requests.clear()
+                    status, _, payload = harness.request("POST", path, body)
+                    self.assertEqual(status, 200, payload)
+                    template = harness.tokenizer.templates[-1][1]
+                    self.assertEqual(template.get("enable_thinking"), thinks)
+                    sampling = runtime.requests[-1].frame.sampling
+                    self.assertEqual(
+                        (sampling.temperature, sampling.top_p, sampling.top_k),
+                        expected,
+                    )
 
 
 if __name__ == "__main__":

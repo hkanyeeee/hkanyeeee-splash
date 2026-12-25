@@ -12,6 +12,7 @@
 #include "TestExecutor.hpp"
 #include "TestKvPool.hpp"
 #include "TestRegistry.hpp"
+#include "TestWriteBudget.hpp"
 #include "engine/Engine.hpp"
 #include "engine/WriteBehind.hpp"
 
@@ -57,9 +58,7 @@ bool listedAs(const Engine &engine, uint64_t id, KvMode mode) {
   return false;
 }
 
-// A Foreground request of `prompt` whose two tokens each wait for a token
-// mask: once its prompt has run it waits for its first, in service beside
-// the lanes of a lower priority, which run meanwhile.
+// Its two tokens each wait for a mask, so once its prompt ran it is in service while lower priorities run.
 EngineRequest maskedForeground(uint64_t id, std::vector<uint32_t> prompt) {
   EngineRequest result = request(id, prompt);
   result.priority = RequestPriority::Foreground;
@@ -86,9 +85,7 @@ void answerMasks(Events &events, Engine &engine, uint64_t id, const std::functio
 // the lower lane gives way itself.
 void testALowerPriorityClaimTakesNothingAHigherPriorityLaneNeeds() {
   {
-    // The store holds four units above its floor; beside it the limit
-    // leaves the KV eight extents. The two lanes start with thirteen pages
-    // each; the Background lane's twentieth would take a ninth extent.
+    // Four units above the store's floor and eight KV extents. The Background lane's twentieth page would take a ninth.
     constexpr uint64_t kUnit = 16 * 4096;
     test::EngineHarness harness(
         {.pages = 128, .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 5 * kUnit + 32 * 4096 + 4096}});
@@ -122,9 +119,7 @@ void testALowerPriorityClaimTakesNothingAHigherPriorityLaneNeeds() {
                 (harness.events.failureDetails.empty() ? "" : " (" + harness.events.failureDetails.front().first + ")"));
   }
   {
-    // A Background lane of two pages decodes; the Foreground lane of 22
-    // pages waits for its mask beside it, and no extent is allocated past
-    // what the two hold.
+    // No extent is allocated past what the two lanes hold.
     Spilling spill(1024, false);
     EngineRequest background = request(1, std::vector<uint32_t>(64, 1));
     background.priority = RequestPriority::Background;
@@ -156,10 +151,7 @@ void testALowerPriorityClaimTakesNothingAHigherPriorityLaneNeeds() {
   }
 }
 
-// An engine whose prompts run in passes (test::commandShape), its `pages`
-// KV pages of 16 bytes and the model's states of 64 allocated through
-// FakeMemory under a governor of `limitBytes` (GovernedHost); the prefill
-// commands' first lane and pass, in order.
+// Prompts that run in passes; KV and states come from FakeMemory under a governor of `limitBytes`.
 struct PassesUnderALimit {
   explicit PassesUnderALimit(uint64_t limitBytes, uint32_t pages = 512)
       : host({.limitBytes = limitBytes}), storage(pages, 16, 4) {
@@ -226,10 +218,7 @@ void testASpillLanesIndexPagesAreClaimedAtItsPriority() {
 // suspend a lane; a lane of it that ended meanwhile is settled after the take.
 void testSupersedingClaimTakesThePassCommand() {
   for (const bool ended : {false, true}) {
-    // Two Background prompts of five pages share a command in passes: their
-    // KV takes three extents (192 bytes) and their replay points two states
-    // (128). The Foreground prompt's first extent passes the limit beside
-    // them; without the states, its KV and its replay point fit.
+    // The Background prompts hold three extents and two replay points; without the latter the Foreground start fits.
     PassesUnderALimit passes(352);
     passes.submit(1, 129, RequestPriority::Background);
     passes.submit(2, 129, RequestPriority::Background);
@@ -254,9 +243,6 @@ void testSupersedingClaimTakesThePassCommand() {
   }
 }
 
-// A claim that takes the command between its passes outside any plan's preparation, as any claim of in-service
-// work may, takes no lane with it: the lane of it that was cancelled ends once, at the next tick, and gives back
-// its claim and its KV.
 void testALaneOfACommandTakenOutsidePreparationEndsAtTheNextTick() {
   PassesUnderALimit passes(uint64_t{1} << 30);
   passes.submit(1, 129, RequestPriority::Background);
@@ -436,9 +422,7 @@ void testAHostRefusedStartIsFreedForByThePass() {
               std::to_string(harness.governor->ledger().hostRefusedWaitingBytes()));
 }
 
-// A start the pool's limit leaves no page beside a lane in service takes a queued request's chain: written to the
-// SSD cache first, from which that request later restores it without its prefill, or, with no tier, dropped and
-// prefilled again. The lane in service keeps its KV.
+// Written to the SSD cache first, or, with no tier, dropped and prefilled again.
 void testAStartTakesAQueuedChainItsRequestRestoresLater() {
   for (const bool tiered : {true, false}) {
     test::TestKvStorage storage(64, 4096, 4);
@@ -512,11 +496,7 @@ void testAStartTakesAQueuedChainItsRequestRestoresLater() {
   }
 }
 
-// #758's start: beside a lane in service, the host at its margin refuses it, and nothing in memory gives the host
-// room but a queued request's chain. The host's passes take that chain, written to the SSD cache first, from which
-// its request later restores it without its prefill, or, with no tier, dropped and prefilled again; the start
-// begins while the lane is in service. Under 1.7.0's rows the passes kept queued chains short of critical pressure,
-// and the start waited for the lane to end.
+// Nothing else in memory gives the host room, and the start begins while the lane is in service.
 void testAHostRefusedStartBesideALaneTakesAQueuedChain() {
   for (const bool tiered : {true, false}) {
     HarnessOptions options{.pages = 256, .memory = test::FakeMemory::Config{}};
@@ -598,9 +578,7 @@ void testAHostRefusedStartBesideALaneTakesAQueuedChain() {
   }
 }
 
-// The host's pass for its margin alone, as other applications grow, with no start it refused waiting, keeps certain
-// reuse, here a queued request's chain, with the SSD cache or without: the queued request finds it in RAM. Only a
-// waiting start the host refused, or critical pressure, lets the pass take it.
+// Only a waiting start that the host refused, or critical pressure, lets the pass take it.
 void testAHostPassForItsMarginAloneKeepsCertainReuse() {
   for (const bool tiered : {true, false}) {
     HarnessOptions options{.pages = 256, .memory = test::FakeMemory::Config{},
@@ -665,14 +643,11 @@ void testAHostPassForItsMarginAloneKeepsCertainReuse() {
   }
 }
 
-// An engine whose weights are released owes the host its cache: its control passes take the cached chain, certain
-// reuse too, which with the SSD cache is written there first, until the cache holds next to nothing; the next turn
-// restores the chain from the SSD cache once its weights are back, and without it prefills the chain again. While
-// the weights are held the same passes keep the chain (testAHostPassForItsMarginAloneKeepsCertainReuse).
+// Certain reuse too, as fast as its writes land; the next turn restores it from the SSD cache, or prefills again.
 void testAReleasedEngineGivesBackItsCache() {
   for (const bool tiered : {true, false}) {
     test::Weights weights;
-    HarnessOptions options{.pages = 256, .memory = test::FakeMemory::Config{}};
+    HarnessOptions options{.pages = 256, .extentPages = 16, .memory = test::FakeMemory::Config{}};
     options.engine.weights = WeightResidencyConfig{
         .weights = &weights, .admit = [](uint64_t, const std::function<void()> &allocate) -> metal::AllocationResult {
           allocate();
@@ -686,17 +661,25 @@ void testAReleasedEngineGivesBackItsCache() {
       harness.model.keptTier = std::make_shared<test::OffloadControl>();
       harness.model.keptTier->ready = true;
     }
-    // The control pass as the transport runs it, at a command-free point (MemoryControl::run).
+    // The control pass as the transport runs it, at a command-free point (MemoryControl::run): twice a second, and
+    // at each wake while the last asked to go on.
+    bool control = false, lands = false;
+    double sampled = 0.0;
     const auto step = [&] {
-      if (!harness.engine.commandInFlight()) {
+      if (harness.now() >= sampled + 500.0) {
+        control = true;
+        sampled = harness.now();
+      }
+      if (control && !harness.engine.commandInFlight()) {
         harness.engine.collectLandings(harness.now());
-        static_cast<void>(harness.governor->controlPass(harness.now()));
+        control = harness.governor->controlPass(harness.now());
       }
       // A tick that writes back a part of the weights changes nothing the harness's progress check reads: the
       // clock moves after every tick.
       static_cast<void>(harness.tick());
       harness.advanceTo(harness.now() + 1.0);
-      if (harness.tier)
+      // Every other wake finds nothing landed.
+      if (harness.tier && (lands = !lands))
         harness.tier->complete();
       harness.model.restoreControl->ready = true;
     };
@@ -711,12 +694,12 @@ void testAReleasedEngineGivesBackItsCache() {
     require(kept != 0 && (!tiered || harness.tier->writes.empty()),
             "with its weights held, the idle engine's passes did not keep its cache in RAM: " +
                 std::to_string(kept) + " pages cached");
-    require(harness.engine.releaseWeights(harness.now()), "the idle engine's weights were not released");
-    for (const double end = harness.now() + 3000.0; harness.now() < end;)
+    require(harness.engine.releaseWeights(), "the idle engine's weights were not released");
+    for (const double end = harness.now() + kHostSettleMilliseconds; harness.now() < end;)
       step();
     // What stays is no cache: the empty extent the next request starts from, and the model's pooled lane buffers.
     const KvPoolSnapshot pool = harness.pool.snapshot();
-    require(pool.pagesPrefix == 0 && memory.held("kv") <= 4 * 4096 && (!tiered || !harness.tier->writes.empty()),
+    require(pool.pagesPrefix == 0 && memory.held("kv") <= 16 * 4096 && (!tiered || !harness.tier->writes.empty()),
             std::string(tiered ? "with" : "without") + " the SSD cache, the released engine kept its cache: " +
                 std::to_string(pool.pagesPrefix) + " cached pages, kv " + std::to_string(memory.held("kv")) + " of " +
                 std::to_string(keptKv) + " bytes, writes " +
@@ -770,9 +753,7 @@ void testAStartRanksByTheWorkItHolds() {
               " tokens of its prompt as completed work");
 }
 
-// Five cached one-page blocks under states on disk in a pool the budget
-// holds to two extents, three pages free: evicting a block starts a
-// demotion whose page comes back once its copy lands (tier.complete()).
+// Three pages free; evicting a block starts a demotion whose page comes back with tier.complete().
 struct LandingPages {
   LandingPages() {
     storage.budgetPages = 8;
@@ -825,9 +806,7 @@ struct LandingPages {
 // above can, so prefills cannot starve waiting decoders.
 void testLandingPaysItsOwnerFirst() {
   {
-    // A prefill ranks below a decoding lane of its priority: arriving while
-    // the decoder waits for its landing, it takes none of it, and the
-    // decoder never gives way.
+    // Arriving while the decoder waits for its landing, the prefill takes none of it.
     LandingPages landing;
     landing.waitingDecoder(1);
     landing.engine.submit(request(2, std::vector<uint32_t>(31, 2)));
@@ -901,9 +880,7 @@ void testQuotaWaitIsNotAMemoryClaim() {
           "the start did not run once the quota it waited for came back");
 }
 
-// A state only on disk at `prompt`'s 64 tokens, over KV the cache holds in
-// memory, built in a start's Floor claim as a start that adopts a
-// persistent cache builds it.
+// A state on disk at `prompt`'s 64 tokens, over KV in memory, as a start that adopts a persistent cache builds it.
 void cacheDiskState(test::EngineHarness &harness, const std::vector<uint32_t> &prompt) {
   const test::ClaimScope start(*harness.governor, ClaimClass::Floor);
   harness.cache.beginRequest(999);
@@ -953,6 +930,75 @@ void testARestoredStateIsPromotedInAClaim() {
                 states.promotionsSkipped == 0,
             "a restore that landed beside a command in flight was not promoted once the command ended");
   }
+}
+
+// The prompt's claim leads by its arrival (ClaimRank::queued), yet the streams take an idle conversation's pages.
+void testStreamsGrowBesideAWaitingPromptSentBeforeThem() {
+  test::EngineHarness harness({.memory = test::FakeMemory::Config{}, .timing = &test::kM6FlashNextQ2});
+  constexpr uint32_t page = KvCache::pageTokens;
+  constexpr std::array<uint64_t, 2> streams{2, 3};
+  // The idle conversation.
+  harness.engine.submit(harness.request(1, std::vector<uint32_t>(8 * page + 1, 7)));
+  harness.runUntilIdle();
+  harness.model.decodeFinishes = false;
+  // Each prompt fills its first extent, so that its next token grows its KV.
+  for (const uint64_t id : streams) {
+    EngineRequest stream = harness.request(id, std::vector<uint32_t>(4 * page, static_cast<uint32_t>(id)));
+    stream.maxNewTokens = 4 * page;
+    stream.deadlineMilliseconds = 1e12;
+    harness.engine.submit(std::move(stream));
+  }
+  const auto outputs = [&](uint64_t id) {
+    const auto found = harness.events.outputs.find(id);
+    return found == harness.events.outputs.end() ? size_t{0} : found->second.size();
+  };
+  harness.runUntil(
+      [&] { return outputs(streams[0]) && outputs(streams[1]) && !harness.engine.commandInFlight(); },
+      "the streams did not decode");
+  // The prompt's claim, of the streams' priority, waits for a landing it alone takes (the cached chain is set aside
+  // meanwhile); the landing then leaves, so nothing lands for the streams, and the claim holds its need.
+  MemoryLedger &ledger = harness.governor->ledger();
+  const uint64_t pageBytes = harness.cache.bytesPerPage(kv::PageForm::Full);
+  LandingUnit landing(64 * pageBytes);
+  ledger.removeSource(harness.cache);
+  ledger.addSource(landing);
+  ClaimSpec spec{.rank = {.priority = static_cast<uint8_t>(RequestPriority::Background) -
+                                      static_cast<uint8_t>(RequestPriority::Normal),
+                          .queued = 1},
+                 .kvGrowth = true,
+                 .priority = RequestPriority::Normal};
+  const ClaimId prompt = ledger.open(spec);
+  require(ledger.free(prompt, {.bytes = 64 * pageBytes}, 0, MemoryPressure::Normal).outcome == FreeOutcome::Pending &&
+              ledger.claim(prompt).waiting,
+          "the prompt's claim did not wait for the landing");
+  ledger.removeSource(landing);
+  ledger.addSource(harness.cache);
+  harness.memory->hold("limit", harness.governor->snapshot().headroomBytes - 32);
+  const std::array<size_t, 2> decoded{outputs(streams[0]), outputs(streams[1])};
+  const auto grew = [&](size_t index) { return outputs(streams[index]) >= decoded[index] + 2 * page; };
+  size_t seen = decoded[0] + decoded[1];
+  double last = harness.now();
+  harness.runUntil(
+      [&] {
+        if (const size_t now = outputs(streams[0]) + outputs(streams[1]); now != seen) {
+          seen = now;
+          last = harness.now();
+        }
+        return (grew(0) && grew(1)) || harness.now() > last + 2'000.0 ||
+               harness.engine.snapshot().resourceSuspensions;
+      },
+      "the streams neither decoded two pages more, stopped for 2 s nor were suspended");
+  const uint64_t suspensions = harness.engine.snapshot().resourceSuspensions;
+  require(grew(0) && grew(1) && suspensions == 0 && ledger.claim(prompt).waiting,
+          "beside the room the prompt's claim holds, the streams decoded " +
+              std::to_string(outputs(streams[0]) - decoded[0]) + " and " +
+              std::to_string(outputs(streams[1]) - decoded[1]) + " tokens and stopped " +
+              std::to_string((harness.now() - last) / 1000.0) + " s, with " + std::to_string(suspensions) +
+              " suspensions");
+  ledger.close(prompt);
+  harness.memory->release("limit", harness.memory->held("limit"));
+  harness.runUntilIdle();
+  require(harness.events.completedCount == 3 && harness.events.failedCount == 0, "the streams did not finish");
 }
 
 // A lane below a waiting claim, refused an extent by the host, takes in place the pages it lacks beyond those held
@@ -1200,9 +1246,92 @@ void testALoneLaneGrowsIntoThePooledLaneBuffers() {
               std::to_string(harness.model.pooledLaneBytes) + " bytes of a lane's buffers kept in the pool");
 }
 
-// The budget of one lane and the whole KV, as the memory plan sizes it, and the page ids of that KV: a lane alone
-// at the whole context leaves its pages cached, with every extent allocated and the budget not reached. The next
-// request's pages are refused as the budget refuses them, and take those cached pages: both complete.
+// Until it held no request for WriteBehind::kDelayMilliseconds; then all but those the next lane starts from go.
+void testAnIdleEnginesPoolKeepsTheNextLanesBuffers() {
+  constexpr uint64_t kLane = 64 * 1024;
+  constexpr uint32_t kLanes = 4;
+  test::EngineHarness harness({.pages = 256, .memory = test::FakeMemory::Config{}});
+  Executor &model = harness.model;
+  model.laneFootprintBytes = kLane;
+  // Commands of 500 ms on the harness's clock, each request decoding to its length.
+  model.clock = [&] { return harness.now(); };
+  model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = 500.0};
+  };
+  model.decodeFinishes = false;
+  const test::FakeMemory &memory = *harness.memory;
+  // The control pass at every command-free point, and twice a second while nothing is due, as the transport runs
+  // it (MemoryControl::run).
+  const auto serveUntil = [&](const auto &done) {
+    while (!done()) {
+      if (!harness.engine.commandInFlight()) {
+        harness.engine.collectLandings(harness.now());
+        static_cast<void>(harness.governor->controlPass(harness.now()));
+      }
+      if (!harness.tick())
+        harness.advanceTo(harness.now() + 500.0);
+    }
+  };
+  const auto serveFor = [&](double milliseconds) {
+    const double end = harness.now() + milliseconds;
+    serveUntil([&] { return harness.now() >= end; });
+  };
+  const auto pooled = [&] { return model.pooledLaneBytes + model.reclaimableIdleStateBytes; };
+  const auto describe = [&] {
+    return std::to_string(pooled()) + " bytes pooled of " + std::to_string(memory.held("states")) +
+           " state bytes held, " + std::to_string(harness.events.completedCount) + " completed, " +
+           std::to_string(harness.events.failedCount) + " failed";
+  };
+  uint64_t id = 0;
+  // `count` requests of 64 tokens of their ids, each decoding `tokens` within a minute.
+  const auto submit = [&](uint32_t count, uint32_t tokens) {
+    for (uint32_t request = 0; request < count; ++request) {
+      ++id;
+      EngineRequest value = harness.request(id, std::vector<uint32_t>(64, static_cast<uint32_t>(id)));
+      value.maxNewTokens = tokens;
+      value.deadlineMilliseconds = harness.now() + 60'000.0;
+      harness.engine.submit(std::move(value));
+    }
+  };
+  const auto completed = [&](uint64_t requests) {
+    return harness.events.completedCount == requests && harness.events.failedCount == 0;
+  };
+  for (int turn = 0; turn < 5; ++turn) {
+    submit(kLanes, 1);
+    serveFor(8000.0);
+    require(idle(harness.engine) && completed(id) && pooled() == kLanes * kLane,
+            "turns 8 s apart did not start from the pooled buffers of the turns before: " + describe() +
+                " after turn " + std::to_string(turn + 1));
+  }
+  // A request decodes on past 10 s from when the engine last held none, and three turns end beside it: the passes
+  // keep their lanes' buffers.
+  submit(1, 64);
+  for (int turn = 0; turn < 3; ++turn) {
+    submit(kLanes - 1, 1);
+    serveUntil([&] { return harness.events.completedCount + harness.events.failedCount == id - 1; });
+    serveFor(2000.0);
+    require(completed(id - 1) && pooled() == (kLanes - 1) * kLane,
+            "a pass gave back the pooled buffers of turns that ended beside a request in service: " + describe() +
+                " after turn " + std::to_string(turn + 1));
+  }
+  serveUntil([&] { return idle(harness.engine); });
+  serveFor(9500.0);
+  require(completed(id) && pooled() == kLanes * kLane,
+          "9.5 s without a request gave back pooled buffers: " + describe());
+  // The lanes' buffers beyond one, and those of the states the cache let go of.
+  const uint64_t idleBytes = (kLanes - 1) * kLane + *model.evictedStateBytes;
+  const uint64_t held = memory.held("states");
+  serveFor(1000.0);
+  require(pooled() == kLane && memory.held("states") == held - idleBytes,
+          "10 s without a request did not leave the pool with the buffers the next lane starts from alone: " +
+              describe() + ", " + std::to_string(idleBytes) + " bytes idle before");
+  submit(kLanes, 1);
+  serveUntil([&] { return idle(harness.engine); });
+  require(completed(id) && pooled() == kLanes * kLane,
+          "the turns after the pool gave back its buffers did not allocate their own: " + describe());
+}
+
+// Every extent is allocated and the budget not reached.
 void testTheRequestAfterAWholeContextLaneTakesItsCachedPages() {
   constexpr uint64_t kPageBytes = 4096, kLane = 64 * 1024;
   constexpr uint32_t kPages = 256, kExtentPages = 32;
@@ -1260,9 +1389,7 @@ void testRequestsNearTheWholeContextOnASharedPrefixAllComplete() {
   }
 }
 
-// A unit at no cost, offered once armed to one request's claims alone, whose take reports bytes it does not free: a
-// count that finds room the attempt then does not, as the 48g's go-back met its 202.1 MiB with nothing taken and was
-// refused again.
+// Its take reports bytes it does not free, so a count finds room that the attempt then does not.
 class PhantomRoom final : public VictimSource {
 public:
   PhantomRoom(uint64_t target, uint64_t bytes) : target(target), bytes_(bytes) {}
@@ -1311,6 +1438,636 @@ EngineRequest waitRequest(uint64_t id, uint32_t tokens, uint32_t value, uint32_t
   return result;
 }
 
+// One command tick and a settled second between host samples.
+void settledTick(test::EngineHarness &h) {
+  if (!h.engine.commandInFlight()) {
+    h.engine.collectLandings(h.now());
+    static_cast<void>(h.governor->controlPass(h.now()));
+  }
+  static_cast<void>(h.tick());
+  h.advanceTo(h.now() + kHostSettleMilliseconds);
+}
+
+// Even if an earlier start took a state it probed this tick.
+void testAStartPaysForThePrefixItActuallyRestoresAndWholeExtents() {
+  enum class Case { WholeExtents, Shared, Restored };
+  for (const Case test : {Case::WholeExtents, Case::Shared, Case::Restored}) {
+    const bool shared = test == Case::Shared;
+    const bool restored = test == Case::Restored;
+    const uint32_t extent = test == Case::WholeExtents ? 16 : 4;
+    test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = extent, .memory = test::FakeMemory::Config{},
+                           .limits = {.limitBytes = 32768}});
+    h.model.restoreControl->ready = true;
+    h.model.decodeFinishes = false;
+    h.model.laneFootprintBytes = restored ? 192 : shared ? 448 : 64;
+    h.model.statesLacked = [] { return std::nullopt; };
+    const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t first, uint32_t output) {
+      EngineRequest req = waitRequest(id, tokens, first, output);
+      std::iota(req.prompt.begin(), req.prompt.end(), first);
+      req.generationPromptTokens = 7;
+      h.engine.submit(std::move(req));
+    };
+    for (uint32_t i = 0; i < (shared ? 2u : 1u); ++i) {
+      submit(100 + i, restored ? 768 : shared ? 4096 : 1024, 100000 + i * 10000, 1);
+      h.runUntilIdle();
+    }
+    submit(1, 60, 1, 240);
+    if (restored) {
+      h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not start");
+      submit(99, 60, 99900, 4);
+      h.runUntil([&] { return h.events.usage.contains(99); }, "the second lane did not finish");
+      require(!h.model.startStateBytes(), "the pool did not keep the second lane");
+    }
+    h.runUntil([&] { return h.events.outputs[1].size() >= 25; }, "the first lane did not decode");
+    test::FakeMemory &memory = *h.memory;
+    const uint64_t before = memory.total();
+    const size_t mark = memory.changes().size();
+    memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+    h.governor->setPressure(MemoryPressure::Warning);
+    if (restored) {
+      // Its state and KV through the first verification are already
+      // there. It can restore the old conversation before the host takes it.
+      submit(2, 768, 100000, 48);
+      submit(3, 768, 100000, 48);
+      settledTick(h);
+      settledTick(h);
+      require(h.model.requests.contains(2) && h.model.requests.at(2).resident, "a pooled restore did not start");
+      memory.setHost(memory.otherBytes(), MemoryPressure::Critical);
+      h.governor->setPressure(MemoryPressure::Critical);
+    } else if (shared) {
+      submit(2, 4096, 100000, 32);
+      submit(3, 4096, 110000, 32);
+      submit(4, 4096, 100000, 32);
+    } else {
+      submit(2, 940, 20000, 4);
+    }
+    for (int tick = 0; tick < 128; ++tick)
+      settledTick(h);
+    for (size_t i = mark; i < memory.changes().size(); ++i)
+      require(memory.changes()[i].totalAfter <= before, "the start left an unfunded prefill");
+    require(h.events.outputs.at(1).size() > 25, "the starts stopped the lane in service");
+    memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+    h.governor->setPressure(MemoryPressure::Normal);
+    h.runUntilIdle();
+    require(!h.events.failedCount && h.events.outputs.at(1).size() == 240, "the first lane did not finish");
+    if (restored)
+      require(h.engine.snapshot().resourceSuspensions <= 1, "a pooled restore repeatedly yielded under pressure");
+    for (uint64_t id = 2; id <= (restored ? 3u : shared ? 4u : 2u); ++id)
+      require(h.events.outputs.at(id).size() == (restored ? 48u : shared ? 32u : 4u),
+              "a waiting prompt did not finish");
+  }
+}
+
+// The next request reuses the ended lane's buffers, but must not grow past the host as if in service.
+void testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort() {
+  // A cached checkpoint on an unrelated prompt must not block reclaim
+  // for the running lane's reply and leave the next lane waiting.
+  enum class Case { Short, NeedsGrowth, UnrelatedCheckpoint };
+  for (const auto scenario : {Case::Short, Case::NeedsGrowth, Case::UnrelatedCheckpoint}) {
+    const bool fits = scenario == Case::Short;
+    const bool unrelated = scenario == Case::UnrelatedCheckpoint;
+    test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = 16, .memory = test::FakeMemory::Config{},
+                           .limits = {.limitBytes = 32768}, .shape = [](Executor &m) { m.maximumLanes = m.lanes = 2; }});
+    h.model.restoreControl->ready = true;
+    h.model.decodeFinishes = false;
+    h.model.laneFootprintBytes = 384;
+    h.model.statesLacked = [] { return std::nullopt; };
+    h.engine.submit(waitRequest(100, unrelated ? 8199 : 2304, 10, 1));
+    h.runUntilIdle();
+    if (unrelated)
+      require(h.cache.snapshot().stateCache.checkpointEntries == 1, "the unrelated checkpoint is missing");
+    h.engine.submit(waitRequest(1, unrelated ? 47 : 60, 1, 240));
+    h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not start");
+    h.engine.submit(waitRequest(99, 32, 99, 4));
+    h.runUntil([&] { return h.events.outputs[99].size() >= 2 && !h.engine.commandInFlight(); },
+               "the second lane did not decode");
+    auto &memory = *h.memory;
+    const uint64_t before = memory.total();
+    const uint64_t other = memory.otherBytes();
+    const uint64_t debt = unrelated ? 512 : 1024;
+    memory.setHost(memory.hostBytes() - test::GovernorLimits{}.hostSpareReserveBytes - kHostMarginBytes - before + debt,
+                   MemoryPressure::Warning);
+    h.governor->setPressure(MemoryPressure::Warning);
+    const double deadline = h.now() + kHostSettleMilliseconds;
+    const auto advance = [&] {
+      if (!h.engine.commandInFlight()) {
+        h.engine.collectLandings(h.now());
+        static_cast<void>(h.governor->controlPass(h.now()));
+      }
+      static_cast<void>(h.tick());
+      h.advanceTo(h.now() + 20);
+    };
+    while (!h.events.usage.contains(99) && h.now() < deadline)
+      advance();
+    if (!unrelated)
+      require(memory.total() < before, "the host did not reclaim memory before settling");
+    require(!h.model.startStateBytes() && h.now() < deadline,
+            "fixture did not leave a pooled lane during the host's settling interval");
+    const uint64_t held = memory.total();
+    const size_t mark = memory.changes().size(), progress = h.events.outputs.at(1).size();
+    h.engine.submit(waitRequest(2, fits ? 16 : 3113, 10, fits ? 1 : 31));
+    while (h.now() < deadline)
+      advance();
+    require(h.events.outputs.at(1).size() > progress, "the pooled request stopped in-service work");
+    require(h.events.outputs.contains(2) == (fits || unrelated), "the host deficit blocked in-place work or admitted growth");
+    for (size_t i = mark; i < memory.changes().size(); ++i)
+      require(memory.changes()[i].totalAfter <= held, "a pooled start enlarged the host deficit");
+    memory.setHost(other, MemoryPressure::Normal);
+    h.governor->setPressure(MemoryPressure::Normal);
+    h.runUntilIdle();
+    require(!h.events.failedCount && h.events.outputs.at(1).size() == 240 &&
+                h.events.outputs.at(2).size() == (fits ? 1u : 31u),
+            "a lane did not finish after the host recovered");
+  }
+}
+
+// A second request under macOS's warning pays the host's deficit and its own lane with one chunk of the expert store,
+// though the host's counters show the release late.
+void testAStartPaysALaggingHostWithOneStoreChunk() {
+  for (const double lag : {0.0, 900.0}) {
+    test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = 8,
+                           .memory = test::FakeMemory::Config{.readingLagMilliseconds = lag},
+                           .limits = {.limitBytes = 8 * 32768}, .shape = [](Executor &m) { m.maximumLanes = m.lanes = 2; }});
+    test::FakeElasticPool experts("experts", *h.memory, 4096, 2, 14, 14, 14);
+    h.model.experts = &experts;
+    static_cast<void>(h.governor->ledger().addPool(experts));
+    h.model.restoreControl->ready = true;
+    h.model.decodeFinishes = false;
+    h.model.laneFootprintBytes = 640;
+    h.model.statesLacked = [] { return std::nullopt; };
+    h.engine.submit(waitRequest(1, 60, 1, 4000));
+    h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not start");
+    h.advanceTo(h.now() + 2 * kHostSettleMilliseconds);
+    const uint64_t reserve = test::GovernorLimits{}.hostSpareReserveBytes + kHostMarginBytes;
+    h.memory->setHost(h.memory->hostBytes() - reserve - h.memory->total() + 512, MemoryPressure::Warning);
+    h.governor->setPressure(MemoryPressure::Warning);
+    h.engine.submit(waitRequest(2, 60, 5000, 8));
+    for (const double end = h.now() + 3 * kHostSettleMilliseconds; h.now() < end; h.advanceTo(h.now() + 10)) {
+      if (!h.engine.commandInFlight()) {
+        h.engine.collectLandings(h.now());
+        static_cast<void>(h.governor->controlPass(h.now()));
+      }
+      static_cast<void>(h.tick());
+    }
+    require(h.events.outputs.contains(2) && experts.units() == 13,
+            "host readings " + std::to_string(lag) + " ms late left " + std::to_string(experts.units()) +
+                " of 14 store chunks" + (h.events.outputs.contains(2) ? "" : ", the start waiting"));
+  }
+}
+
+void testAnExchangeStillPricesPooledStartsAcrossAPreemption() {
+  test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = 8, .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = 32768}, .shape = [](Executor &m) { m.maximumLanes = m.lanes = 2; }});
+  h.model.restoreControl->ready = true;
+  h.model.decodeFinishes = false;
+  h.model.laneFootprintBytes = 320;
+  h.model.statesLacked = [] { return std::nullopt; };
+  for (uint32_t i = 0; i < 3; ++i) {
+    h.engine.submit(waitRequest(100 + i, 1056, 10 + i, 1));
+    h.runUntilIdle();
+  }
+  auto first = waitRequest(1, 60, 1, 240);
+  first.priority = RequestPriority::Background;
+  h.engine.submit(std::move(first));
+  h.runUntil([&] { return h.events.outputs[1].size() >= 2; }, "the first lane did not decode");
+  test::FakeMemory &memory = *h.memory;
+  const uint64_t before = memory.total();
+  const size_t mark = memory.changes().size();
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  for (uint32_t id = 2; id <= 4; ++id) {
+    auto req = waitRequest(id, 2070, id, 48);
+    std::fill_n(req.prompt.begin(), 1056, 10);
+    h.engine.submit(std::move(req));
+  }
+  for (int tick = 0; tick < 196; ++tick)
+    settledTick(h);
+  require(h.engine.snapshot().prioritySuspensions == 1, "the initial lane did not yield once");
+  for (size_t i = mark; i < memory.changes().size(); ++i)
+    require(memory.changes()[i].totalAfter <= before, "a preemption let the next start grow past the exchange");
+  memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+  h.governor->setPressure(MemoryPressure::Normal);
+  h.runUntilIdle();
+  require(!h.events.failedCount && h.events.outputs.at(1).size() == 240, "the initial lane lost progress");
+  for (uint64_t id = 2; id <= 4; ++id)
+    require(h.events.outputs.at(id).size() == 48, "the higher priority prompts did not finish");
+}
+
+// A waiting prompt needs more than the cold cache can pay. Optional
+// reply captures must not turn that cache into a lane before it fits.
+void testReplyCapturesDoNotStartAPromptTheCacheCannotPayFor() {
+  test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = 1, .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = 32768}});
+  h.model.decodeFinishes = false;
+  h.model.laneFootprintBytes = 640;
+  h.model.statesLacked = [] { return std::nullopt; };
+  h.engine.submit(waitRequest(100, 1536, 10, 1));
+  h.runUntilIdle();
+  h.engine.submit(waitRequest(1, 60, 1, 240));
+  h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not start");
+  auto &memory = *h.memory;
+  const uint64_t before = memory.total();
+  const size_t mark = memory.changes().size();
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  h.engine.submit(waitRequest(2, 2400, 2, 4));
+  for (int i = 0; i < 128; ++i)
+    settledTick(h);
+  for (size_t i = mark; i < memory.changes().size(); ++i)
+    require(memory.changes()[i].totalAfter <= before, "a reply capture left a prompt's KV unpaid");
+  require(h.events.outputs.at(1).size() > 1 && !h.events.outputs.contains(2), "the wrong lane decoded");
+  memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+  h.governor->setPressure(MemoryPressure::Normal);
+  h.runUntilIdle();
+  require(!h.events.failedCount && h.events.outputs.at(1).size() == 240 && h.events.outputs.at(2).size() == 4,
+          "a waiting prompt did not finish after host recovery");
+}
+
+// Cancellation returns the funded lane to the pool. Whether the
+// cancelled requests have already been swept makes no difference.
+void testPooledStartsAfterAnExchangeSurviveCancellation() {
+  for (const bool swept : {false, true}) {
+    test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = 8, .memory = test::FakeMemory::Config{},
+                           .limits = {.limitBytes = 32768}});
+    h.model.restoreControl->ready = true;
+    h.model.decodeFinishes = false;
+    h.model.laneFootprintBytes = 640;
+    h.model.statesLacked = [] { return std::nullopt; };
+    h.engine.submit(waitRequest(100, 3968, 10, 1));
+    h.runUntilIdle();
+    h.engine.submit(waitRequest(1, 60, 1, 240));
+    h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not start");
+    auto &memory = *h.memory;
+    memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+    h.governor->setPressure(MemoryPressure::Warning);
+    h.engine.submit(waitRequest(2, 60, 10, 48));
+    h.runUntil([&] { return h.model.requests.contains(2) && !h.engine.commandInFlight(); },
+               "the exchange did not start the second lane");
+    h.engine.cancel(1, h.now());
+    h.engine.cancel(2, h.now());
+    if (swept)
+      settledTick(h);
+    h.engine.submit(waitRequest(3, 60, 3, 120));
+    h.engine.submit(waitRequest(4, 4096, 4, 32));
+    const uint64_t before = memory.total();
+    const size_t mark = memory.changes().size();
+    for (int i = 0; i < 21; ++i)
+      settledTick(h);
+    for (size_t i = mark; i < memory.changes().size(); ++i)
+      require(memory.changes()[i].totalAfter <= before, "cancellation lost the price of the next start");
+    require(h.events.outputs.contains(3) && !h.model.requests.contains(4), "the wrong pooled lane started");
+    memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+    h.governor->setPressure(MemoryPressure::Normal);
+    h.runUntilIdle();
+    require(!h.events.failedCount && h.events.outputs.at(4).size() == 32, "host recovery did not resume the start");
+  }
+}
+
+// No cached state holds a lane's ring, yet four requests decode together.
+void testAStartUnderWarningUsesOnlyMemoryItCanReclaimNow() {
+  enum class Source { Cold, Empty, Pinned, Returned };
+  for (const Source source : {Source::Cold, Source::Empty, Source::Pinned, Source::Returned}) {
+    // A funded start returns its buffers before the next one asks.
+    // Reusing those buffers must not leave its next prompt unpaid.
+    const bool returned = source == Source::Returned;
+    test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{},
+                           .limits = {.limitBytes = 32768}});
+    h.model.decodeFinishes = false;
+    h.model.laneFootprintBytes = 512;
+    h.model.statesLacked = [] { return std::nullopt; };
+    std::optional<CacheLookup> reader;
+    if (source != Source::Empty) {
+      const auto old = waitRequest(10, returned ? 2176 : 8193, 10, 1);
+      h.engine.submit(old);
+      h.runUntilIdle();
+      if (source == Source::Pinned) {
+        reader = h.cache.lookup(old.prompt, {});
+        require(reader->resumeBoundary() == 8192, "the old conversation has no reader");
+      }
+    }
+    h.engine.submit(waitRequest(1, 60, 1, 240));
+    h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not decode");
+    test::FakeMemory &memory = *h.memory;
+    const uint64_t before = memory.total();
+    const size_t mark = memory.changes().size();
+    memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+    h.governor->setPressure(MemoryPressure::Warning);
+    for (uint64_t id = 2; id <= 4; ++id)
+      h.engine.submit(waitRequest(id, returned ? 1024 : 60, static_cast<uint32_t>(id), 32));
+    for (int tick = 0; tick < (returned ? 128 : 30); ++tick)
+      settledTick(h);
+    for (uint64_t id = 2; id <= 4; ++id)
+      require(h.events.outputs.contains(id) == (source == Source::Cold || (returned && id == 2)),
+              "the warning blocked a funded lane or admitted an unfunded one");
+    for (size_t i = mark; i < memory.changes().size(); ++i)
+      require(memory.changes()[i].totalAfter <= before, "a start grew past the memory it released");
+    reader.reset();
+    memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+    h.governor->setPressure(MemoryPressure::Normal);
+    h.runUntilIdle();
+    require(!h.events.failedCount && h.events.outputs.at(1).size() == 240, "the first request lost its progress");
+    for (uint64_t id = 2; id <= 4; ++id)
+      require(h.events.outputs.at(id).size() == 32, "a start waiting out a warning did not finish");
+  }
+}
+
+void prepareWindowedStarts(test::EngineHarness &h, uint32_t histories) {
+  h.model.decodeFinishes = false;
+  h.model.laneFootprintBytes = 512;
+  h.model.statesLacked = [] { return std::nullopt; };
+  for (uint32_t id = 10; id < 10 + histories; ++id) {
+    h.engine.submit(waitRequest(id, 513, id, 1));
+    h.runUntilIdle();
+  }
+}
+
+// Each needs 21 base pages, but never 21 window units at once.
+void testColdStartsKeepHistoryAsWindowsAdvance() {
+  test::EngineHarness h({.pages = 1024, .pageBytes = 16, .extentPages = 16, .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = 32768}, .shape = test::commandShape(256),
+                         .window = CacheWindowPolicy{4, 5}});
+  prepareWindowedStarts(h, 24);
+  auto &memory = *h.memory;
+  const uint64_t before = memory.total();
+  const size_t mark = memory.changes().size();
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  for (uint32_t id = 1; id <= 4; ++id)
+    h.engine.submit(waitRequest(id, 60, id, 576));
+  h.runUntilIdle();
+  require(!h.events.failedCount && h.engine.snapshot().scheduler.decodeBatchesByWidth[3] > 0,
+          "four cold lanes did not decode together under warning");
+  for (uint32_t id = 1; id <= 4; ++id)
+    require(h.events.outputs.at(id).size() == 576, "a cold request lost progress");
+  for (size_t i = mark; i < memory.changes().size(); ++i)
+    require(memory.changes()[i].totalAfter <= before, "a cold start grew past the memory it released");
+  // Keep at least two conversations' worth, without prescribing which ones.
+  uint32_t kept = 0;
+  for (uint32_t id = 10; id < 34; ++id)
+    kept += h.cache.probe(std::vector<uint32_t>(513, id), {}).cachedTokens();
+  require(kept >= 2 * 512, "prepaying expired window units evicted too much history");
+}
+
+// A pooled lane fits alone. Beside its peer the free pages cover the
+// rolling window but not both full projections, so admission must wait.
+void testAWindowDiscountDoesNotMakeAPooledStartFit() {
+  test::EngineHarness h({.pages = 1024, .pageBytes = 16, .extentPages = 128, .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = 32768}, .shape = test::commandShape(256),
+                         .window = CacheWindowPolicy{4, 5}});
+  prepareWindowedStarts(h, 0);
+  h.engine.submit(waitRequest(1, 16, 1, 128));
+  h.engine.submit(waitRequest(99, 16, 99, 4));
+  h.runUntil([&] { return h.events.usage.contains(99) && !h.engine.commandInFlight(); }, "no lane returned");
+  require(!h.model.startStateBytes(), "the next start did not have a pooled lane");
+  const size_t progress = h.events.outputs.at(1).size();
+  auto &memory = *h.memory;
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  h.engine.submit(waitRequest(2, 16, 2, 544));
+  for (int i = 0; i < 10; ++i)
+    settledTick(h);
+  require(h.events.outputs.at(1).size() > progress && !h.model.requests.contains(2),
+          "a discounted window bypassed admission or stalled its peer");
+  memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+  h.governor->setPressure(MemoryPressure::Normal);
+  h.runUntilIdle();
+  require(!h.events.failedCount && h.events.outputs.at(1).size() == 128 && h.events.outputs.at(2).size() == 544,
+          "the lanes did not finish after the warning");
+}
+
+// A temporary tier's spent budget can refill after admission, while an
+// outstanding copy still holds pages the growing window cannot reclaim.
+void testAWindowedStartPaysForGrowthBesideAPendingWrite() {
+  test::WriteBudget budget;
+  test::EngineHarness h({.pages = 1024, .pageBytes = 16, .extentPages = 64,
+                         .tier = test::TierOptions{.capacity = 256, .transferLimit = 1},
+                         .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 32768},
+                         .shape = test::commandShape(128), .window = CacheWindowPolicy{4, 5},
+                         .writeBudget = budget.budget});
+  h.tier->budget = budget.budget;
+  h.model.offloadTier = std::make_shared<test::OffloadControl>();
+  h.model.offloadTier->ready = true;
+  prepareWindowedStarts(h, 16);
+  h.engine.submit(waitRequest(1, 60, 1, 256));
+  h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not decode");
+  const auto hit = h.cache.probe(std::vector<uint32_t>(513, 10), {});
+  require(hit.cachedTokens() == 512 && h.cache.persist(hit.restoredChain().back()) == PersistStatus::Started,
+          "the cold copy did not start");
+  budget.spend();
+  require(h.cache.kvTierWritable() && !h.cache.takesCacheWrites(), "the write budget was not spent");
+  auto &memory = *h.memory;
+  const uint64_t before = memory.total();
+  const size_t mark = memory.changes().size();
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  h.engine.submit(waitRequest(2, 60, 2, 256));
+  h.runUntil([&] { return h.model.requests.contains(2); }, "the second lane did not start");
+  budget.refill();
+  require(h.cache.takesCacheWrites() && h.tier->inFlight(), "the budget did not refill during the write");
+  h.runUntilIdle();
+  h.tier->complete();
+  static_cast<void>(h.cache.pollTransfers());
+  require(!h.events.failedCount && h.events.outputs.at(1).size() == 256 && h.events.outputs.at(2).size() == 256,
+          "the two lanes did not finish under warning");
+  for (size_t i = mark; i < memory.changes().size(); ++i)
+    require(memory.changes()[i].totalAfter <= before, "a window grew past the exchange after the budget refilled");
+}
+
+// A lone lane in exactly the pages its plan prices: the units of its own points on the SSD leave beside its base pages.
+void testALoneWindowedLaneReachesItsPlanBesideTheTier() {
+  constexpr uint32_t total = 20'000, unit = 3, window = 64, chunk = 2048 / 32;
+  constexpr uint64_t pages = kv::pagesOf(total + 32) + unit * (window + chunk + 1);
+  for (const uint32_t reply : {40u, 6000u}) {
+    test::EngineHarness h({.pages = 2048, .pageBytes = 1000, .extentPages = 1,
+                           .tier = test::TierOptions{.capacity = 4096, .transferLimit = 64, .bytesPerMillisecond = 200},
+                           .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = pages * 1000 + 6 * 64},
+                           .timing = &test::kDense27B, .shape = [](auto &model) { model.maximumLanes = model.lanes = 1; },
+                           .window = CacheWindowPolicy{window, unit}});
+    h.model.decodeFinishes = false;
+    h.model.decodeTokens = 4;
+    h.model.offloadTier = std::make_shared<test::OffloadControl>();
+    h.model.offloadTier->ready = true;
+    h.engine.submit(waitRequest(1, total - reply, 1, reply));
+    h.runUntilIdle();
+    require(!h.events.failedCount && h.events.outputs.at(1).size() == reply && h.tier->demotions,
+            "a lane alone failed within its plan beside a tier that takes writes");
+  }
+}
+
+// A temporary tier has the base of every cold block, but no window parts.
+// The short points are below WriteBehind's threshold, so copy them directly.
+enum class WindowStart { Hit, Cancel, BetweenPasses };
+
+void startsBesideUnwrittenWindows(WindowStart scenario) {
+  test::EngineHarness h({.pages = 512, .pageBytes = 16, .extentPages = 16,
+                         .tier = test::TierOptions{.capacity = 256, .transferLimit = 16, .bytesPerMillisecond = 100},
+                         .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 16384},
+                         .window = CacheWindowPolicy{4, 5}});
+  h.model.decodeFinishes = false;
+  h.model.restoreControl->ready = true;
+  // Even all twelve 64-byte checkpoints together cannot supply a lane.
+  h.model.laneFootprintBytes = 1024;
+  h.model.statesLacked = [] { return std::nullopt; };
+  h.model.offloadTier = std::make_shared<test::OffloadControl>();
+  h.model.offloadTier->ready = true;
+  for (uint32_t id = 10; id < 22; ++id) {
+    const auto old = waitRequest(id, 513, id, 1);
+    h.engine.submit(old);
+    h.runUntilIdle();
+    const auto hit = h.cache.probe(old.prompt, {});
+    require(hit.cachedTokens() == 512, "the cold conversation has no checkpoint");
+    const uint64_t point = hit.restoredChain().back();
+    require(h.cache.persist(point) == PersistStatus::Started, "the cold copy did not start");
+    h.tier->complete();
+    static_cast<void>(h.cache.pollTransfers());
+    require(h.cache.persist(point) == PersistStatus::Durable, "the cold copy did not land");
+  }
+  // One unrelated reader must survive the exchange. Lane 2 will use a different prefix.
+  const std::vector<uint32_t> held(513, 21);
+  std::optional<CacheLookup> reader = h.cache.lookup(held, {});
+  require(reader->resumeBoundary() == 512, "the reader did not find its checkpoint");
+  h.engine.submit(waitRequest(1, 60, 1, 128));
+  h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not decode");
+  require(h.tier->writes.size() == 12 * 16 && std::ranges::all_of(h.tier->writes, [](const auto &write) {
+            return write.parts == kv::componentBit(kv::Component::Base);
+          }), "the temporary tier did not start with the base parts alone");
+  require(h.engine.snapshot().resources.pool.pagesFree < 64 && h.model.startStateBytes() == 1024,
+          "the next lane should need memory beside a nearly full cache");
+
+  auto &memory = *h.memory;
+  const uint64_t before = memory.total();
+  const size_t mark = memory.changes().size();
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  if (scenario == WindowStart::BetweenPasses) {
+    // Two requests arrive after the last host pass. The first must not
+    // spend the second's restore chain before the next pass sees it.
+    h.engine.collectLandings(h.now());
+    static_cast<void>(h.governor->controlPass(h.now()));
+    h.engine.submit(waitRequest(2, 60, 2, 64));
+    h.engine.submit(waitRequest(3, 513, 10, 64, 256));
+    for (int tick = 0; tick < 32; ++tick) {
+      h.tick();
+      h.advanceTo(h.now() + 5);
+    }
+    const auto first = std::ranges::find(h.events.startIds, 2);
+    const auto second = std::ranges::find(h.events.startIds, 3);
+    require(first < second && second != h.events.startIds.end() &&
+                h.events.starts.at(static_cast<size_t>(second - h.events.startIds.begin())) == 512,
+            "an exchange spent a queued start's recovery point between host passes");
+    memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+    h.governor->setPressure(MemoryPressure::Normal);
+    h.runUntilIdle();
+    require(!h.events.failedCount && h.governor->ledger().claims().empty(), "the queued starts did not drain");
+    return;
+  }
+  const bool cancel = scenario == WindowStart::Cancel;
+  h.engine.submit(waitRequest(2, 513, 11, 64));
+  if (cancel) {
+    // Return the funded lane before its first token. The next start can take
+    // its buffers from the pool, but still needs room for its own prompt.
+    for (int tick = 0; tick < 30 && h.events.startIds.back() != 2; ++tick)
+      settledTick(h);
+    require(h.events.startIds.back() == 2, "the funded lane did not start");
+    require(!h.events.outputs.contains(2), "the funded lane emitted a token before cancellation");
+    h.engine.cancel(2, h.now());
+  }
+  const uint32_t last = cancel ? 5 : 4;
+  for (uint32_t id = 3; id <= last; ++id)
+    h.engine.submit(waitRequest(id, 60, id, 64));
+  for (int tick = 0; tick < 60; ++tick)
+    settledTick(h);
+  require(h.engine.snapshot().scheduler.decodeBatchesByWidth[3] > 0, "the four lanes never decoded together");
+  const auto at = std::ranges::find(h.events.startIds, 2);
+  require(at != h.events.startIds.end() &&
+              h.events.startsFound[static_cast<size_t>(at - h.events.startIds.begin())].prefixTokens == 512,
+          "the exchange lost the queued prefix");
+  require(h.cache.probe(held, {}).cachedTokens() == 512, "the exchange evicted a reader's prefix");
+  reader.reset();
+  for (size_t i = mark; i < memory.changes().size(); ++i)
+    require(memory.changes()[i].totalAfter <= before, "a start spent memory before it was released");
+
+  memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+  h.governor->setPressure(MemoryPressure::Normal);
+  h.runUntilIdle();
+  require(!h.events.failedCount && h.governor->ledger().claims().empty(), "the starts did not drain");
+  require(h.engine.snapshot().cancelled == (cancel ? 1u : 0u) && h.events.outputs.at(1).size() == 128,
+          "the first request or its cancelled peer did not drain");
+  for (uint32_t id = cancel ? 3 : 2; id <= last; ++id)
+    require(h.events.outputs.at(id).size() == 64, "a lane lost progress under warning");
+}
+
+// Their states are on the SSD and their newest KV only in memory. A start the host refuses has that KV written and
+// waits for it, so that every next turn still finds its whole prefix.
+void startsBesideConversationsBetweenTurns(bool persistent) {
+  test::EngineHarness h({.pages = 512, .pageBytes = 16, .extentPages = 16,
+                         .tier = test::TierOptions{.capacity = 1024, .transferLimit = 16, .bytesPerMillisecond = 100,
+                                                   .persistent = persistent},
+                         .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 16384}});
+  h.model.decodeFinishes = false;
+  h.model.restoreControl->ready = true;
+  // The twelve conversations' KV, 3072 bytes, pays for three lanes and their prompts.
+  h.model.laneFootprintBytes = 512;
+  h.model.statesLacked = [] { return std::nullopt; };
+  h.model.offloadTier = std::make_shared<test::OffloadControl>();
+  h.model.offloadTier->ready = true;
+  std::vector<EngineRequest> old;
+  for (uint32_t id = 10; id < 22; ++id) {
+    old.push_back(waitRequest(id, 513, id, 1));
+    h.engine.submit(old.back());
+    h.runUntilIdle();
+  }
+  // Their states leave RAM through their writes, as other lanes' reply
+  // captures take them; their KV stays, with no copy.
+  for (int step = 0; step < 64 && h.cache.snapshot().stateCache.bytes; ++step) {
+    static_cast<void>(test::stateStep(h.cache));
+    static_cast<void>(h.cache.pollTransfers());
+  }
+  const auto found = [&] {
+    return std::ranges::all_of(old, [&](const EngineRequest &each) {
+      return h.cache.probe(each.prompt, {}).cachedTokens() == 512;
+    });
+  };
+  require(!h.cache.snapshot().stateCache.bytes && found() && h.tier->writes.empty(),
+          "the conversations did not rest with their states on the SSD and their KV in memory alone");
+  h.engine.submit(waitRequest(1, 60, 1, 128));
+  h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not decode");
+  auto &memory = *h.memory;
+  const uint64_t before = memory.total();
+  const size_t mark = memory.changes().size();
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  for (uint32_t id = 2; id <= 4; ++id)
+    h.engine.submit(waitRequest(id, 60, id, 64));
+  for (int tick = 0; tick < 60; ++tick)
+    settledTick(h);
+  require(h.engine.snapshot().scheduler.decodeBatchesByWidth[3] > 0,
+          "the four lanes never decoded together: " + std::to_string(h.events.startIds.size() - old.size()) +
+              " of 4 started, with " + std::to_string(h.tier->writes.size()) + " KV writes");
+  require(found(), "a start's exchange dropped the KV of a conversation between two turns");
+  require(!h.tier->writes.empty(), "the starts were paid without a write of the conversations' KV");
+  for (size_t i = mark; i < memory.changes().size(); ++i)
+    require(memory.changes()[i].totalAfter <= before, "a start spent memory before it was released");
+  memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+  h.governor->setPressure(MemoryPressure::Normal);
+  h.runUntilIdle();
+  require(!h.events.failedCount && found(), "a request failed, or a conversation lost its prefix after the warning");
+  // Alone under the warning a request is in service, not a start beside a
+  // lane: it exchanges nothing and passes the host.
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  h.engine.submit(waitRequest(5, 60, 5, 8));
+  h.runUntilIdle();
+  require(!h.events.failedCount && h.events.outputs.at(5).size() == 8 && found(),
+          "a request alone under the warning did not run, or cost a conversation its prefix");
+}
+
+void testAnExchangeWritesTheKvOfConversationsBetweenTurns() { startsBesideConversationsBetweenTurns(false); }
+
+void testAnExchangeWritesTheKvOfConversationsBetweenTurnsOfAPersistentCache() {
+  startsBesideConversationsBetweenTurns(true);
+}
+
 bool live(const Engine &engine, uint64_t id) {
   return std::ranges::any_of(engine.snapshot().activeRequests,
                              [&](const ActiveRequestSnapshot &active) { return active.id == id; });
@@ -1342,12 +2099,8 @@ private:
   std::map<uint64_t, uint32_t> counts_;
 };
 
-// The 48g's go-back (request 237): a cold request is admitted while another conversation sits between its turns,
-// whose turns then arrive back to back, each nearly all cached. Short beside one of them, the go-back yields; it
-// resumes alone, and its count meets its need with nothing taken while its attempt is refused again. It waits and
-// counts again, takes the other conversation's cached prefix it needs, and is served; the turns after it wait
-// behind it, and it yields to none of them. Failed at that count, it ended with capacity_exhausted, its message saying
-// every cached prefix was evicted while the other conversation's was still in memory.
+// Alone, its count meets its need while its attempt is refused again: it waits, takes the other conversation's prefix
+// and is served before the turns behind it.
 void testAGoBackShortBesideAConversationWaitsAndIsServed() {
   auto owned = waitHarness();
   test::EngineHarness &harness = *owned;
@@ -1393,10 +2146,7 @@ void testAGoBackShortBesideAConversationWaitsAndIsServed() {
               " times: after it waited it yielded to turns sent after it");
 }
 
-// A request that has waited for memory yields to none sent after it. Beside a long reply the cold prompt yields once,
-// as the rank chooses (decoding first); it resumes alone, and the reply's conversation's next turn, sent after it,
-// starts beside it on its cached prefix: once the two do not fit, the turn yields, not the prompt that waited. Ranked
-// by its completed work alone, the prompt yielded again, to every decode sent after it.
+// It yields once, to the lane that decodes; once it waited, it leads by its arrival.
 void testARequestThatWaitedYieldsToNoneSentAfterIt() {
   auto owned = waitHarness();
   test::EngineHarness &harness = *owned;
@@ -1441,9 +2191,7 @@ bool runArmingTheOneLeftAlone(test::EngineHarness &harness, PhantomRoom &phantom
   return armed;
 }
 
-// Two requests that each fit alone and not together, in each order of arrival: the one short beside the other waits,
-// and once the other has ended it is served alone though its count meets its need in error once; neither yields
-// twice. Failed at that count, the one that waited ended with capacity_exhausted.
+// Though the waiting one's count, once alone, meets its need in error once.
 void testTwoRequestsThatDoNotFitTogetherBothComplete() {
   for (const bool longFirst : {true, false}) {
     auto owned = waitHarness();
@@ -1485,11 +2233,7 @@ void testThreeRequestsOfWhichNoTwoFitAllComplete() {
                 " times");
 }
 
-// A request that cannot fit even alone, with every cached unit it may take taken, fails at once with
-// capacity_exhausted, the only one of these requests that fails. Its message says every cached prefix was evicted
-// where the cache holds none, the conversation's next turn finding none of its prefix; where a lookup holds that
-// prefix, the message names the cached pages that stay and why it could not take them. It lacked memory, and
-// says the prompt tokens memory holds it: fewer than its own, within the 512 pages of the limit.
+// The message says that every cached prefix was evicted only where the cache holds none.
 void testARequestThatCannotFitAloneFailsAtOnceWithATrueMessage() {
   for (const bool held : {false, true}) {
     auto owned = waitHarness();
@@ -1542,10 +2286,7 @@ void testARequestThatCannotFitAloneFailsAtOnceWithATrueMessage() {
   }
 }
 
-// An image whose vision memory and prompt's KV cannot fit together in what a lone request may take is refused at
-// once, before its start takes anything: no lane, no claim, no cached prefix evicted. It lacked memory beside its
-// images, and says the tokens of KV that fit beside them and the 99 prompt tokens they hold with a token of output; a
-// smaller image is served.
+// It says how many prompt tokens fit beside its images; a smaller image is served.
 void testAnImageThatCannotFitIsRefusedBeforeItTakesAnything() {
   HarnessOptions options{.pages = 64};
   // The plan's lone request holds 1,000 tokens beside 4 KiB of images, 100 beside more.
@@ -1568,7 +2309,8 @@ void testAnImageThatCannotFitIsRefusedBeforeItTakesAnything() {
   require(harness.now() == submitted && !harness.model.requests.contains(2),
           "the image that cannot fit began a lane before it was refused");
   const std::string &message = harness.events.failureDetails.front().first;
-  require(message.find("holds the KV of 100 tokens, fewer than its 300") != std::string::npos &&
+  require(message.find("holds the KV of 100 tokens, fewer than the 300 of its tokens that take KV beside them") !=
+                  std::string::npos &&
               harness.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 99},
           "the image's refusal does not name what fits beside its images: " + message);
   // The conversation cached before it lost nothing.
@@ -1582,9 +2324,54 @@ void testAnImageThatCannotFitIsRefusedBeforeItTakesAnything() {
           "an image that fits beside its prompt was not served");
 }
 
-// A lone request whose every count meets its need in error, so that its attempts are refused again at each try,
-// retries once a backoff until the resource wait's limit and ends there with resource_timeout, its text true:
-// memory did not become available. Failed at its first refusal, it ended with capacity_exhausted at once.
+// The image's memory is reclaimable once its last rows are written, so a prompt that starts with it is served.
+void testAPromptTakesKvBesideItsImagesOnlyThroughTheirCommand() {
+  HarnessOptions options{.pages = 256};
+  // The plan's lone request holds 10,000 tokens beside 4 KiB of images, 3,000 beside more.
+  options.engine.residentTokensBeside = [](uint64_t bytes) { return bytes > 4096 ? uint64_t{3000} : 10'000; };
+  test::EngineHarness harness(std::move(options));
+  harness.model.imageBytes = 600 * 1024;
+  const auto withImage = [&](uint64_t id, uint32_t at) {
+    EngineRequest value = waitRequest(id, 4000, 7 + static_cast<uint32_t>(id), 8);
+    value.images = {{at, 16, 8, 8, id, id}};
+    value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
+    return value;
+  };
+  harness.engine.submit(withImage(1, 0));
+  harness.runUntilIdle();
+  require(harness.events.failedCount == 0 && harness.events.completedCount == 1,
+          "a prompt of 4,000 tokens whose image comes first was not served beside 3,000 tokens' room past its image");
+  harness.engine.submit(withImage(2, 3984));
+  harness.runUntilIdle();
+  require(harness.events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+              !harness.model.requests.contains(2) &&
+              harness.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 2999},
+          "a prompt of 4,000 tokens whose image comes last was not refused before it took anything");
+}
+
+// Alone at the limit, a prompt goes on in the rows that fit only where its images' memory is still to come back.
+void testALonePromptAtTheLimitTakesFewerRowsForItsImages() {
+  constexpr uint64_t kPage = 4096, kImages = 80 * kPage;
+  for (const bool images : {true, false}) {
+    test::EngineHarness harness({.pages = 256, .memory = test::FakeMemory::Config{},
+                                 .limits = {.limitBytes = 140 * kPage}});
+    harness.memory->hold("images", kImages);
+    EngineRequest value = waitRequest(1, 4000, 7, 8);
+    if (images) {
+      value.images = {{0, 16, 8, 8, 1, 1}};
+      value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
+    }
+    harness.engine.submit(std::move(value));
+    harness.runUntil([&] { return harness.model.prefillRows || harness.events.failedCount; }, "no command ran");
+    harness.memory->release("images", kImages);
+    harness.runUntilIdle();
+    require(harness.events.completedCount == images && bool(harness.model.prefillRows) == images,
+            images ? "a prompt whose first command did not fit whole beside its images was refused"
+                   : "a prompt that nothing gives memory back ran a shorter command");
+  }
+}
+
+// With resource_timeout, not capacity_exhausted: memory did not become available.
 void testALoneRetryOnACountThatNeverHoldsEndsAtTheResourceWait() {
   auto owned = waitHarness();
   test::EngineHarness &harness = *owned;
@@ -1666,9 +2453,7 @@ void testALoneConversationRunsAsWithMemoryToSpare() {
               std::to_string(spare->commands().size()));
 }
 
-// A start refused memory that lands later holds no room on its claim from the pass in which the scheduler declines
-// it, while a prompt that leads it prefills. Wanted and refused again, its claim waits again, its wait's age kept from
-// its first refusal, within the resource wait limit from its first wait only.
+// Refused again, it waits again, its age kept from the first refusal.
 void testADeclinedRefusalHoldsNoClaimRoom() {
   for (const bool pastLimit : {false, true}) {
     LandingUnit landing{1ULL << 30};
@@ -1770,9 +2555,7 @@ void testAStartReleasesAnIdleArenaBesideADecodingLane() {
       {.pages = 64,
        .memory = test::FakeMemory::Config{},
        .limits = {.limitBytes = 3 * kChunk + kArena + kState + 2 * kExtent + kExtent}});
-  // The store: three units, one its floor, of the four that would hold every
-  // expert, which nothing misses. The arena: one unit, which the next image's
-  // start builds again.
+  // Three units, one its floor, of the four that would hold every expert.
   test::FakeElasticPool experts("experts", *harness.memory, kChunk, 1, 3, 4, 3);
   test::FakeElasticPool arena("vision_arena", *harness.memory, kArena, 0, 1, 1, 1);
   arena.rebuildOnly = true;
@@ -1807,9 +2590,6 @@ void testAnImageStartKeepsItsArenaAndGivesBackIdleRows() {
       {.pages = 64,
        .memory = test::FakeMemory::Config{},
        .limits = {.limitBytes = 3 * kChunk + 2 * kCache + kState + 2 * kExtent + kExtent}});
-  // The store as testAStartReleasesAnIdleArenaBesideADecodingLane's. The
-  // arena and the rows: one unit each, built again by an image's start and
-  // encode.
   test::FakeElasticPool experts("experts", *harness.memory, kChunk, 1, 3, 4, 3);
   test::FakeElasticPool arena("vision_arena", *harness.memory, kCache, 0, 1, 1, 1);
   test::FakeElasticPool rows("embeddings", *harness.memory, kCache, 0, 1, 1, 1);
@@ -1904,9 +2684,7 @@ void testADecodeGapOnExpertReadsIsAnSsdWait() {
               std::to_string(counted.gaps[at(GapCause::Other)]) + " under no cause");
 }
 
-// A decode gap ended by a command that read spilled K/V from the SSD, hot blocks its lane missed, counts as an SSD
-// wait; one ended by a command whose lane found every hot block in memory counts as none, however long the
-// command took.
+// However long the command took.
 void testADecodeGapIsAnSsdWaitOnlyWhenItsHotBlocksMissed() {
   for (const bool missed : {false, true}) {
     test::EngineHarness harness({.pages = 1024, .timing = &test::kM6FlashNextQ2});
@@ -1995,6 +2773,30 @@ void testCopiesAheadForRegrowthStayWithinAUnit() {
 
 std::span<const test::TestCase> rulesTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testAStartPaysForThePrefixItActuallyRestoresAndWholeExtents",
+       testAStartPaysForThePrefixItActuallyRestoresAndWholeExtents},
+      {"testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort", testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort},
+      {"testAStartPaysALaggingHostWithOneStoreChunk", testAStartPaysALaggingHostWithOneStoreChunk},
+      {"testAnExchangeStillPricesPooledStartsAcrossAPreemption",
+       testAnExchangeStillPricesPooledStartsAcrossAPreemption},
+      {"testReplyCapturesDoNotStartAPromptTheCacheCannotPayFor",
+       testReplyCapturesDoNotStartAPromptTheCacheCannotPayFor},
+      {"testPooledStartsAfterAnExchangeSurviveCancellation",
+       testPooledStartsAfterAnExchangeSurviveCancellation},
+      {"testAStartUnderWarningUsesOnlyMemoryItCanReclaimNow", testAStartUnderWarningUsesOnlyMemoryItCanReclaimNow},
+      {"testColdStartsKeepHistoryAsWindowsAdvance", testColdStartsKeepHistoryAsWindowsAdvance},
+      {"testAWindowDiscountDoesNotMakeAPooledStartFit", testAWindowDiscountDoesNotMakeAPooledStartFit},
+      {"testAWindowedStartPaysForGrowthBesideAPendingWrite", testAWindowedStartPaysForGrowthBesideAPendingWrite},
+      {"testALoneWindowedLaneReachesItsPlanBesideTheTier", testALoneWindowedLaneReachesItsPlanBesideTheTier},
+      {"testMissingWindowCopiesDoNotStrandStartsUnderWarning",
+       [] { startsBesideUnwrittenWindows(WindowStart::Hit); }},
+      {"testPooledStartAfterCancellationBesideUnwrittenWindows",
+       [] { startsBesideUnwrittenWindows(WindowStart::Cancel); }},
+      {"testAnExchangeWritesTheKvOfConversationsBetweenTurns", testAnExchangeWritesTheKvOfConversationsBetweenTurns},
+      {"testAnExchangeWritesTheKvOfConversationsBetweenTurnsOfAPersistentCache",
+       testAnExchangeWritesTheKvOfConversationsBetweenTurnsOfAPersistentCache},
+      {"testAnExchangeLeavesAQueuedStartsChainBetweenHostPasses",
+       [] { startsBesideUnwrittenWindows(WindowStart::BetweenPasses); }},
       {"testALowerPriorityClaimTakesNothingAHigherPriorityLaneNeeds",
        testALowerPriorityClaimTakesNothingAHigherPriorityLaneNeeds},
       {"testASpillLanesIndexPagesAreClaimedAtItsPriority", testASpillLanesIndexPagesAreClaimedAtItsPriority},
@@ -2003,6 +2805,7 @@ std::span<const test::TestCase> rulesTests() {
        testALaneOfACommandTakenOutsidePreparationEndsAtTheNextTick},
       {"testLandingPaysItsOwnerFirst", testLandingPaysItsOwnerFirst},
       {"testQuotaWaitIsNotAMemoryClaim", testQuotaWaitIsNotAMemoryClaim},
+      {"testStreamsGrowBesideAWaitingPromptSentBeforeThem", testStreamsGrowBesideAWaitingPromptSentBeforeThem},
       {"testALaneBelowAWaitingClaimTakesWhatItLacksBeyondTheHeldPages",
        testALaneBelowAWaitingClaimTakesWhatItLacksBeyondTheHeldPages},
       {"testARestoredStateIsPromotedInAClaim", testARestoredStateIsPromotedInAClaim},
@@ -2031,6 +2834,7 @@ std::span<const test::TestCase> rulesTests() {
       {"testALeftOutLaneHoldsRoomForTheLimitFromItsFirstWait", testALeftOutLaneHoldsRoomForTheLimitFromItsFirstWait},
       {"testADeclinedRefusalHoldsNoClaimRoom", testADeclinedRefusalHoldsNoClaimRoom},
       {"testALoneLaneGrowsIntoThePooledLaneBuffers", testALoneLaneGrowsIntoThePooledLaneBuffers},
+      {"testAnIdleEnginesPoolKeepsTheNextLanesBuffers", testAnIdleEnginesPoolKeepsTheNextLanesBuffers},
       {"testTheRequestAfterAWholeContextLaneTakesItsCachedPages",
        testTheRequestAfterAWholeContextLaneTakesItsCachedPages},
       {"testRequestsNearTheWholeContextOnASharedPrefixAllComplete",
@@ -2043,6 +2847,9 @@ std::span<const test::TestCase> rulesTests() {
        testARequestThatCannotFitAloneFailsAtOnceWithATrueMessage},
       {"testAnImageThatCannotFitIsRefusedBeforeItTakesAnything",
        testAnImageThatCannotFitIsRefusedBeforeItTakesAnything},
+      {"testAPromptTakesKvBesideItsImagesOnlyThroughTheirCommand",
+       testAPromptTakesKvBesideItsImagesOnlyThroughTheirCommand},
+      {"testALonePromptAtTheLimitTakesFewerRowsForItsImages", testALonePromptAtTheLimitTakesFewerRowsForItsImages},
       {"testALoneRetryOnACountThatNeverHoldsEndsAtTheResourceWait",
        testALoneRetryOnACountThatNeverHoldsEndsAtTheResourceWait},
       {"testAWaitEndsAtTheClientsDeadline", testAWaitEndsAtTheClientsDeadline},

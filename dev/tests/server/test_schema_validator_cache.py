@@ -3,7 +3,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from jsonschema import SchemaError
+from jsonschema import SchemaError, ValidationError
+from referencing import Resource
 
 from server import schema_validation as validation
 from server import tool_schema
@@ -75,8 +76,9 @@ class ValidatorCacheTests(unittest.TestCase):
         self.assertEqual(validation._validator_cache.bytes, 0)
 
     def test_unevaluated_properties_cannot_reach_unbounded_patterns(self):
-        # jsonschema matches these patterns with the standard-library engine,
-        # which has no time limit, however the keywords are connected.
+        # jsonschema would match these patterns with the standard-library engine,
+        # which has no time limit; unevaluatedProperties is let be instead,
+        # however the keywords are connected.
         patterns = {"patternProperties": {"^(a+)+$": {"type": "integer"}}}
         closed = {"unevaluatedProperties": False}
         draft = {"$schema": "https://json-schema.org/draft/2019-09/schema"}
@@ -86,19 +88,17 @@ class ValidatorCacheTests(unittest.TestCase):
             {"$ref": "#/x-stash", "x-stash": patterns, **closed},
             {**draft, **patterns, **closed},
         ):
-            with self.subTest(schema=schema), self.assertRaises(APIError) as caught:
-                self.build(schema)
-            self.assertEqual(caught.exception.status, 400)
-        self.assertFalse(validation._validator_cache)
-        self.assertFalse(self.build(patterns).is_valid({"aa": "1"}))
-        validator = self.build({"properties": {"a": {}}, **closed})
-        self.assertTrue(validator.is_valid({"a": 1}))
-        self.assertFalse(validator.is_valid({"b": 1}))
+            with (
+                self.subTest(schema=schema),
+                mock.patch("re.search", side_effect=AssertionError),
+            ):
+                validator = self.build(schema)
+                self.assertTrue(validator.is_valid({"aa": 1, "b": 1}))
+                self.assertFalse(validator.is_valid({"aa": "1"}))
 
     def test_references_keep_patterns_bounded(self):
-        # A reference into an unknown keyword reaches a $schema the build
-        # leaves, and jsonschema would validate there with that dialect's
-        # class, which matches patterns with the unbounded standard engine.
+        # jsonschema validates past a $schema the build leaves with that dialect's own
+        # class, which matches with re.
         for container, dialect in (
             ("$defs", "https://json-schema.org/draft/2020-12/schema"),
             ("x-stash", "https://json-schema.org/draft/2020-12/schema"),
@@ -115,6 +115,262 @@ class ValidatorCacheTests(unittest.TestCase):
             ):
                 validator.is_valid("aa")
 
+    def refuse(self, schema, refusal):
+        with self.assertRaises(APIError) as caught:
+            tool_schema.normalize_response_format(
+                {"type": "json_schema", "json_schema": {"schema": schema}}
+            )
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(caught.exception.code, "invalid_request_error")
+        self.assertIn(refusal, caught.exception.message)
+
+    def test_patterns_are_refused_past_the_repeats_validation_compiles(self):
+        # The regex module writes out each counted repeat as it compiles, beyond any
+        # time limit.
+        limit = validation.MAX_PATTERN_REPETITIONS
+        repeats = f"repeat more than {limit} items"
+        # check_schema holds a pattern keyword to what re reads, but not a draft 4
+        # patternProperties key.
+        draft4 = {"$schema": "http://json-schema.org/draft-04/schema#"}
+        for schema, refusal in (
+            ({"type": "string", "pattern": f"x|a{{{limit + 1}}}"}, repeats),
+            # A class is written out member by member.
+            ({"pattern": f"x|[ac]{{{limit // 2 + 1}}}"}, repeats),
+            ({"patternProperties": {"^x$|a{100000000}": {}}}, repeats),
+            ({"pattern": "x|(?:(?:a{1000}){1000}){1000}"}, repeats),
+            # '+' writes out what it repeats twice.
+            ({"pattern": "x|" + "(?:" * 30 + "a" + ")+" * 30}, repeats),
+            # The regex module keeps the members and branches re's parser
+            # merges.
+            ({"pattern": "x|[" + "a-z" * 1000 + "]{10}"}, repeats),
+            ({"pattern": "x|(?:" + "|".join("a" * 1000) + "){10}"}, repeats),
+            (
+                {
+                    "properties": {
+                        "a": {"pattern": f"a{{{limit // 2 + 1}}}"},
+                        "b": {"pattern": f"b{{{limit // 2}}}"},
+                    }
+                },
+                repeats,
+            ),
+            # The regex module reads a count where re reads text.
+            ({"pattern": "(?x)x|a{1 00000000}"}, repeats),
+            ({**draft4, "patternProperties": {r"\p{L}|a{100000000}": {}}}, repeats),
+            # It compiles the group again for the call in the look-behind,
+            # and again for the one under a fuzzy match.
+            (
+                {
+                    **draft4,
+                    "patternProperties": {"x|(a{4000})(?<=(?1))(?:(?1)){e<=1}": {}},
+                },
+                repeats,
+            ),
+            # Each \X is six items.
+            ({**draft4, "patternProperties": {r"x|\X{1700}": {}}}, repeats),
+            # Nested deeper than its parser recurses here.
+            ({**draft4, "patternProperties": {"(?:" * 300 + ")" * 300: {}}}, "deep"),
+            ({**draft4, "patternProperties": {"(?:" * 600 + ")" * 600: {}}}, "deep"),
+            # Full case folding writes out a class as a branch of every
+            # character it holds that folds to several.
+            ({**draft4, "patternProperties": {"(?fi)x|[ß-ﬀ]": {}}}, "folds case"),
+        ):
+            with self.subTest(schema=schema):
+                self.refuse(schema, refusal)
+        self.assertFalse(validation._validator_cache)
+        # A pattern used twice is compiled once, and the characters a pattern
+        # spells are not counted.
+        pattern = f"x|a{{{limit}}}"
+        twice = {"properties": {"a": {"pattern": pattern}, "b": {"pattern": pattern}}}
+        self.assertTrue(self.build(twice).is_valid({"a": "x"}))
+        words = "|".join(f"w{index:04}" for index in range(2000))
+        self.assertTrue(self.build({"pattern": f"^(?:{words})$"}).is_valid("w1999"))
+        email = r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$"
+        self.assertTrue(self.build({"pattern": email}).is_valid("a@b.io"))
+        # A call in the group's own direction compiles no copy.
+        for key in ("x|(a{4000})(?1)", r"x|\X{1600}"):
+            self.build({**draft4, "patternProperties": {key: {}}})
+
+    def test_patterns_are_counted_no_further_than_the_bound(self):
+        # The regex module compiles a group again for a call from a look-behind or under
+        # a fuzzy match.
+        limit = validation.MAX_PATTERN_REPETITIONS
+        calls = "".join(f"(?<=(?{i}))(?:(?{i})){{e<=1}}" for i in range(1, 21))
+        pattern = "x|" + "(" * 20 + "a" * 2000 + ")" * 20 + calls
+        # Each item of a copy counts one.
+        self.assertEqual(validation._repetitions(pattern), limit + 1)
+        # Nor are a schema's patterns counted past the bound in all: the first
+        # two of these pass it.
+        schema = {
+            "properties": {
+                name: {"pattern": f"{name}|a{{{limit // 2 + 1}}}"} for name in "abc"
+            }
+        }
+        with mock.patch.object(
+            validation, "_repetitions", wraps=validation._repetitions
+        ) as counted:
+            self.refuse(schema, "repeat more than")
+        self.assertEqual(counted.call_count, 2)
+
+    def test_patterns_count_where_validation_reaches_them(self):
+        # Validation compiles the patterns of each schema it evaluates, where
+        # a schema can stand or a $ref leads, under any key.
+        reached = {"type": "string", "pattern": "x|a{100000000}"}
+        schemas = "#/components/schemas/"
+        root = "https://example.com/root"
+        for schema in (
+            {
+                "$ref": schemas + "A",
+                "components": {"schemas": {"A": {"$ref": schemas + "B"}, "B": reached}},
+            },
+            {"$ref": "#/examples/0", "examples": [reached]},
+            # a reads its $ref against its own $id.
+            {
+                "$id": "https://example.com/root",
+                "x-stash": {},
+                "$defs": {
+                    "a": {
+                        "$id": "https://example.com/a",
+                        "$ref": "#/x-stash",
+                        "x-stash": reached,
+                    }
+                },
+                "$ref": "#/$defs/a",
+            },
+            {"$ref": "#/x-stash", "x-stash": {"allOf": [reached]}},
+            # additionalProperties matches a key to each pattern a list names.
+            {
+                "$ref": "#/x-stash",
+                "x-stash": {
+                    "additionalProperties": False,
+                    "patternProperties": ["x|a{100000000}"],
+                },
+            },
+            # Under the root's URI a $ref finds the root until a lookup crawls
+            # the document, and then the last resource crawling finds there.
+            {
+                "$id": root,
+                "properties": {"a": {"$ref": "#/x-stash"}},
+                "x-stash": reached,
+                "$defs": {"again": {"$id": root, "x-stash": {}}},
+            },
+            {
+                "$id": root,
+                "properties": {"a": {"$ref": "#start"}},
+                "x-stash": {},
+                "$defs": {
+                    "start": {"$anchor": "start", "$ref": "#/x-stash"},
+                    "again": {"$id": root, "x-stash": reached},
+                },
+            },
+            # Crawling fails on an $id that is no URI, but a pointer into the
+            # root needs no crawl.
+            {
+                "$id": root,
+                "properties": {"a": {"$ref": "#/x-stash"}},
+                "x-stash": reached,
+                "$defs": {"bad": {"$id": "http://["}},
+            },
+        ):
+            with self.subTest(schema=schema):
+                self.refuse(schema, "repeat more than")
+        # Data is no schema, and neither is what nothing reaches.
+        unreached = {"pattern": "x|a{100000000}"}
+        for schema in (
+            {"examples": [unreached, {"pattern": ":-)"}, {"pattern": r"\p{L}+"}]},
+            {"properties": {"a": {"default": unreached, "enum": [unreached]}}},
+            {"$defs": {"unused": unreached}},
+            # Validation lets both be.
+            {"$ref": "#/x-stash", "x-stash": {"not": unreached}},
+            {"$ref": "#/x-stash", "x-stash": {"dependentSchemas": {"a": unreached}}},
+            # Nothing reads b's $id, so its $ref is to nothing.
+            {
+                "properties": {"p": {"$ref": "#/x/b"}},
+                "x": {
+                    "b": {
+                        "$id": "https://example.com/b",
+                        "properties": {"q": {"$ref": "#/c"}},
+                        "c": unreached,
+                    }
+                },
+            },
+            # Nor can validation follow a pointer by a name into a list.
+            {"anyOf": [{"type": "integer"}, {"$ref": "#/x/y"}], "x": [unreached]},
+            # Nor an anchor, where crawling fails on an $id that is no URI.
+            {
+                "$id": root,
+                "properties": {"a": {"$ref": "#start"}},
+                "$defs": {
+                    "start": {"$anchor": "start", **unreached},
+                    "bad": {"$id": "http://["},
+                },
+            },
+        ):
+            with self.subTest(schema=schema):
+                self.build(schema)
+        # A boolean schema holds no pattern.
+        self.assertTrue(self.build(True).is_valid({"a": "x"}))
+        self.assertFalse(self.build(False).is_valid(1))
+        # Validation raises at t's $ref, to a $dynamicAnchor in a scope no crawl
+        # registers, and goes no further.
+        anchored = {
+            "$id": root,
+            "type": "object",
+            "properties": {"p": {"type": "integer"}},
+            "allOf": [{"properties": {"q": {"$ref": "#/x/s"}}}],
+            "x": {
+                "s": {
+                    "properties": {
+                        "a": {
+                            "$id": "https://example.com/elsewhere",
+                            "$ref": root + "#/$defs/t",
+                        }
+                    }
+                }
+            },
+            "$defs": {
+                "t": {"$ref": "#node"},
+                "n": {"$dynamicAnchor": "node", "type": "string"},
+            },
+        }
+        self.assertTrue(self.build(anchored).is_valid({"p": 1}))
+        # re cannot read an OpenAPI name pattern, and llguidance compiles it.
+        name = {"type": "string", "pattern": r"^[\p{L} '-]+$"}
+        validator = self.build(
+            {"$ref": schemas + "Name", "components": {"schemas": {"Name": name}}}
+        )
+        self.assertTrue(validator.is_valid("José"))
+        self.assertFalse(validator.is_valid("J0"))
+        # It takes '/users/{id}' for a fuzzy match's limits; '(?u)(?a)' and '(?V0)(?V1)'
+        # contradict themselves.
+        for pattern in ("/users/{id}", "*.py", "a)", "(?u)(?a)", "(?V0)(?V1)"):
+            with self.subTest(pattern=pattern):
+                self.build({"$ref": "#/x-stash", "x-stash": {"pattern": pattern}})
+
+    def test_the_walk_crawls_the_document_once(self):
+        # referencing crawls it whole on each lookup from a registry it has not crawled.
+        anchored = {
+            "properties": {f"p{i}": {"$ref": f"#a{i}"} for i in range(50)},
+            "$defs": {f"d{i}": {"$anchor": f"a{i}"} for i in range(50)},
+        }
+        bundled = {
+            "$id": "https://example.com/root",
+            "properties": {f"p{i}": {"$ref": f"d{i}"} for i in range(50)},
+            "$defs": {f"d{i}": {"$id": f"d{i}"} for i in range(50)},
+        }
+        for schema in (anchored, bundled):
+            with (
+                self.subTest(schema=schema),
+                mock.patch.object(
+                    Resource,
+                    "subresources",
+                    autospec=True,
+                    side_effect=Resource.subresources,
+                ) as crawled,
+            ):
+                self.build(schema)
+            # The root, its 50 properties and its 50 definitions.
+            self.assertEqual(crawled.call_count, 101)
+
     def test_references_keep_their_dialect(self):
         # The draft-07 target's items list is a schema per position, which
         # the document's 2020-12 dialect would refuse.
@@ -126,6 +382,18 @@ class ValidatorCacheTests(unittest.TestCase):
         validator = self.build({"$ref": "#/x-stash/s", "x-stash": {"s": target}})
         self.assertTrue(validator.is_valid(["a"]))
         self.assertFalse(validator.is_valid(["a", 1]))
+        # A schema both dialects reach is read in each: draft 7 reads no
+        # prefixItems, so its items holds every item.
+        validator = self.build(
+            {
+                "allOf": [{"$ref": "#/$defs/t"}, {"$ref": "#/x-stash/s"}],
+                "$defs": {"t": {"prefixItems": [{}], "items": False}},
+                "x-stash": {"s": {**target, "allOf": [{"$ref": "#/$defs/t"}]}},
+            }
+        )
+        validator.validate([])
+        with self.assertRaises(ValidationError):
+            validator.validate(["a"])
 
     def test_caller_mutation_does_not_change_cached_validator(self):
         schema = {"properties": {"x": {"type": "integer"}}}
@@ -223,10 +491,9 @@ class SchemaCheckCacheTests(unittest.TestCase):
                     self.assertEqual(checked.bytes, sum(len(key) for key in checked))
 
     def test_tools_take_schemas_only_a_validator_could_not_evaluate(self):
-        # Calls are not validated, so a strict tool's schema need only be
-        # valid; a response format is, and refuses what jsonschema would
-        # evaluate without bounds.
-        schema = {"patternProperties": {"^a": {}}, "unevaluatedProperties": False}
+        # Calls are not validated, so a strict tool's schema need only be valid.
+        draft = {"$schema": "http://json-schema.org/draft-07/schema#"}
+        schema = {"type": "object", "properties": {"a": draft}}
         self.tools(schema, strict=True)
         with self.assertRaises(APIError):
             tool_schema.normalize_response_format(
@@ -236,21 +503,13 @@ class SchemaCheckCacheTests(unittest.TestCase):
 
 class PatternCheckCacheTests(unittest.TestCase):
     def test_pattern_checks_are_kept_within_a_byte_budget(self):
-        # A request's patterns may be as large as its body. The checks of
-        # those the grammar compiler takes are kept within a budget of the
-        # patterns' bytes as well as of their count: one larger than the
-        # budget is not kept, and one that would outgrow it drops the least
-        # recently used.
-        validate = tool_schema.LLMatcher.validate_grammar
+        # One larger than the budget is not kept.
+        compiled = validation.LLMatcher
         with (
-            mock.patch.object(
-                tool_schema,
-                "_pattern_checks",
-                LRUCache(4096, tool_schema.PATTERN_CHECK_CACHE_SIZE),
-            ),
-            mock.patch.object(tool_schema, "LLMatcher") as matcher,
+            empty_cache("_pattern_checks", 4096),
+            mock.patch.object(validation, "LLMatcher") as matcher,
         ):
-            matcher.validate_grammar.side_effect = validate
+            matcher.side_effect = compiled
             for pattern, checks in (
                 ("a" * 1500, 1),
                 ("a" * 1500, 1),
@@ -261,5 +520,9 @@ class PatternCheckCacheTests(unittest.TestCase):
                 ("d" * 1500, 5),
                 ("a" * 1500, 6),
             ):
-                self.assertTrue(tool_schema._grammar_takes_pattern(pattern))
-                self.assertEqual(matcher.validate_grammar.call_count, checks)
+                self.assertTrue(validation._grammar_takes_pattern(pattern))
+                self.assertEqual(matcher.call_count, checks)
+
+    def test_a_pattern_the_compiler_panics_on_stays_out_of_the_grammar(self):
+        pattern = "^((.|[\u4e00-\u9fff]|é|[À-ÿ])|[À-ÿ])$"
+        self.assertFalse(validation._grammar_takes_pattern(pattern))

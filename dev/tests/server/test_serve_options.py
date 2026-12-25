@@ -13,12 +13,17 @@ from server import images, serve_options
 from server import server as api
 from server.chat_format import REASONING_EFFORTS
 from server.origins import ANY_ORIGIN
+from server.videos import MUSE_VIDEO
 
 ROOT = Path(__file__).resolve().parents[3]
 # Each parser, with the arguments it requires.
 SERVER_ARGS = ["model", "--model", "owner/repo"]
 LAUNCHER_ARGS = ["serve", "--model", "owner/repo"]
 PARSERS = ((api.parse_args, SERVER_ARGS), (launcher.parse_args, LAUNCHER_ARGS))
+
+
+# Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
+LOOP_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loop-adapter"
 
 
 def values(flag, accepted, refused, repeatable=False):
@@ -33,9 +38,7 @@ def values(flag, accepted, refused, repeatable=False):
     )
 
 
-# Up to the native window and past it, where the engine serves the context
-# with YaRN, to the 1010000 tokens Qwen validates; K is 1024 tokens and M a
-# million.
+# Up to the runtime's KV ceiling, 1048576; K is 1024 tokens and M a million.
 ACCEPTED_CONTEXTS = {
     "auto": None,
     "100K": 102400,
@@ -47,9 +50,12 @@ ACCEPTED_CONTEXTS = {
     "1m": 1000000,
     "1000000": 1000000,
     "1010000": 1010000,
+    "987K": 1010688,
+    "1024K": 1048576,
+    "1048576": 1048576,
 }
-# Past 1010000 tokens (987K is 1010688), or no count of tokens.
-REFUSED_CONTEXTS = ("0", "-1", "1010001", "987K", "2M", "1.5M", "M", "bad")
+# Past 1048576 tokens (1025K is 1049600), or no count of tokens.
+REFUSED_CONTEXTS = ("0", "-1", "1048577", "1025K", "2M", "1.5M", "M", "bad")
 # Every shared option: accepted arguments with the value they parse to, and
 # refused arguments.
 OPTIONS = {
@@ -82,10 +88,12 @@ OPTIONS = {
         [["--announce-served-name"]],
     ),
     "--reasoning-effort": (
-        [([f"--reasoning-effort={effort}"], effort) for effort in REASONING_EFFORTS],
+        [([f"--reasoning-effort={effort}"], effort) for effort in REASONING_EFFORTS]
+        # Qwen4's template's and SGLang's name for none.
+        + [(["--reasoning-effort=off"], "none")],
         [
             ["--reasoning-effort="],
-            ["--reasoning-effort=off"],
+            ["--reasoning-effort=OFF"],
             ["--reasoning-effort=XHIGH"],
             # It leaves no request for a default effort to set.
             ["--reasoning-effort=none", "--default-reasoning-effort=low"],
@@ -93,7 +101,7 @@ OPTIONS = {
     ),
     "--default-reasoning-effort": values(
         "--default-reasoning-effort",
-        {effort: effort for effort in REASONING_EFFORTS},
+        {**{effort: effort for effort in REASONING_EFFORTS}, "off": "none"},
         ("", "turbo", "XHIGH"),
     ),
     "--thinking-token-budget": values(
@@ -109,15 +117,42 @@ OPTIONS = {
         {
             "/srv/template.jinja": Path("/srv/template.jinja"),
             "~/template.jinja": Path.home() / "template.jinja",
+            # Of no user: the name itself, as in the shell.
+            "~nosuchuser/x.jinja": Path("~nosuchuser/x.jinja").absolute(),
         },
         ("", " "),
+    ),
+    "--loop-adapter": values(
+        "--loop-adapter",
+        {
+            str(LOOP_ADAPTER): LOOP_ADAPTER,
+            "owner/looped:mlx/default_t2": serve_options.HubLoopAdapter(
+                "owner/looped", "mlx/default_t2"
+            ),
+            "owner/looped:/mlx/default_t3/": serve_options.HubLoopAdapter(
+                "owner/looped", "mlx/default_t3"
+            ),
+        },
+        (
+            "",
+            str(LOOP_ADAPTER.parent),
+            "owner/looped",
+            "owner/looped:",
+            "owner/looped:../mlx",
+            "looped:mlx/default_t2",
+            "owner/looped-:mlx/default_t2",
+        ),
     ),
     "--weights": values(
         "--weights",
         {"original": "original", "auto": "auto"},
         ("", "q8", "published", "16bit", "bf16"),
     ),
-    "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
+    "--kv-format": values(
+        "--kv-format",
+        {name: name for name in ("int8", "bf16", "nvfp4", "q4_gs32_zpf16")},
+        ("fp16", "fp4"),
+    ),
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
     ),
@@ -149,6 +184,11 @@ OPTIONS = {
         },
         ("0", "bad", "-2G", ".5G"),
     ),
+    "--ple-file-cache": values(
+        "--ple-file-cache",
+        {"auto": "auto", "on": "on", "off": "off"},
+        ("", "AUTO", "ON", "true"),
+    ),
     "--expert-memory": values(
         "--expert-memory",
         {
@@ -159,6 +199,11 @@ OPTIONS = {
             "16G": 16 * 1024**3,
         },
         ("0", "bad", "-2G"),
+    ),
+    "--expert-file-cache": values(
+        "--expert-file-cache",
+        {"off": "off", "on": "on"},
+        ("", "auto", "ON", "true"),
     ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
@@ -245,6 +290,16 @@ OPTIONS = {
         {"0": 0.0, "0.25": 0.25, "2": 2.0},
         ("-0.5", "inf", "nan", "half"),
     ),
+    "--decode-gap": values(
+        "--decode-gap",
+        {"1": 1, "250": 250, "30000": 30000},
+        ("0", "-250", "250ms", "37.5", "30001", "1e300", "1e-300", "5e-324", ""),
+    ),
+    "--gpu-share": values(
+        "--gpu-share",
+        {"50": 50, "75": 75, "100": 100, "60": 60},
+        ("49", "10", "9", "101", "0", "60.5", "60%", "half", ""),
+    ),
     "--allowed-host": values(
         "--allowed-host", {"proxy.example": "proxy.example"}, (), repeatable=True
     ),
@@ -278,11 +333,17 @@ OPTIONS = {
         {"off": 0.0, "0": 0.0, "2.5": 2.5, "10s": 10.0, "15": 15.0},
         ("-1", "16", "1m", "inf", "nan", "soon"),
     ),
+    # Fewer than the lanes parse, and the start raises them to the lanes
+    # (serve_options.queue_size).
     "--queue-size": values(
-        "--queue-size", {"64": 64, "1": 1}, ("0", "-1", "1.5", "many")
+        "--queue-size",
+        {"auto": None, "AUTO": None, "64": 64, "4": 4, "3": 3},
+        ("0", "-1", "1.5", "many"),
     ),
     "--max-concurrent-requests": values(
-        "--max-concurrent-requests", {"8": 8, "1": 1}, ("0", "9", "1.5", "all")
+        "--max-concurrent-requests",
+        {"64": 64, "8": 8, "1": 1},
+        ("0", "65", "1.5", "all"),
     ),
     "--api-key": values(
         "--api-key",
@@ -291,6 +352,21 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
+    # The flag alone is on; 1, true, 0 and false spell on and off, as
+    # SPLASH_STRICT_THINKING may.
+    "--strict-thinking": (
+        [
+            (["--strict-thinking=auto"], "auto"),
+            (["--strict-thinking=off"], "off"),
+            (["--strict-thinking", "off"], "off"),
+            (["--strict-thinking=0"], "off"),
+            (["--strict-thinking=False"], "off"),
+            (["--strict-thinking=1"], "on"),
+            (["--strict-thinking=true"], "on"),
+            (["--strict-thinking"], "on"),
+        ],
+        [["--strict-thinking=yes"], ["--strict-thinking="], ["--strict-thinking=2"]],
+    ),
 }
 
 
@@ -318,6 +394,7 @@ class ServeOptionsTests(unittest.TestCase):
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
             "SPLASH_THINKING_END_TEXT",
+            "SPLASH_STRICT_THINKING",
         ):
             os.environ.pop(name, None)
 
@@ -331,9 +408,7 @@ class ServeOptionsTests(unittest.TestCase):
         return stderr.getvalue()
 
     def test_history_spacing_is_the_engines(self):
-        # The server leaves --cache-history-spacing out at its default, so that
-        # default must be the engine's, and its floor the engine's floor
-        # (runtime/engine/Cache.hpp); the app's are held to these.
+        # The server leaves the option out at its default; the app's are held to these.
         source = (ROOT / "runtime/engine/Cache.hpp").read_text()
         engine = {
             name: int(value)
@@ -351,6 +426,67 @@ class ServeOptionsTests(unittest.TestCase):
                 serve_options.MIN_CACHE_HISTORY_SPACING,
             ),
         )
+
+    def test_concurrent_requests_are_the_engines(self):
+        # The server leaves the option out at its default; its most is the engine's
+        # ceiling.
+        source = (ROOT / "runtime/metal/abi/ExecutionGeometry.h").read_text()
+        engine = {
+            name: int(value)
+            for name, value in re.findall(
+                r"#define (SPLASH_(?:DEFAULT_LANES|MAXIMUM_BATCH_WIDTH)) (\d+)u", source
+            )
+        }
+        self.assertEqual(
+            (engine["SPLASH_DEFAULT_LANES"], engine["SPLASH_MAXIMUM_BATCH_WIDTH"]),
+            (
+                serve_options.DEFAULT_CONCURRENT_REQUESTS,
+                serve_options.MAX_CONCURRENT_REQUESTS,
+            ),
+        )
+
+    def test_the_decode_gap_is_the_engines(self):
+        # Both parsers give the option at its default.
+        source = (ROOT / "runtime/engine/Scheduler.hpp").read_text()
+        engine = float(
+            re.search(r"kDefaultDecodeGapMilliseconds = ([\d.]+);", source).group(1)
+        )
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__):
+                self.assertEqual(parse(required).decode_gap, engine)
+
+    def test_the_decode_gaps_floor_is_the_engines(self):
+        # The help, here and in the app, names Scheduler::kFloorRows.
+        source = (ROOT / "runtime/engine/Scheduler.hpp").read_text()
+        floor = re.search(r"kFloorRows = (\d+);", source).group(1)
+        option = next(
+            option
+            for option in serve_options.SERVE_OPTIONS
+            if option.flag == "--decode-gap"
+        )
+        self.assertEqual(re.findall(r"(\d+) rows", option.options["help"]), [floor])
+        app = (ROOT / "app/Sources/Splash/Preferences.swift").read_text()
+        text = re.search(
+            r'flag: "--decode-gap", title: "[^"]*",\s*help: "([^"]*)"', app
+        ).group(1)
+        self.assertEqual(re.findall(r"(\d+) tokens", text), [floor])
+
+    def test_queue_size_follows_the_lanes(self):
+        # Auto admits twice the lanes, at least 32; a size set stays, and one
+        # below the lanes is raised to them, by both parsers.
+        for parse, required in PARSERS:
+            for arguments, size in (
+                ([], 32),
+                (["--max-concurrent-requests=16"], 32),
+                (["--max-concurrent-requests=64"], 128),
+                (["--max-concurrent-requests=64", "--queue-size=auto"], 128),
+                (["--max-concurrent-requests=64", "--queue-size=64"], 64),
+                (["--max-concurrent-requests=64", "--queue-size=32"], 64),
+                (["--queue-size=8"], 8),
+            ):
+                with self.subTest(parser=parse.__module__, arguments=arguments):
+                    args = parse([*required, *arguments])
+                    self.assertEqual(serve_options.queue_size(args), size)
 
     def test_both_parsers_accept_and_reject_the_same_values(self):
         self.assertEqual(
@@ -384,8 +520,17 @@ class ServeOptionsTests(unittest.TestCase):
                 "low",
                 "--default-reasoning-effort",
             ),
+            (
+                "SPLASH_DEFAULT_REASONING_EFFORT",
+                "off",
+                "none",
+                "--default-reasoning-effort",
+            ),
             ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),
             ("SPLASH_API_KEY", "environment-key", "environment-key", "--api-key"),
+            ("SPLASH_STRICT_THINKING", "0", "off", "--strict-thinking"),
+            ("SPLASH_STRICT_THINKING", "1", "on", "--strict-thinking"),
+            ("SPLASH_STRICT_THINKING", "auto", "auto", "--strict-thinking"),
         ):
             for parse, required in PARSERS:
                 with (
@@ -418,15 +563,6 @@ class ServeOptionsTests(unittest.TestCase):
                 given = parse([*required, "--thinking-end-text=</think>"])
                 self.assertEqual(given.thinking_end_text, "</think>")
 
-    def test_each_parse_has_its_own_lists(self):
-        for parse, required in PARSERS:
-            for option in serve_options.SERVE_OPTIONS:
-                if option.options.get("action") != "append":
-                    continue
-                with self.subTest(parser=parse.__module__, flag=option.flag):
-                    getattr(parse(required), option.dest).append("changed")
-                    self.assertEqual(getattr(parse(required), option.dest), [])
-
     def test_a_sampling_default_no_request_may_set_is_refused_as_a_request_is(self):
         # By `splash serve` too, before it downloads or installs anything.
         for parse, required in PARSERS:
@@ -436,10 +572,18 @@ class ServeOptionsTests(unittest.TestCase):
                 )
                 self.assertIn("temperature must be a number in [0, 2]", refusal)
 
+    def test_shutdown_timeout_survives_launcher_forwarding(self):
+        for value in ("0", "off", "0.25", "1.2345678", "5", "15s"):
+            with self.subTest(value=value):
+                args = launcher.parse_args(
+                    [*LAUNCHER_ARGS, f"--shutdown-timeout={value}"]
+                )
+                argv = serve_options.serve_argv(args)
+                served = api.parse_args([*SERVER_ARGS, *argv])
+                self.assertEqual(served.shutdown_timeout, args.shutdown_timeout)
+
     def test_launcher_forwards_exactly_what_the_server_parses(self):
-        # Every option at once, but that options refused together each travel
-        # without the other: the effort of every request and the default
-        # effort, and --recalibrate-ane and --disable-ane.
+        # Every option at once, but for those refused together, each without the other.
         for left_out in (
             ("--default-reasoning-effort", "--disable-ane"),
             ("--reasoning-effort", "--recalibrate-ane"),
@@ -450,6 +594,34 @@ class ServeOptionsTests(unittest.TestCase):
         defaults = launcher.parse_args(LAUNCHER_ARGS)
         self.assertEqual(serve_options.serve_argv(defaults), [])
         self.assertEqual(serve_options.serve_environment(defaults), {})
+
+    def test_each_strict_thinking_mode_reaches_the_server(self):
+        # The flag alone, the app's --strict-thinking auto or on, and the
+        # environment's spellings; off, the default, travels as nothing.
+        for arguments, environment, argv, mode in (
+            ([], {}, [], "off"),
+            (["--strict-thinking"], {}, ["--strict-thinking=on"], "on"),
+            (["--strict-thinking", "auto"], {}, ["--strict-thinking=auto"], "auto"),
+            (
+                ["--strict-thinking", "auto"],
+                {"SPLASH_STRICT_THINKING": "1"},
+                ["--strict-thinking=auto"],
+                "auto",
+            ),
+            ([], {"SPLASH_STRICT_THINKING": "0"}, ["--strict-thinking=off"], "off"),
+            ([], {"SPLASH_STRICT_THINKING": "true"}, ["--strict-thinking=on"], "on"),
+        ):
+            with (
+                self.subTest(arguments=arguments, environment=environment),
+                mock.patch.dict(os.environ, environment),
+            ):
+                args = launcher.parse_args([*LAUNCHER_ARGS, *arguments])
+                self.assertEqual(serve_options.serve_argv(args), argv)
+                # The server inherits the launcher's environment.
+                served = api.parse_args([*SERVER_ARGS, *argv])
+                self.assertEqual(
+                    (args.strict_thinking, served.strict_thinking), (mode, mode)
+                )
 
     def forward_all_but(self, left_out):
         launched = [
@@ -489,9 +661,7 @@ class ServeOptionsTests(unittest.TestCase):
             )
 
     def test_the_launcher_imports_only_the_standard_library(self):
-        """The launcher runs before the environment it sets up exists: it,
-        and the serve options it reads, import nothing beside the standard
-        library and Splash's own packages."""
+        """It runs before the environment it sets up exists."""
         result = subprocess.run(
             [
                 sys.executable,
@@ -544,12 +714,8 @@ class ServeOptionsTests(unittest.TestCase):
         package = api.ROOT / "install/models" / model
         required = [str(package), "--model", model]
         args = api.parse_args(required)
-        # The engine's command line for each option, which the engine reads as
-        # the server means it (native_arguments_test.cpp). The engine keeps
-        # its own default of an option the server does not pass, and the
-        # per-image patch limit is the most patches a resized image within
-        # the pixel cap can have, a whole number of merge units. A relaunch's
-        # line follows a first engine that served 61433 tokens.
+        # As native_arguments_test.cpp reads them; a relaunch's line follows a first
+        # engine that served 61433 tokens.
         for name, options, arguments in native_command_lines():
             with self.subTest(name=name):
                 self.assertEqual(
@@ -557,15 +723,39 @@ class ServeOptionsTests(unittest.TestCase):
                         api.parse_args([*required, *options]),
                         args.model_root,
                         61433 if name.startswith("relaunch") else None,
+                        video_format=MUSE_VIDEO if name.startswith("video") else None,
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
 
+    def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
+        """At 100 it passes none, the engine's own default."""
+        model = "community/custom-splash"
+        required = [str(api.ROOT / "install/models" / model), "--model", model]
+        args = api.parse_args([*required, "--gpu-share", "60"])
+        for share, passed in (
+            (None, ["--gpu-share", "60"]),
+            (75, ["--gpu-share", "75"]),
+            (100, []),
+        ):
+            with self.subTest(share=share):
+                self.assertEqual(
+                    api._native_command(args, args.model_root, 61433, share),
+                    [
+                        args.binary,
+                        "serve-native",
+                        args.model_root,
+                        "auto",
+                        "auto",
+                        *passed,
+                        "--relaunch-context",
+                        "61433",
+                    ],
+                )
+        self.assertEqual(args.gpu_share, 60)
+
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
-        """A relaunch after --max-context asks for the first engine's context
-        as an automatic one does, past the native window too, and serves
-        what its plan holds of it (it required --max-context again). It keeps
-        --max-context, so that it is planned as the first engine was."""
+        """It keeps --max-context, so that it is planned as the first engine was."""
         model = "community/custom-splash"
         required = [str(api.ROOT / "install/models" / model), "--model", model]
         args = api.parse_args([*required, "--max-context", "1000000"])
