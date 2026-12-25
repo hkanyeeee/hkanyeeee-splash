@@ -15,11 +15,18 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace splash::ops {
 
+enum class DecodeTrial { Off, PairedGateUp, RescaleFlags, Both };
+
+// Select the requested mechanisms for the qualified assembly. Missing hardware metadata
+// keeps the ordinary pipelines and arena sizes.
+[[nodiscard]] DecodeTrial decodeTrial(const DeviceCapabilities &device, bool exactAssembly,
+                                      std::string_view option) noexcept;
 // The kernels of a target's layers whose choice follows a decode step's rows; `trellis` for oQh projections.
 struct DecodeRowKernels final {
   bool messageGates = false;
@@ -31,7 +38,8 @@ struct DecodeRowKernels final {
 // Immutable; owned by the runtime and borrowed by models.
 class ExecutionPlans final {
 public:
-  explicit ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations);
+  explicit ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations,
+                          DecodeTrial trial = DecodeTrial::Off);
   // A decode step takes no int8 prefill path (StepKind), but for a target of Int8Activations::EveryStep.
   [[nodiscard]] const Linear &linear() const noexcept { return linear_; }
   [[nodiscard]] const Linear &decodeLinear() const noexcept { return decodeLinear_; }
@@ -100,6 +108,7 @@ private:
   Linear decodeLinear_;
   Linear draftLinear_;
   Linear draftDecodeLinear_;
+  DecodeTrial trial_;
 };
 
 } // namespace splash::ops

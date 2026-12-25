@@ -1,3 +1,4 @@
+#include "metal/WindowCounts.hpp"
 #import "MetalBackend.hpp"
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
@@ -149,7 +150,16 @@ constexpr uint32_t kBufferArgumentEntries = 31;
 constexpr uint64_t kCacheLineBytes = 128;
 // How long a ticket waits for its command before it asks the watchdog.
 constexpr auto kTicketWaitSlice = std::chrono::seconds(1);
-// The most loads one awake step's spin makes, longer than nearly every step's work.
+// The queue's outstanding command buffers; a command takes one, and one more
+// per buffer its event steps add (addedBuffers).
+NSUInteger commandBufferCapacity(const DeviceCapabilities &device) noexcept {
+    // A 64-layer prefill can split the mixer and FFN projections between the GPU and SME
+    // as well as handing every FFN to the Neural Engine.
+    return device.is40CoreM4Max() ? 1024 : MetalBackend::kMaximumCommandBuffers;
+}
+// The most loads host_step_wait spins for through an awake step: 60-190 ms on
+// the M5 Max (0.23-0.71 us a load), longer than nearly every step's work.
+// The spin check bounds its spins by their release (hostStepCheckLoads).
 constexpr uint32_t kHostStepWaitLoads = 1u << 18;
 // The fastest load host_step_wait makes at any GPU clock.
 constexpr std::chrono::nanoseconds kHostStepFastestLoad{220};
@@ -179,8 +189,11 @@ NSUInteger addedBuffers(const EventStep &step) noexcept {
     return 0;
 }
 
-// Validates the steps and returns the command buffers their command takes, with the `earlier` ones of its first part.
-NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSUInteger earlier = 0) {
+// The command buffers a command of `dispatches` dispatches and these event
+// steps takes: one, and those its steps add, after the `earlier` buffers of
+// its first part (MetalBackend::submitCommandPartsAsync). Refuses the steps when
+// its submission cannot encode them.
+NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSUInteger capacity, NSUInteger earlier = 0) {
     size_t before = 0, joined = 0;
     NSUInteger buffers = earlier + 1;
     if (std::ranges::count(events, EventStep::Kind::Hold, &EventStep::kind) > 1)
@@ -208,7 +221,7 @@ NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSU
         joined = step.before + step.beside;
         buffers += addedBuffers(step);
     }
-    if (buffers > MetalBackend::kMaximumCommandBuffers)
+    if (buffers > capacity)
         throw MetalBackendError("Metal command's event steps take more command "
                                 "buffers than its queue holds");
     return buffers;
@@ -1292,6 +1305,7 @@ struct MetalBackend::Impl {
     std::atomic<bool> serving{false};
     std::atomic<uint64_t> pipelinesWhileServing{0};
 
+    WindowCounts windowCounts;
     DeviceCapabilities capabilities;
     std::shared_ptr<AllocationAccounting> accounting =
         std::make_shared<AllocationAccounting>();
@@ -1912,6 +1926,7 @@ struct MetalBackend::Impl {
                             [encoder dispatchThreadgroups:item.groups
                                      threadsPerThreadgroup:item.threads];
                         }
+                        windowCounts.encoded(dispatch.pipelineName);
                     }
                     encodeSteps(dispatches.size());
                     if (encoder) [encoder endEncoding];
@@ -1943,7 +1958,7 @@ struct MetalBackend::Impl {
                             second = withSnapshot(second, snapshotEvents).value_or(second);
 #endif
                         [[maybe_unused]] const NSUInteger buffers =
-                            checkEvents(second.events, second.dispatches.size(), ahead ? 1 : 0);
+                            checkEvents(second.events, second.dispatches.size(), commandBufferCapacity(capabilities), ahead ? 1 : 0);
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
                         lastCommandBuffers = buffers;
 #endif
@@ -2315,7 +2330,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
         // Creating a buffer blocks at the queue's limit, and a command's buffers stay outstanding while they wait on
         // its later steps: with a smaller limit one command could wait on itself.
         impl_->queue = [impl_->device
-            newCommandQueueWithMaxCommandBufferCount:MetalBackend::kMaximumCommandBuffers];
+            newCommandQueueWithMaxCommandBufferCount:commandBufferCapacity(impl_->capabilities)];
         if (!impl_->queue) {
             throw MetalBackendError("unable to create Metal command queue");
         }
@@ -2584,7 +2599,8 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
         }
     }
 #endif
-    [[maybe_unused]] const NSUInteger buffers = checkEvents(command.events, command.dispatches.size());
+    [[maybe_unused]] const NSUInteger buffers = checkEvents(command.events, command.dispatches.size(),
+                                                           commandBufferCapacity(impl_->capabilities));
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
     impl_->lastCommandBuffers = buffers;
     if (impl_->capturing) impl_->capture(command.dispatches);

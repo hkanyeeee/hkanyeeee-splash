@@ -142,6 +142,7 @@ class NativeResult:
     draft_cycles: int = 0
     # The engine ended the response before max_new_tokens, as it could not hold more context.
     bounded: bool = False
+    strict_mask_replies: int = 0
     # Where each token's text starts in the output's text.
     text_starts: array | tuple = ()
 
@@ -180,6 +181,7 @@ class Job:
     response_validator: object | None = None
     response_format: dict | None = None
     constraint: TokenConstraint | None = None
+    strict_mask_replies: int = 0
     cache: CacheInfo = field(default_factory=CacheInfo)
     # The engine's own id for the request, which the console shows; None until the engine has taken it.
     engine_request_id: int | None = None
@@ -1003,7 +1005,10 @@ class NativeBackend:
 
         def provide(event):
             # event holds the tokens to simulate, as a tree by parent index; none for the first mask.
-            return job.constraint.masks(event.simulation_tokens, event.parents)
+            masks = job.constraint.masks(event.simulation_tokens, event.parents)
+            if job.tool_policy is not None and job.tool_policy.strict:
+                job.strict_mask_replies += 1
+            return masks
 
         return provide
 
@@ -1374,6 +1379,7 @@ class NativeBackend:
             state.streamer.end()
             stop_sequence = state.streamer.stop_sequence
             result = NativeResult(
+                strict_mask_replies=job.strict_mask_replies,
                 reason=(
                     "stop"
                     if stop_sequence is not None

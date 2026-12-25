@@ -226,8 +226,9 @@ LinearPlan LinearPlan::sums() const {
 }
 
 Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step,
-               std::shared_ptr<Int8PathsTaken> taken) noexcept
-    : calibration_(KernelCalibration::of(device)), int8Activations_(int8Activations), step_(step),
+               std::shared_ptr<Int8PathsTaken> taken, bool pairedGateUp) noexcept
+    : calibration_(KernelCalibration::of(device)), localParallelGateUp_(pairedGateUp),
+      smePrefill_(device.is40CoreM4Max()), int8Activations_(int8Activations), step_(step),
       taken_(std::move(taken)) {}
 
 uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
@@ -452,7 +453,8 @@ void Linear::addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn,
         *ffn.up, plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows), ffn.gate);
   } else {
     normalized = add(graph,
-                     {.input = b.normalized, .output = b.gateScratch, .scratch = b.scratch, .prepared = normalized},
+                     {.input = b.normalized, .output = b.gateScratch, .scratch = b.scratch, .prepared = normalized,
+                      .prefillCpu = b.prefillCpu},
                      *ffn.gate, plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows));
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
@@ -465,7 +467,9 @@ void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn,
                        metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows,
                        PreparedInput normalized) const {
   addGateUp(graph, ffn, b, rows, chunkRows, normalized);
-  addResidualProjection(graph, b.intermediate, *ffn.down, residual, output, rows, b.scratch, chunkRows);
+  add(graph, {.input = b.intermediate, .output = output, .residual = residual, .scratch = b.scratch,
+              .prefillCpu = b.prefillCpu},
+      *ffn.down, plan(*ffn.down, rows, LinearEpilogue::Residual, nullptr, chunkRows));
 }
 
 } // namespace splash::ops

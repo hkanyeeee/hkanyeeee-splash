@@ -327,6 +327,80 @@ void ggufMoePlans() {
             "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 16-row tiles was accepted");
 }
 
+void isolatedDecodeTrials() {
+  DeviceCapabilities m4 = device(9);
+  m4.deviceName = "Apple M4 Max";
+  m4.gpuCoreCount = 40;
+  for (const auto option : {"pair", "flags", "both"}) {
+    require(decodeTrial(m4, false, option) == DecodeTrial::Off, "an unqualified assembly selected a trial");
+    for (const auto &[family, cores] : {std::pair{8u, 40u}, {9u, 0u}, {9u, 32u}, {10u, 40u}}) {
+      DeviceCapabilities other = m4;
+      other.appleGpuFamily = family;
+      other.gpuCoreCount = cores;
+      require(decodeTrial(other, true, option) == DecodeTrial::Off, "other device selected a trial");
+    }
+    auto m3 = m4;
+    m3.deviceName = "Apple M3 Max";
+    require(decodeTrial(m3, true, option) == DecodeTrial::Off, "M3 Max selected a trial");
+  }
+  for (const auto option : {"", "off", "pair+flags", "Both"})
+    require(decodeTrial(m4, true, option) == DecodeTrial::Off, "disabled or invalid option selected a trial");
+  const ExecutionPlans stock(m4, Int8Activations::On);
+  // The old M4 exception suppressed history for a 288-row BF16 prompt tail.
+  auto unnamed = m4;
+  unnamed.deviceName = "unknown";
+  const ExecutionPlans native(unnamed, Int8Activations::On);
+  const kv::Layout bf16{16, 4, 256, kv::Format::BFloat16};
+  for (const uint32_t history : {0u, 65536u, 241952u}) {
+    const std::array tail{sequenceOf(history, 288)};
+    const auto ws = native.sequenceAttentionWorkspace(24, bf16);
+    const auto reference = native.attention(tail, 24, bf16, ws, StepKind::Prefill);
+    const auto actual = stock.attention(tail, 24, bf16, ws, StepKind::Prefill);
+    require(actual.sequences()[0].splits == reference.sequences()[0].splits &&
+                actual.splitPipeline() == reference.splitPipeline(),
+            "M4 prompt must follow native BF16 attention planning");
+  }
+  for (const auto option : {"both", "pair", "flags", "off", "pair+flags", ""}) {
+    const std::string_view mode = option;
+    const bool pair = mode == "both" || mode == "pair";
+    const bool flags = mode == "both" || mode == "flags";
+    const ExecutionPlans selected(m4, Int8Activations::On, decodeTrial(m4, true, mode));
+    for (bool draft : {false, true}) {
+      const auto &base = draft ? stock.draftLinear() : stock.decodeLinear();
+      const auto &linear = draft ? selected.draftLinear() : selected.decodeLinear();
+      const ProjectionShape shape{17408, 5120};
+      for (const uint32_t rows : {8u, 16u}) {
+        const auto plain = base.scratchSize(shape, rows);
+        const auto trial = linear.scratchSize(shape, rows);
+        require(pair ? (trial.partials >= 2ull * rows * 4 * 17408 * 4 && trial.counters >= 4352)
+                     : (trial.partials == plain.partials && trial.counters == plain.counters),
+                "paired gate/up workspace disagrees with option " + std::string(mode));
+      }
+    }
+    for (auto format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      const kv::Layout layout{16, 4, 256, format};
+      for (uint32_t lanes : {1u, 2u, 3u, 4u})
+        for (uint32_t rows : {1u, 8u, 9u, 16u, 17u, 33u, 64u, 65u})
+          for (uint32_t history : {0u, 4095u, 4096u, 4097u, 32767u, 32768u, 65536u}) {
+            const std::vector seq(lanes, sequenceOf(history, rows));
+            for (auto pass : {StepKind::Prefill, StepKind::Decode}) {
+              if (pass == StepKind::Decode && rows > SPLASH_TARGET_VERIFY_ROWS) continue;
+              const auto ws = pass == StepKind::Decode ? stock.stepAttentionWorkspace(24, layout, lanes)
+                                                       : stock.sequenceAttentionWorkspace(24, layout);
+              const auto base = stock.attention(seq, 24, layout, ws, pass);
+              const auto plan = selected.attention(seq, 24, layout, ws, pass);
+              const bool hit = flags && pass == StepKind::Decode && format == kv::Format::BFloat16 &&
+                               lanes == 1 && rows <= 8 && history >= 4096;
+              require(plan.splitPipeline() == (hit ? "attention_bf16_split_flags" : base.splitPipeline()) &&
+                          plan.reducePipeline() == base.reducePipeline() &&
+                          plan.sequences()[0].splits == base.sequences()[0].splits,
+                      "attention plan disagrees with option " + std::string(mode));
+            }
+          }
+    }
+  }
+}
+
 // A device that reports no core count gets the plans of kAssumedGpuCores cores.
 void unknownCoreCount() {
   for (uint32_t family : {9U, 10U}) {
@@ -702,6 +776,7 @@ int main() {
     draftPlans();
     ggufMoePlans();
     decodeStepsRoundNoActivations();
+    isolatedDecodeTrials();
     unknownCoreCount();
     memoryRates();
     workspaceBounds();

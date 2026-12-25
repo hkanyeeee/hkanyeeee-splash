@@ -228,6 +228,7 @@ struct TargetRows final {
   uint32_t lanes = ExecutionLimits::defaultLanes;
   ops::AttentionWorkspace attention{};
   ops::MoeWorkspace moe{};
+  bool phaseOverlay = true;
   uint64_t transientBytes = 0;
   // Decode steps of dense lanes, whose splits the device lists.
   bool stepSplits = false;
@@ -337,7 +338,10 @@ struct TargetArenaLayout final {
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
     const TargetPhase phase = targetTensorPhase(static_cast<TargetTensor>(index));
     if (phase == TargetPhase::Carried) continue;
-    uint64_t &cursor = cursors[static_cast<uint32_t>(phase)];
+    // SME borrows other phases' scratch during a projection. Give those
+    // tensors disjoint spans, still after the carried prefix that must
+    // survive the draft context pass until the initial token is selected.
+    uint64_t &cursor = shape.phaseOverlay ? cursors[static_cast<uint32_t>(phase)] : total;
     layout.offsets[index] = cursor;
     cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "target arena");
     total = std::max(total, cursor);

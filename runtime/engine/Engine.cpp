@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -123,6 +124,7 @@ void Engine::submit(EngineRequest value) {
     requests_.erase(found);
   }
   Request requestState;
+  requestState.messageBoundary = value.modelView().messageCheckpointBoundary(config_.vocabularySize, KvCache::pageTokens);
   requestState.exactTokens = std::move(value.prompt);
   requestState.promptTokens = static_cast<uint32_t>(requestState.exactTokens.size());
   requestState.replayTokens = requestState.promptTokens;
@@ -1155,6 +1157,8 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
            stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens)) {
     addStateBoundary(active, stateBoundary, checkpoint, true, true);
   }
+  if (active.messageBoundary)
+    addStateBoundary(active, stateBoundary, active.messageBoundary, true, true);
   if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)
     addStateBoundary(active, stateBoundary, junctionBoundary, false, true);
   if (const uint32_t head = headBoundary(active); head > stateBoundary)
@@ -1313,7 +1317,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
                                   bool fromLane, double now) {
   const bool checkpoint = objective.disposable;
   const bool replay = isReplayPoint(active, objective);
-  const bool keeps = keepsCheckpoint(active, objective);
+  const bool keeps = keepsCheckpoint(active, objective) || (checkpoint && objective.tokens == active.messageBoundary);
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
                                   : counters_.junctionMaterializationFailures;
@@ -1353,7 +1357,12 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
           const Need refusal = governor().need(active.claim.id);
           spared = !spared && replay && refusal.bytes && !refusal.hostRefused && uncontended(active.request.id) &&
                    cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
-          if (!spared && retireCheckpoint(active))
+          const char *keep = std::getenv("SPLASH_LOCAL_KEEP_MESSAGE_OFFLOAD");
+          const bool rescued = !spared && replay && keep && std::string_view(keep) == "1" &&
+                               active.messageBoundary && active.messageBoundary <= objective.tokens &&
+                               cache_.blockAt(active.request.id, active.messageBoundary) == held &&
+                               cache_.recycleMessageCheckpoint(active.latestCheckpoint);
+          if (!spared && (rescued || retireCheckpoint(active)))
             state = model_.snapshot(active.request.id);
         }
         return StateBuffers{.ok = state != nullptr};

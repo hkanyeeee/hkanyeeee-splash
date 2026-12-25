@@ -306,15 +306,24 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
                       1, width);
 }
 
+std::optional<ops::PrefillCpuScratch> QwenTarget::prefillCpuScratch(
+    const PrefillStep &step, const metal::MetalBuffer &activations, const metal::MetalBuffer &weights) const {
+  if (step.decode || step.rows < 1024 || !geometry_.isDense27B() ||
+      !operators_.linear().supportsSmePrefill())
+    return std::nullopt;
+  return ops::PrefillCpuScratch{activations, weights, step.buffers.gdnValues};
+}
+
 // A decode step scans each lane's rows along its tree into its tape, a prompt sequence's in order.
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                                  BlockOutput output) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
+  const auto cpuScratch = prefillCpuScratch(step, b.denseIntermediate, b.fullPacked);
   linear.add(step.graph,
              {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
+              .prepared = std::move(normalized), .prefillCpu = cpuScratch ? &*cpuScratch : nullptr},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
@@ -355,7 +364,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   }
   linear.add(step.graph,
              {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
-              .scratch = b.linearScratch, .prepared = std::move(hidden)},
+              .scratch = b.linearScratch, .prepared = std::move(hidden),
+              .prefillCpu = cpuScratch ? &*cpuScratch : nullptr},
              mixer.outputProjection, outputPlan);
 }
 
@@ -372,9 +382,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
+  const auto cpuScratch = prefillCpuScratch(step, b.denseIntermediate, b.gdnPacked);
   linear.add(step.graph,
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
+              .prepared = std::move(normalized), .prefillCpu = cpuScratch ? &*cpuScratch : nullptr},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
@@ -421,7 +432,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
-              .scratch = b.linearScratch, .prepared = hidden},
+              .scratch = b.linearScratch, .prepared = hidden, .prefillCpu = cpuScratch ? &*cpuScratch : nullptr},
              mixer.outputProjection, outputPlan);
 }
 
@@ -431,7 +442,11 @@ void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t rows = step.outputRows();
-  const ops::PrefillFfnBuffers buffers = b.ffn();
+  ops::PrefillFfnBuffers buffers = b.ffn();
+  // In a two-step command the ANE overlaps the next mixer. Leave the
+  // remaining FFN on the GPU so those steps stay within the queue depth.
+  const auto cpu = step.alone ? prefillCpuScratch(step, b.gdnPacked, b.fullPacked) : std::nullopt;
+  buffers.prefillCpu = cpu ? &*cpu : nullptr;
   const ops::PreparedInput normalized =
       ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, rows,
                                  b.linearScratch, denseFfnInput(step, ffn));

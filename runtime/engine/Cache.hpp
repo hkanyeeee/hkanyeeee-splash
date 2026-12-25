@@ -541,6 +541,7 @@ public:
     return depth && depth < prompt / KvCache::pageTokens;
   }
   [[nodiscard]] std::optional<CompositeStateLease> pinState(uint64_t block) { return states_.acquireDeepest({&block, 1}); }
+  [[nodiscard]] bool recycleMessageCheckpoint(StateCheckpoint checkpoint);
   [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept {
     return states_.checkpointState(kvBlock);
   }
@@ -895,7 +896,7 @@ private:
   [[nodiscard]] ReleasedUnits releasedUnits(const Walk &walk, ReclaimClass upTo, uint64_t staged,
                                             const std::function<bool(const ReleasedUnits &)> &enough = {}) const;
   // Every state the cache gives up must leave through here; counted = false for a release no reclaim count foresaw.
-  [[nodiscard]] StateEviction releaseState(uint64_t block, bool evict, bool counted = true);
+  [[nodiscard]] StateEviction releaseState(uint64_t block, bool evict, bool counted = true, bool requireDiskCopy = false);
   // The tier's write share is full and a transfer will free it; with a spent budget a walk gives up copies instead.
   [[nodiscard]] bool reclaimWriteBlocked(const Walk &walk) const;
   // Gives up the disk-only points that need this unwritten unit, and so the unit; false if the walk may not take it.

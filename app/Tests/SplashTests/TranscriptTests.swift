@@ -11,13 +11,14 @@ import WebKit
 struct TranscriptTests {
     let asked = Date(timeIntervalSince1970: 1_000)
 
+    // A count below compact-notation thresholds keeps this wire-contract test locale independent.
     @Test func sendsMessagesAsThePageReadsThem() throws {
         let conversation = Conversation(messages: [
             ChatMessage(role: .user, text: "What is this?",
                         attachments: [Showcase.pictureAttachment,
                                       Splash.Attachment(kind: .pdf, type: "application/pdf", bytes: 900, name: "Plan.pdf", pages: 1)]),
             ChatMessage(role: .assistant, text: "A cat.", reasoning: "Whiskers.", model: "a/Big-GGUF:Q4", tokensPerSecond: 38.4,
-                        thinkingTime: 3.2, reasoningTokens: 1_200, stopped: true),
+                        thinkingTime: 3.2, reasoningTokens: 120, stopped: true),
             ChatMessage(role: .user, text: "Sure?"),
             ChatMessage(role: .assistant, text: ""),
         ])
@@ -35,7 +36,7 @@ struct TranscriptTests {
         #expect(messages[0]["documents"] as? [[String: String]] == [["name": "Plan.pdf", "details": "1 page · \(Format.size(900))"]])
         #expect(messages[2]["documents"] as? [[String: String]] == [])
         #expect(messages[0]["line"] is NSNull && messages[0]["error"] is NSNull && messages[0]["details"] as? String == "")
-        #expect(messages[1]["line"] as? [String: AnyHashable] == ["verb": "Thinking", "facts": "\(1_200.formatted(.number.notation(.compactName))) tokens · \(3.2.formatted())s", "since": NSNull()])
+        #expect(messages[1]["line"] as? [String: AnyHashable] == ["verb": "Thinking", "facts": "120 tokens · 3.2s", "since": NSNull()])
         #expect(messages[1]["details"] as? String == "Name of a/Big-GGUF:Q4 · 38 tok/s · Stopped")
         #expect(messages[1]["live"] as? Bool == false)
         #expect(messages[3]["live"] as? Bool == true)
@@ -245,7 +246,17 @@ struct TranscriptTests {
         let page = TranscriptPage(Conversation(messages: [question, reply]), askAgain: .init(enabled: false, help: ""), name: { $0 })
         let live = ChatStore.Live(asked: .now)
         transcript.show(page, reply: nil)
-        /// Returns the length of the text shown at once, before any frame.
+        // show() crosses the native/web boundary asynchronously. Start streaming only
+        // once its empty reply is present, as a real conversation does.
+        try await waitFor((try? await webView.callAsyncJavaScript(
+            "return document.querySelector('.reply .markdown')?.textContent === ''",
+            contentWorld: .page)) as? Bool == true)
+        // This case exercises pacing independently of the user's accessibility preference.
+        _ = try await webView.callAsyncJavaScript(
+            "Object.defineProperty(MediaQueryList.prototype, 'matches', {configurable: true, get() { return false }})",
+            contentWorld: .page)
+        /// Sends `reply`, streaming or not, as the app does, and returns what the page shows of it
+        /// at once, before any frame: its text's length.
         func send(live streaming: Bool) async throws -> Int {
             let message = TranscriptMessage(reply, live: streaming ? live : nil, asleep: false, name: { $0 })
             let json = String(decoding: try WebPage.encoder.encode(message), as: UTF8.self)

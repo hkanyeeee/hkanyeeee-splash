@@ -284,6 +284,7 @@ private:
     uint64_t admission = 0;
     std::optional<uint32_t> lane;
     uint32_t promptTokens = 0;
+    uint32_t messageBoundary = 0;
     uint32_t reportedPromptTokens = 0;
     uint32_t replayTokens = 0;
     std::optional<uint32_t> suspendedAt;  // the deepest completedTokens at any suspension; it replays up to there

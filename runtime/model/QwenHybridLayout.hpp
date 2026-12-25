@@ -124,6 +124,11 @@ struct QwenTargetDimensions {
   // LoRA modules are the Qwen layers' projections; a family of other layers takes no adapter.
   bool loraAdapters = true;
 
+  [[nodiscard]] constexpr bool isDense27B() const noexcept {
+    return ffnKind == QwenFfnKind::Dense && layers == 64 && hiddenSize == 5120 &&
+           gdnValueHeads == 48 && attentionQueryHeads == 24;
+  }
+
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
     return fullAttentionPeriod && (layer + 1) % fullAttentionPeriod == 0;

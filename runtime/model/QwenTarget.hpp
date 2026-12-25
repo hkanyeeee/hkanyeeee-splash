@@ -623,6 +623,11 @@ protected:
   void requireLayers(size_t layers, size_t attentionLayers) const;
   void requireLayerPartition(uint32_t gdnLayers, uint32_t attentionLayers) const;
 
+  // These prefill arena views are available until the next mixer or FFN reads them.
+  [[nodiscard]] std::optional<ops::PrefillCpuScratch> prefillCpuScratch(const PrefillStep &step,
+                                                                       const metal::MetalBuffer &activations,
+                                                                       const metal::MetalBuffer &weights) const;
+
   // `normalized` must have the input projection's layout; `blocks` holds one list per sequence.
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output) const;

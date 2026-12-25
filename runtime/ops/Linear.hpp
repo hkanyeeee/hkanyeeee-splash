@@ -226,9 +226,14 @@ struct SwiGluProjections final {
   const Projection *down = nullptr;
 };
 // `normalized` holds the FFN's input rows.
+struct PrefillCpuScratch final {
+  metal::MetalBuffer activations, weights, result;
+};
+
 struct PrefillFfnBuffers final {
   metal::MetalBuffer normalized, gateScratch, intermediate;
   LinearScratch scratch;
+  const PrefillCpuScratch *prefillCpu = nullptr;
 };
 struct LinearScratchSize final {
   uint64_t input = 0, sums = 0, partials = 0, counters = 0, rotated = 0, loraDown = 0, loraRows = 0;
@@ -331,6 +336,7 @@ struct LinearBuffers final {
   LinearScratch scratch{};
   // A plan that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
+  const PrefillCpuScratch *prefillCpu = nullptr;
 };
 
 // A selection among each row's `most` greatest logits of a head's first `tokens`.
@@ -360,7 +366,8 @@ class Linear final {
 public:
   // `taken` records the int8 paths its plans select.
   explicit Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step,
-                  std::shared_ptr<Int8PathsTaken> taken = {}) noexcept;
+                  std::shared_ptr<Int8PathsTaken> taken = {}, bool pairedGateUp = false) noexcept;
+  [[nodiscard]] bool supportsSmePrefill() const noexcept { return smePrefill_; }
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return calibration_; }
   [[nodiscard]] Int8Activations int8Activations() const noexcept { return int8Activations_; }
 
@@ -449,6 +456,7 @@ private:
   void addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffers &buffers,
                             const Projection &projection, const LinearPlan &plan) const;
   KernelCalibration calibration_;
+  bool localParallelGateUp_, smePrefill_;
   Int8Activations int8Activations_;
   StepKind step_;
   std::shared_ptr<Int8PathsTaken> taken_;

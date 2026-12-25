@@ -296,7 +296,7 @@ metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const 
 AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                    kv::Layout layout, const AttentionCalibration &calibration,
                                    Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
-                                   AttentionVariant variant) {
+                                   AttentionVariant variant, bool rescaleFlags) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   if (variant.windowTokens) layout = layout.forPage(1);
   static_cast<void>(commandRows(sequences, layout));
@@ -407,13 +407,28 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const uint32_t firstPlaces = tiles * SPLASH_ATTENTION_LANE_PARTS(headGroup);
   const bool crowded = 4 * firstPlaces > 3 * SPLASH_ATTENTION_LISTED_SPLITS &&
                        longestPages * firstPlaces * layout.kvHeads > 4 * lanePages;
-  plan.laneParts_ = stepSplits && calibration.chunkPart && kernel.laneParts() && !crowded &&
+  const bool eligible = rescaleFlags && stepSplits && sequences.size() == 1 &&
+      sequences.front().chunk_tokens <= SPLASH_ATTENTION_TILE_ROWS &&
+      layout.format == kv::Format::BFloat16 && !layout.valuesTokenMajor && !layout.indexDimension &&
+      !layout.windowTokens && variant == AttentionVariant{} && queryHeads == 24 && layout.kvHeads == 4 &&
+      layout.headDimension == 256 && layout.attentionLayers == 16;
+  const bool flags = eligible && sequences.front().committed_tokens >= 4096;
+  plan.laneParts_ = !flags && stepSplits && calibration.chunkPart && kernel.laneParts() && !crowded &&
                     lanePages >= uint64_t{calibration.lanePartPages} * calibration.cores;
   const std::string suffix = splitSuffix(kernel, variant);
   const bool int8Queries = mayInt8 && !sparse && splitReads >= calibration.int8QueriesFromPages;
   const std::string_view form = inParts ? "_chunk" : plan.laneParts_ ? "_lanes" : sparse ? "" : "_split";
   plan.splitPipeline_ = kernelName(
       (int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "") + std::string(form), suffix);
+  if (eligible) {
+    // Warm both sides of the history threshold, including starts with a short prompt.
+    if (flags) {
+      if (!calibration.chunkPart || !kernel.laneParts()) plan.otherStepSplits_.push_back(plan.splitPipeline_);
+      plan.splitPipeline_ = "attention_bf16_split_flags";
+    } else {
+      plan.otherStepSplits_.push_back("attention_bf16_split_flags");
+    }
+  }
   if (sparse)
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   if (stepSplits && calibration.chunkPart && kernel.laneParts())

@@ -253,6 +253,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/MuseGlimmerVision.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
+	runtime/ops/SmePrefill.cpp \
 	runtime/ops/Trellis.cpp \
 	runtime/ops/Lora.cpp \
 	runtime/ops/KernelSelection.cpp \

@@ -2,7 +2,6 @@ import array
 import dataclasses
 import random
 import unittest
-from types import SimpleNamespace
 
 import numpy as np
 from llguidance import LLMatcher
@@ -101,7 +100,15 @@ class TokenConstraintTest(unittest.TestCase):
         # Simulated drafts do not advance the grammar.
         self.assertEqual(self.rows(constraint.masks((), ())[0]), [[a]])
         provide = backend_api.NativeBackend._mask_provider(
-            SimpleNamespace(constraint=constraint)
+            backend_api.Job(
+                request_id=1,
+                prompt_tokens=[],
+                max_new_tokens=4,
+                seed=0,
+                sampling=wire.SamplingParameters(),
+                deadline=float("inf"),
+                constraint=constraint,
+            )
         )
         self.assertEqual(
             provide(wire.MaskRequestEvent(1, 1, self.width, (a, z), chain((a, z)))),

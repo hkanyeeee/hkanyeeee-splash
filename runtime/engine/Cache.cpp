@@ -1382,7 +1382,16 @@ uint64_t Cache::copiedBelow(uint64_t block, const std::unordered_set<uint64_t> &
   return copied;
 }
 
-StateEviction Cache::releaseState(uint64_t block, bool evict, bool counted) {
+bool Cache::recycleMessageCheckpoint(StateCheckpoint checkpoint) {
+  const uint64_t block = checkpoint.kvBlock;
+  if (!checkpoint || states_.checkpointState(block).publication != checkpoint.publication || !states_.reclaimable(block))
+    return false;
+  if (states_.onDisk(block) ? states_.persist(block, false) != PersistStatus::Durable : !takesCacheWrites())
+    return false;
+  return releaseState(block, false, false, true).evicted;
+}
+
+StateEviction Cache::releaseState(uint64_t block, bool evict, bool counted, bool requireDiskCopy) {
   KvCache::Gone gone;
   const size_t freedNow = checkAnswers_ ? kv_.freedBy(block, gone, pinRelease(block, evict)).now.size() : 0;
   const bool ahead = !evict && writeWorth(block).rank == 1 && !tailLanded(block);
@@ -1393,7 +1402,7 @@ StateEviction Cache::releaseState(uint64_t block, bool evict, bool counted) {
   if (evict)
     states_.evict(block);
   else
-    eviction = states_.reclaim(block);
+    eviction = states_.reclaim(block, requireDiskCopy);
   // Under test, a release must free exactly what its count names.
   const uint64_t took = kv_.unitsFreed() - before;
   if (!writes && counted && !quotaGaveUpState_)

@@ -23,6 +23,11 @@ struct DeviceCapabilities {
     uint32_t appleGpuFamily = 0;
     // Zero where IORegistry reports none; kernel policy then plans for kAssumedGpuCores.
     uint32_t gpuCoreCount = 0;
+    [[nodiscard]] bool is40CoreM4Max() const noexcept {
+        return appleGpuFamily == 9 && gpuCoreCount == 40 && deviceName == "Apple M4 Max";
+    }
+    // Missing core metadata uses one intermediate estimate for all families.
+    // This is a fallback, not a calibrated optimum. Reported counts always win.
     static constexpr uint32_t kAssumedGpuCores = 32;
     uint64_t physicalMemoryBytes = 0;
     uint64_t recommendedMaxWorkingSetBytes = 0;

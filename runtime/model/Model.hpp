@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -162,6 +163,30 @@ struct ModelRequest final {
   const ThinkingBudget *thinkingBudget = nullptr;
   // Prompt tokens taken from a cached state. Every image whose pixels the request omits must end within them.
   uint32_t restoredTokens = 0;
+
+  // Keep an exact state before the last turn so edits can reuse the conversation.
+  // A document supplied in one message has no such turn. Reserve one near-tail
+  // state there for edits to the document's ending or the question following it.
+  [[nodiscard]] uint32_t messageCheckpointBoundary(uint32_t vocabulary, uint32_t pageTokens) const {
+    const char *option = std::getenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
+    if (!option || std::string_view(option) != "message" || vocabulary != 248320 ||
+        !pageTokens || prompt.size() < 1024)
+      return 0;
+    const auto assistant = std::find(prompt.rbegin(), prompt.rend(), 248045U);
+    if (assistant == prompt.rend()) return 0;
+    const size_t at = prompt.size() - 1 - size_t(assistant - prompt.rbegin());
+    if (at + 2 >= prompt.size() || prompt[at + 1] != 74455 || prompt[at + 2] != 198)
+      return 0;
+    const auto message = std::find(assistant + 1, prompt.rend(), 248045U);
+    if (message == prompt.rend()) return 0;
+    const uint32_t turn = uint32_t(prompt.size() - 1 - size_t(message - prompt.rbegin())) / pageTokens * pageTokens;
+    if (turn >= 1024 || (turn && prompt.size() >= 16384)) return turn;
+    // Leave room for small suffix edits and round to a common boundary across
+    // nearby prompt lengths. Prefix equality is checked by the ordinary cache.
+    const uint64_t stride = uint64_t{2} * pageTokens;
+    const uint32_t tail = at > stride ? static_cast<uint32_t>((at - stride) / stride * stride) : 0;
+    return tail >= 1024 ? tail : 0;
+  }
 };
 
 // An image, or a video's group of two frames, as the run of placeholder tokens it fills, one per merged patch group.

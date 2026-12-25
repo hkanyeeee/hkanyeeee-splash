@@ -75,6 +75,9 @@ struct ModelDescriptor final {
   OqhManifest oqh;
   // SHA-256 of the assembly's model.json, which names the digest of every source file.
   std::string sourceIdentity;
+  bool decodeTrialAssembly = false;
+  // The target's RoPE scaling (servedFor), which stretches the window
+  // capabilities states beyond the layout's native one.
   RopeScaling ropeScaling;
   std::optional<std::filesystem::path> loopAdapter;
   std::optional<LoraAdapterLayout> lora;

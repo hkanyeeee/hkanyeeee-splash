@@ -223,7 +223,7 @@ public:
   enum class Order : uint8_t { None, Ram, DiskOnly };
   [[nodiscard]] Order orderOf(uint64_t kvBlock) const noexcept;
   // Frees the RAM copy, written first where the tier takes it. Pending until that lands; throws for no candidate.
-  [[nodiscard]] StateEviction reclaim(uint64_t kvBlock);
+  [[nodiscard]] StateEviction reclaim(uint64_t kvBlock, bool requireDiskCopy = false);
   [[nodiscard]] bool reclaimable(uint64_t kvBlock) const noexcept {
     return has(kvBlock, [](const Entry &at) { return at.ram && !at.pins && !at.invalid; });
   }

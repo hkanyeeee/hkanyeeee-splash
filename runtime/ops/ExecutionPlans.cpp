@@ -16,11 +16,26 @@
 
 namespace splash::ops {
 
-ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations)
+namespace {
+bool pairedGateUp(DecodeTrial trial) {
+  return trial == DecodeTrial::PairedGateUp || trial == DecodeTrial::Both;
+}
+} // namespace
+
+DecodeTrial decodeTrial(const DeviceCapabilities &device, bool exactAssembly, std::string_view option) noexcept {
+  if (!exactAssembly || !device.is40CoreM4Max())
+    return DecodeTrial::Off;
+  if (option == "pair") return DecodeTrial::PairedGateUp;
+  if (option == "flags") return DecodeTrial::RescaleFlags;
+  if (option == "both") return DecodeTrial::Both;
+  return DecodeTrial::Off;
+}
+
+ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations, DecodeTrial trial)
     : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
-      decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
-      draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
-      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode) {}
+      decodeLinear_(device, int8Activations, StepKind::Decode, taken_, pairedGateUp(trial)),
+      draftLinear_(device, Int8Activations::Off, StepKind::Prefill, {}, pairedGateUp(trial)),
+      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode), trial_(trial) {}
 
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
                                                    std::span<const AttentionVariant> paged,
@@ -151,7 +166,7 @@ AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams
                                         kv::Layout layout, AttentionWorkspace capacity, StepKind step,
                                         AttentionVariant variant) const {
   return PagedAttention::plan(sequences, queryHeads, layout, calibration().attention, linear_.int8Activations(),
-                              capacity, step, variant);
+                              capacity, step, variant, trial_ == DecodeTrial::RescaleFlags || trial_ == DecodeTrial::Both);
 }
 
 // For each lane and KV head. Fixed, as the attention model that picks other splits does not cover the draft's ring.

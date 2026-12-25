@@ -321,7 +321,7 @@ void StateCache::refreshCopy(uint64_t kvBlock) noexcept {
   }
 }
 
-StateEviction StateCache::reclaim(uint64_t kvBlock) {
+StateEviction StateCache::reclaim(uint64_t kvBlock, bool requireDiskCopy) {
   auto found = entries_.find(kvBlock);
   if (found == entries_.end() || found->second.pins || !found->second.ram)
     throw std::logic_error("state eviction candidate became pinned");
@@ -339,7 +339,7 @@ StateEviction StateCache::reclaim(uint64_t kvBlock) {
     }
   }
   if (!entry.disk)
-    return erase(kvBlock, false);
+    return requireDiskCopy ? StateEviction{} : erase(kvBlock, false);
   // A staged write reads its own copy, so the RAM copy is free at once.
   const bool freed = !persisting(kvBlock);
   if (freed)

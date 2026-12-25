@@ -5,7 +5,7 @@
 
 // KV heads vary first, then the places of the dispatch's list (SplashAttentionSplits).
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, typename CacheElement,
-          bool Int8Queries>
+          bool Int8Queries, bool OverlapRescale>
 inline void splash_attention_split_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const SplashTreeRow *tree,
     device const SplashLaneRows *layout, constant SplashAttentionParams &params,
@@ -30,7 +30,7 @@ inline void splash_attention_split_phase(
   if (!tile.active || split >= tile.splits)
     return;
   splash_paged_attention_tile<KVHeads, QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, Window,
-                              CacheElement, Int8Queries>(
+                              CacheElement, Int8Queries, OverlapRescale>(
       queries + tile.offset, splash_attention_page_table(page_tables, params, s),
       params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,
       tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
@@ -66,7 +66,7 @@ inline void splash_attention_reduce_phase(
       group.x * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead, thread_index, place.writes, pairs);
 }
 
-#define PAGED_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)                 \
+#define PAGED_ATTENTION_SPLIT_IMPL(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, OverlapRescale)                 \
   kernel void Name(                                                                                           \
       device bfloat *queries [[buffer(0)]],                                                                   \
       device float *partials [[buffer(1)]],                                                                   \
@@ -87,12 +87,14 @@ inline void splash_attention_reduce_phase(
     threadgroup float previous_scale[M];                                                                      \
     constexpr bool packed = is_same<CacheElement, SplashKvQ4>::value;                                         \
     alignas(16) threadgroup bfloat stage[packed ? N * HeadDim : 1];                                           \
-    threadgroup atomic_uint rescale;                                                                          \
-    splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                   \
+    threadgroup atomic_uint rescale[OverlapRescale ? 2 : 1];                                                                          \
+    splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries, OverlapRescale>(                   \
         queries, partials, statistics, tree, layout, params, splits, page_tables, scores, probabilities,      \
-        row_max, row_sum, previous_scale, &rescale, group, thread_index, stage);                              \
+        row_max, row_sum, previous_scale, rescale, group, thread_index, stage);                              \
   }
 
+PAGED_ATTENTION_SPLIT_IMPL(attention_bf16_split_flags, 4, 6, 256, 0, bfloat, false, true)
+#define PAGED_ATTENTION_SPLIT(...) PAGED_ATTENTION_SPLIT_IMPL(__VA_ARGS__, false)
 // q8q: INT8 pages with INT8 queries.
 #define PAGED_ATTENTION_SPLITS(Suffix, Heads, Group, HeadDim, Window, Output)                                 \
   PAGED_ATTENTION_SPLIT(attention_q8_split##Suffix, Heads, Group, HeadDim, Window, int8_t, false)             \

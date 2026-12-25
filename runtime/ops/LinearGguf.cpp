@@ -1,3 +1,4 @@
+#include "ops/SmePrefill.hpp"
 #include "Linear.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
@@ -329,14 +330,30 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
       : LinearScratchSize{};
 }
 
+// The local Q6_K kernel computes the gate and up partials together on
+// complete eight-row table tiles. It has one counter per 16 columns.
+static bool localPairShape(LinearWorkload w, const LinearConfig &config) {
+  return config.tile == LinearTile::GgufRegister && config.splits == GGUF_REGISTER_PAIR_SPLITS &&
+         w.epilogue == LinearEpilogue::GateUp && w.matrix.outputSize == 17408 &&
+         w.matrix.inputSize == 5120 && (w.rows == 8 || w.rows == 16);
+}
+
+static LinearScratchSize localPairScratch(LinearWorkload w, const LinearConfig &config) {
+  return {.partials = 2ULL * w.rows * config.splits * w.matrix.outputSize * sizeof(float),
+          .counters = uint64_t{w.matrix.outputSize / GGUF_REGISTER_COLUMNS} * sizeof(uint32_t)};
+}
+
 LinearScratchSize Linear::ggufDecodeScratchSize(LinearWorkload w, const UnitFormats &unit,
                                                 uint32_t planOutputs) const {
   // A projection side by side takes the configurations of one of its tensors over all its columns.
   LinearWorkload selected = w;
   if (planOutputs) selected.matrix.outputSize = planOutputs;
   LinearScratchSize size;
-  for (const LinearConfig &config : decodeConfigurations(calibration_, int8Activations_, step_, selected, unit))
+  for (const LinearConfig &config : decodeConfigurations(calibration_, int8Activations_, step_, selected, unit)) {
     size.include(LinearPlan(w, config).scratchSize());
+    if (localParallelGateUp_ && localPairShape(w, config))
+      size.include(localPairScratch(w, config));
+  }
   return size;
 }
 
@@ -379,6 +396,7 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
               {trellis_rotation_threads(block), 1, 1});
     LinearBuffers rotated = b;
     rotated.input = b.scratch.rotated;
+    rotated.prefillCpu = nullptr;
     rotated.prepared = {};
     addTrellis(graph, rotated, p, plan);
     return {};
@@ -392,6 +410,7 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
     requireBytes(p.rotation.signs, k, "rotation sign");
     LinearBuffers rotated = b;
     rotated.input = b.scratch.rotated;
+    rotated.prefillCpu = nullptr;
     rotated.prepared = {};
     Projection plain = p;
     plain.rotation = {};
@@ -525,7 +544,11 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     return prefillSharesStage(calibration_, d.kernelFormat, w.rows, d.columns, k);
   };
   // A graph that only prepares pipelines names every kernel that fewer rows could choose.
-  const bool several = calibration_.projection.prefillFused && dispatches.size() > 1 &&
+  const bool sme = smePrefill_ && b.prefillCpu && !p.rotation && !p.lora &&
+                   plan.destination() == FloatOutput::BFloat16 &&
+                   (w.epilogue == LinearEpilogue::None ||
+                    (w.epilogue == LinearEpilogue::Residual && b.residual.contents()));
+  const bool several = !sme && calibration_.projection.prefillFused && dispatches.size() > 1 &&
                        w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16;
   const bool fused = several && std::none_of(dispatches.begin(), dispatches.end(), shares);
   if (fused || (several && graph.preparesAlternates())) {
@@ -542,7 +565,36 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     specializeFormats(graph, order);
   }
   if (fused) return;
+  // One beside dispatch per projection bounds the command queue even when
+  // two ANE steps each carry a mixer with several formats.
+  bool sharedWithCpu = false;
   for (const PrefillSegments &d : dispatches) {
+    // Keep the original stride and offsets. Only the last segment of this format
+    // lends its trailing whole tiles to SME, leaving a contiguous GPU grid.
+    if (sme && !sharedWithCpu) {
+      const auto &segments = p.blocks().segments;
+      const auto last = std::find_if(segments.rbegin(), segments.rend(),
+          [&](const auto &segment) { return segment.kernelFormat() == d.kernelFormat; });
+      const uint32_t cpu = smePrefillColumns(*b.prefillCpu, b.input, *last, w.rows, d.columns);
+      if (cpu) {
+        sharedWithCpu = true;
+        auto params = d.params;
+        size_t i = 0;
+        while (i + 1 < kFusedSegments && params.cols[i + 1]) ++i;
+        params.cols[i] -= cpu;
+        const uint32_t groups = prefillWholeGroups(calibration_, w.rows, d.columns - cpu);
+        addSmePrefill(graph, *b.prefillCpu, b.input, b.output, *last, w.rows, n, cpu, [&] {
+          metal::BufferList buffers{b.input};
+          buffers.insert(buffers.end(), d.planes.begin(), d.planes.end());
+          buffers.insert(buffers.end(), {b.output, epilogueInput(b, w.epilogue)});
+          graph.add(kernelInstance(prefillKernel(d.format, epilogueSuffix(w.epilogue)), plan.destination()),
+                    std::move(buffers), GgufPrefillParams{params, groups, walk(d.kernelFormat, groups),
+                                                        p.planeInputs() ? p.planeInputs() : k},
+                    grid(d.columns - cpu, groups), {GGUF_STAGED_THREADS, 1, 1});
+        }, b.residual, p.planeInputs());
+        continue;
+      }
+    }
     metal::BufferList bindings{b.input};
     bindings.insert(bindings.end(), d.planes.begin(), d.planes.end());
     bindings.insert(bindings.end(), {b.output, epilogueInput(b, w.epilogue)});
@@ -684,6 +736,27 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
               {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
     specializeFormats(graph, order);
     return;
+  }
+  if (localParallelGateUp_ && !p.rotation && localPairShape(w, config) &&
+      plan.destination() == FloatOutput::BFloat16 && gate && !gate->rotation &&
+      gate->destination == FloatOutput::BFloat16 && gate->blocks().segments.size() == 1 && segments.size() == 1) {
+    const auto &g = gate->blocks().segments.front();
+    const auto &u = segments.front();
+    const std::string pair = std::string(g.name()) + "_" + u.name();
+    constexpr std::array<std::string_view, 10> supported{
+        "iq4xs_q6k", "q5k_q5k", "q6k_q80", "q5k_q6k", "q6k_q5k", "iq4nl_q5k",
+        "iq4xs_q5k", "q6k_q6k", "q80_q80", "af4g64_af4g64"};
+    const auto need = localPairScratch(w, config);
+    if (!g.isFloat() && !u.isFloat() && !g.columnOffset && !u.columnOffset && g.outputSize == n && u.outputSize == n &&
+        std::ranges::find(supported, pair) != supported.end() &&
+        partials.sizeBytes() >= need.partials && counters.sizeBytes() >= need.counters) {
+      graph.add("m4_borrow_pair_" + pair + suffix + "_g1",
+                {b.scratch.input, b.scratch.sums, u.plane0, u.plane1Slot(), u.meta,
+                 g.plane0, g.plane1Slot(), g.meta, b.output, b.gateScratch, partials, counters, partials},
+                GgufDecodeParams{k, config.splits, n, 0}, {n / GGUF_REGISTER_COLUMNS, config.splits, 1},
+                {64, 1, 1});
+      return;
+    }
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {

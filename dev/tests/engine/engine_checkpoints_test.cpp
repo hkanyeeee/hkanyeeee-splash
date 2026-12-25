@@ -5,6 +5,7 @@
 #include "TestEngine.hpp"
 #include "TestExecutor.hpp"
 #include "TestKvPool.hpp"
+#include "TestKvTier.hpp"
 #include "TestRegistry.hpp"
 #include "benchmarks/PrefillWork.hpp"
 #include "engine/Engine.hpp"
@@ -28,6 +29,8 @@ using splash::test::Executor;
 using splash::test::guardReleases;
 using splash::test::idle;
 using splash::test::OffloadControl;
+using splash::test::OffloadState;
+using splash::test::OffloadTicket;
 using splash::test::request;
 using splash::test::State;
 
@@ -1836,6 +1839,238 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
           "a request checkpointed within a chunk of the state it resumed from");
 }
 
+struct TailCheckpointSetting final {
+  std::optional<std::string> previous;
+  explicit TailCheckpointSetting(bool enabled) {
+    if (const char *value = std::getenv("SPLASH_LOCAL_TAIL_CHECKPOINT")) previous = value;
+    if (enabled)
+      setenv("SPLASH_LOCAL_TAIL_CHECKPOINT", "message", 1);
+    else
+      unsetenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
+  }
+  ~TailCheckpointSetting() {
+    if (previous)
+      setenv("SPLASH_LOCAL_TAIL_CHECKPOINT", previous->c_str(), 1);
+    else
+      unsetenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
+  }
+};
+
+void testDocumentTailEditRestoresOnlyAnExactPrefix() {
+  for (bool enabled : {false, true}) {
+    TailCheckpointSetting setting(enabled);
+    test::EngineHarness h({.pages = 1024, .engine = {.maxContext = 32768, .vocabularySize = 248320}});
+    std::vector<uint32_t> prompt(10718, 7);
+    prompt.front() = prompt[10710] = 248045;
+    prompt[10711] = 74455;
+    prompt[10712] = 198;
+    h.engine.submit(request(1, prompt));
+    h.runUntilIdle();
+    require(!h.events.failedCount, "cold document prefill failed");
+
+    // An edit just inside the saved prefix must invalidate the tail.
+    auto earlier = prompt;
+    earlier[10623] = 19;
+    require(h.cache.probe(earlier, {}).cachedTokens() == 8192, "edit reused a mismatched tail");
+    const uint32_t computed = h.model.prefillRows;
+    prompt[10680] = 19;
+    h.engine.submit(request(2, prompt));
+    h.runUntilIdle();
+    const uint32_t expected = enabled ? 10624 : 8192;
+    require(!h.events.failedCount && !h.events.starts.empty() && h.events.starts.back() == expected &&
+                h.model.restored == expected && h.model.prefillRows - computed == prompt.size() - expected,
+            "unexpected exact document reuse, tail=" + std::to_string(enabled) +
+                " restored=" + std::to_string(h.model.restored));
+  }
+}
+
+void testMessageCheckpointRetainsRecoveryPoint() {
+  TailCheckpointSetting setting(true);
+  // A medium document and an edit to its ending share the same aligned
+  // checkpoint. In a conversation prefer the actual start of the last turn.
+  std::vector<uint32_t> document(1971, 7);
+  document[0] = document[1965] = 248045;
+  document[1966] = 74455;
+  document[1967] = 198;
+  const auto boundary = [&](uint32_t vocabulary = 248320) {
+    return request(0, document).modelView().messageCheckpointBoundary(vocabulary, 32);
+  };
+  require(boundary() == 1856 && boundary(1000) == 0, "incorrect document checkpoint");
+  document[1689] = 248045;
+  require(boundary() == 1664, "did not prefer the last message boundary");
+  document[1967] = 0;
+  require(boundary() == 0, "unrecognized generation prompt acquired a checkpoint");
+  test::TestKvStorage storage(2048, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache cache(pool, nullptr, nullptr);
+  Executor executor(1);
+  Events events;
+  auto config = test::engineConfig();
+  config.vocabularySize = 248320;
+  config.maxContext = 32768;
+  engine::Engine engine(config, cache, executor, events);
+  guardReleases(storage, engine);
+  std::vector<uint32_t> prompt(20193, 7);
+  prompt[19900] = 248045;
+  prompt[19901] = 846;
+  prompt[19902] = 198;
+  prompt[20185] = 248045;
+  prompt[20186] = 74455;
+  prompt[20187] = 198;
+  double now = 1;
+  engine.submit(request(1, prompt));
+  test::tickUntil(engine, now, [&] { return idle(engine); },
+            "message checkpoint producer did not finish");
+  require(events.failedCount == 0, "message checkpoint producer failed");
+  auto earlier = prompt;
+  std::fill(earlier.begin() + 19000, earlier.end(), 29);
+  require(cache.probe(earlier, {}).cachedTokens() == 16384,
+          "message capture lost the earlier recovery point");
+  auto fork = prompt;
+  std::fill(fork.begin() + 19903, fork.begin() + 20183, 19);
+  require(cache.probe(fork, {}).cachedTokens() == 19872,
+          "message checkpoint was not retained at the expected boundary");
+  const uint32_t computed = executor.prefillRows;
+  engine.submit(request(2, fork));
+  test::tickUntil(engine, now, [&] { return idle(engine); },
+            "message checkpoint fork did not finish");
+  require(events.starts.back() == 19872 && executor.prefillRows - computed == 321 &&
+              events.failedCount == 0,
+          "fork did not reuse the exact message checkpoint");
+  require(engine.snapshot().resources.stateCache.checkpointEntries == 2,
+          "the earlier and message checkpoints were not both retained");
+}
+
+void probeMessageOffload(bool enabled, bool pressure, unsigned backing) {
+  setenv("SPLASH_LOCAL_TAIL_CHECKPOINT", "message", 1);
+  setenv("SPLASH_LOCAL_KEEP_MESSAGE_OFFLOAD", enabled ? "1" : "0", 1);
+  test::TestKvStorage storage(8192, 4096, 4);
+  KvPool pool(storage, 0);
+  test::TestKvTier tier;
+  engine::Cache cache(pool, &tier, nullptr);
+  Executor executor(1);
+  Events events;
+  bool full = false;
+  auto config = test::engineConfig();
+  config.vocabularySize = 248320;
+  config.maxContext = 262144;
+  engine::Engine engine(config, cache, executor, events);
+  guardReleases(storage, engine);
+  std::vector<uint32_t> prompt(196320, 7);
+  prompt[196224] = 248045;
+  prompt[196225] = 846;
+  prompt[196226] = 198;
+  prompt[196312] = 248045;
+  prompt[196313] = 74455;
+  prompt[196314] = 198;
+  auto fork = prompt;
+  std::fill(fork.begin() + 196227, fork.begin() + 196310, 19);
+  auto next = prompt;
+  std::fill(next.begin() + 196227, next.begin() + 196310, 29);
+  double now = 1;
+  engine.submit(request(1, prompt));
+  test::tickUntil(engine, now, [&] { return idle(engine); }, "producer did not finish");
+  require(cache.probe(fork, {}).cachedTokens() == 196224, "message checkpoint absent");
+  uint64_t block = 0;
+  {
+    auto held = cache.lookup(fork, {});
+    require(held.state.has_value(), "checkpoint lease absent");
+    block = held.state->kvBlock();
+  }
+  auto control = std::make_shared<OffloadControl>();
+  control->ready = true;
+  if (backing == 1) {
+    cache.invalidateState(block);
+    cache.publishCompositeState(block, std::make_shared<OffloadState>(control, executor.evictedStateBytes), true);
+  } else if (backing == 2) {
+    cache.invalidateState(block);
+    control->ready = false;
+    require(cache.publishStateToDisk(block, [control](std::function<void()>) {
+              return std::make_unique<OffloadTicket>(control);
+            }, true), "fixture disk publication refused");
+    cache.publishCompositeState(block, std::make_shared<State>(executor.evictedStateBytes), true);
+    require(!cache.recycleMessageCheckpoint(cache.checkpointState(block)),
+            "pending disk copy was treated as durable");
+    control->ready = true;
+    require(cache.pollTransfers(), "fixture disk copy did not finish");
+    require(cache.snapshot().stateCache.diskBytes == 64, "fixture disk copy absent");
+  }
+  const auto checkpoint = cache.checkpointState(block);
+  require(!cache.recycleMessageCheckpoint({}), "empty handle changed cache");
+  require(!cache.recycleMessageCheckpoint({block, checkpoint.publication + 1}),
+          "stale handle changed cache");
+  {
+    auto held = cache.lookup(fork, {});
+    require(held.state.has_value(), "pin fixture absent");
+    require(!cache.recycleMessageCheckpoint(checkpoint),
+            "pinned RAM checkpoint was recycled");
+  }
+  if (backing == 0)
+    require(!cache.recycleMessageCheckpoint(checkpoint),
+            "unwritable checkpoint was recycled");
+  const bool retained = !pressure || (enabled && backing != 0);
+  const auto before = engine.snapshot();
+  full = pressure;
+  *executor.evictedStateBytes = 0;
+  executor.reservationFailure = metal::AllocationFailure::HostPressure;
+  executor.reservationRoom = [&] {
+    if (*executor.evictedStateBytes >= 64) {
+      *executor.evictedStateBytes -= 64;
+      return true;
+    }
+    return !full;
+  };
+  const uint32_t firstRows = executor.prefillRows;
+  engine.submit(request(2, fork));
+  test::tickUntil(engine, now, [&] { return idle(engine); }, "pressure fork did not finish");
+  require(events.starts.back() == 196224 && events.failedCount == 0,
+          "fork restored wrong state or failed");
+  const auto after = engine.snapshot();
+  const uint32_t resume = cache.probe(next, {}).cachedTokens();
+  require(resume == (retained ? 196224U : 192512U),
+          "message checkpoint resumed at " + std::to_string(resume) + ", backing " + std::to_string(backing) +
+              ", offload " + std::to_string(enabled) + ", pressure " + std::to_string(pressure));
+  require(after.replayStatePublicationFailures == before.replayStatePublicationFailures,
+          "replay publication failed");
+  const bool newWrite = enabled && pressure && backing == 1;
+  const uint64_t diskBytes = ((backing == 2 && retained) || newWrite) ? 64U : 0U;
+  require(after.resources.stateCache.diskBytes == diskBytes, "disk lifetime differs");
+  require(after.resources.stateCache.offloads - before.resources.stateCache.offloads == unsigned(newWrite),
+          "new write count differs");
+  require(after.resources.stateCache.offloadFailures == before.resources.stateCache.offloadFailures,
+          "state write failed");
+  require(executor.prefillRows - firstRows == 96, "first fork recomputed wrong prefix");
+  full = false;
+  executor.restoreControl->ready = true;
+  static_cast<void>(cache.pollTransfers());
+  const uint32_t nextRows = executor.prefillRows;
+  engine.submit(request(3, next));
+  test::tickUntil(engine, now, [&] { return idle(engine); }, "next fork did not finish");
+  require(events.starts.back() == resume && events.failedCount == 0,
+          "saved checkpoint did not restore");
+  const uint32_t computed = executor.prefillRows - nextRows;
+  require(computed == (retained ? 96U : 3808U), "recomputed rows differ");
+}
+
+void testMessageOffloadLifecycle() {
+  std::optional<std::string> tail, keep;
+  if (const char *v = std::getenv("SPLASH_LOCAL_TAIL_CHECKPOINT")) tail = v;
+  if (const char *v = std::getenv("SPLASH_LOCAL_KEEP_MESSAGE_OFFLOAD")) keep = v;
+  const auto restore = [&] {
+    if (tail) setenv("SPLASH_LOCAL_TAIL_CHECKPOINT", tail->c_str(), 1);
+    else unsetenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
+    if (keep) setenv("SPLASH_LOCAL_KEEP_MESSAGE_OFFLOAD", keep->c_str(), 1);
+    else unsetenv("SPLASH_LOCAL_KEEP_MESSAGE_OFFLOAD");
+  };
+  try {
+    for (bool enabled : {false, true})
+      for (bool pressure : {false, true})
+        for (unsigned backing : {0U, 1U, 2U})
+          probeMessageOffload(enabled, pressure, backing);
+  } catch (...) { restore(); throw; }
+  restore();
+}
+
 // A third request waits for the second's 960-token state. The joiner reserved 30 full blocks but starts after the cut
 // with 40 tokens, so its second block needs a clean tail.
 void testReplannedPrefillClearsItsNewTail() {
@@ -1869,6 +2104,9 @@ void testReplannedPrefillClearsItsNewTail() {
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testDocumentTailEditRestoresOnlyAnExactPrefix", testDocumentTailEditRestoresOnlyAnExactPrefix},
+      {"testMessageOffloadLifecycle", testMessageOffloadLifecycle},
+      {"testMessageCheckpointRetainsRecoveryPoint", testMessageCheckpointRetainsRecoveryPoint},
       {"testReplannedPrefillClearsItsNewTail", testReplannedPrefillClearsItsNewTail},
       {"testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix",
        testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix},

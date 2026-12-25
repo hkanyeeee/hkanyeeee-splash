@@ -329,7 +329,7 @@ template <uint D> struct SplashQ4PageValues {
 // Its fused rows form one contiguous M x D tensor of queries. INT8 codes live in the threadgroup's own partials slot,
 // so that is written only after the last page.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          uint Window, typename CacheElement, bool Int8Queries>
+          uint Window, typename CacheElement, bool Int8Queries, bool OverlapRescale = false>
 inline void splash_paged_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,
@@ -427,6 +427,9 @@ inline void splash_paged_attention_tile(
   const SplashAttentionWholePages whole =
       splash_attention_whole_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor);
   for (uint page = page_begin; page < page_end; ++page) {
+    // The next QK writes only scores. Its publication barrier drains this
+    // page's PV and scale readers before softmax reuses their storage.
+    threadgroup atomic_uint *page_rescale = rescale + (OverlapRescale ? (page & 1u) : 0u);
     uint token_start = page * N;
     Operand keys, values;
     device const float *key_scales = nullptr, *value_scales = nullptr;
@@ -454,17 +457,17 @@ inline void splash_paged_attention_tile(
     if constexpr (Packed)
       pending.load(tensors, visible_tokens - token_start, thread_index);
     if (thread_index == 0)
-      atomic_store_explicit(rescale, 0u, memory_order_relaxed);
+      atomic_store_explicit(page_rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (page >= whole.begin && page < whole.end)
       splash_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false>(
-          page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+          page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
           visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
     else
       splash_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true>(
-          page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+          page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
           visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
@@ -481,7 +484,7 @@ inline void splash_paged_attention_tile(
         stage = next;
       }
     }
-    if (atomic_load_explicit(rescale, memory_order_relaxed)) {
+    if (atomic_load_explicit(page_rescale, memory_order_relaxed)) {
 #pragma unroll
       for (ushort index = 0; index < running.get_capacity(); ++index) {
         if (!running_full && !running.is_valid_element(index))
@@ -492,7 +495,7 @@ inline void splash_paged_attention_tile(
     }
     auto vs = vt.template slice<N, D>(0, 0);
     pv.run(p0, vs, running);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (!OverlapRescale) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},
                        array<int, 2>{1, D});

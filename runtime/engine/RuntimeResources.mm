@@ -812,7 +812,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         config.diskVolume(root ? config.cacheRoot : std::filesystem::temp_directory_path(ignored)), heldBytes);
   }
   bool kvFileOpen = true;
-  ops::ExecutionPlans operators(device, config.model.activations(config.int8Activations));
+  const uint64_t hardBudgetBytes = EngineMemoryPolicy::hardBudgetBytes(
+      device.recommendedMaxWorkingSetBytes, config.maximumMemoryBytes, device.physicalMemoryBytes);
+  if (config.model.decodeTrialAssembly &&
+      !model::windowDecodeBudget(config.maximumMemoryBytes, hardBudgetBytes, requestedContextTokens,
+                                 config.model.capabilities.maximumContextTokens))
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration, "comparison budget or context mismatch");
+  ops::ExecutionPlans operators(device, config.model.activations(config.int8Activations),
+      model::windowDecodeTrial(device, config.model, config.verifyRows, config.kvFormat, config.stateFormat,
+                               config.exactCachedStates, config.maximumMemoryBytes, hardBudgetBytes, requestedContextTokens));
 
   // The files give the weights and the arenas before anything loads: it loads once, with its stores.
   ModelFiles files;

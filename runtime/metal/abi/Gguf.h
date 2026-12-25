@@ -1,4 +1,5 @@
 #pragma once
+#define GGUF_REGISTER_PAIR_SPLITS 4u
 
 // GGUF projection parameters and tile geometry shared by host dispatch code and Metal kernels.
 #include "metal/abi/QuantFormat.h"
