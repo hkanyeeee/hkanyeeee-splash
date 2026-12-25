@@ -667,7 +667,6 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
   files.weights = model::streamableWeights(config.modelRoot, config.model,
                                            {.streamExperts = true,
                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                            .compactKCoding = backend.capabilities().is40CoreM4Max(),
                                             .weights = config.weights});
   // A table that may stream goes through its smallest row cache here.
   files.target = model::plannedTarget(

@@ -30,7 +30,7 @@ template <class T> T load(const uint8_t *bytes) {
 // where the Metal prefill tile stages them, then widen them for the FP32 MMA.
 template <uint32_t Format>
 void packWeights(const QuantizedSegment &s, uint32_t columns, float *dest, uint32_t planeInputs) {
-  constexpr bool q6 = Format == GGUF_FMT_Q6K || Format == GGUF_FMT_Q6PACK;
+  constexpr bool q6 = Format == GGUF_FMT_Q6K;
   constexpr auto format = kQuantFormats[Format];
   const auto *low = static_cast<const uint8_t *>(s.plane0.contents());
   const auto *high = static_cast<const uint8_t *>(s.plane1.contents());
@@ -73,27 +73,10 @@ void packWeights(const QuantizedSegment &s, uint32_t columns, float *dest, uint3
               for (uint32_t e = 0; e < 2; ++e) {
                 const uint32_t lo = (l >> (16 * e)) & 15;
                 if constexpr (q6) {
-                  uint32_t value;
-                  if constexpr (Format == GGUF_FMT_Q6PACK) {
-                    const uint32_t word = lowBits >> (16 * e), byte = highBits >> (8 * e);
-                    const uint32_t codes[4] = {word & 63, (word >> 6) & 63, byte & 63,
-                                               ((word >> 12) & 15) | ((byte >> 2) & 48)};
-                    value = codes[pair];
-                  } else {
-                    value = lo | (((h >> (2 * e)) & 3) << 4);
-                  }
-                  const int code = int(value) - 32;
+                  const int code = int(lo | (((h >> (2 * e)) & 3) << 4)) - 32;
                   packed[(i + e) * kTile] = float(_Float16(scale[side] * float(code)));
                 } else {
-                  uint32_t code;
-                  if constexpr (Format == GGUF_FMT_Q5PACK) {
-                    const uint32_t word = lowBits >> (16 * e), nibble = (highBits >> (4 * e)) & 15;
-                    const uint32_t codes[4] = {word & 31, (word >> 5) & 31, (word >> 10) & 31,
-                                               ((word >> 15) & 1) | (nibble << 1)};
-                    code = codes[pair];
-                  } else {
-                    code = lo | (((h >> e) & 1) << 4);
-                  }
+                  const uint32_t code = lo | (((h >> e) & 1) << 4);
                   packed[(i + e) * kTile] = float(_Float16(std::fma(scale[side], float(code), bias)));
                 }
               }
@@ -141,9 +124,7 @@ void project(const PrefillCpuScratch &scratch, const metal::MetalBuffer &input, 
   const auto *skip = static_cast<const __bf16 *>(residual.contents());
   const uint32_t offset = segment.columnOffset + segment.outputSize - columns;
   switch (segment.formatId) {
-  case GGUF_FMT_Q6PACK: packWeights<GGUF_FMT_Q6PACK>(segment, columns, weights, planeInputs); break;
   case GGUF_FMT_Q6K: packWeights<GGUF_FMT_Q6K>(segment, columns, weights, planeInputs); break;
-  case GGUF_FMT_Q5PACK: packWeights<GGUF_FMT_Q5PACK>(segment, columns, weights, planeInputs); break;
   case GGUF_FMT_Q5K: packWeights<GGUF_FMT_Q5K>(segment, columns, weights, planeInputs); break;
   case GGUF_FMT_Q80: packWeights<GGUF_FMT_Q80>(segment, columns, weights, planeInputs); break;
   default: throw std::logic_error("unsupported SME prefill format");
@@ -179,8 +160,7 @@ uint32_t smePrefillColumns(const PrefillCpuScratch &scratch, const metal::MetalB
                            const QuantizedSegment &s, uint32_t rows, uint32_t columns) {
   const uint32_t k = s.inputSize;
   if (rows < 1024 || (k != 5120 && k != 6144 && k != 7680) ||
-      (s.formatId != GGUF_FMT_Q6PACK && s.formatId != GGUF_FMT_Q6K && s.formatId != GGUF_FMT_Q5PACK &&
-       s.formatId != GGUF_FMT_Q5K && s.formatId != GGUF_FMT_Q80))
+      (s.formatId != GGUF_FMT_Q6K && s.formatId != GGUF_FMT_Q5K && s.formatId != GGUF_FMT_Q80))
     return 0;
   static const bool supported = tileWidth() == kTile;
   // Wide projections can hide the packing cost of a 3/16 share behind the GPU.

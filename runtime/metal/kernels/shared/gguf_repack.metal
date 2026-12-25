@@ -35,38 +35,22 @@ static inline void gguf_copy_native(device const uchar *blk, uint j, constant Qu
 static inline uint gguf_nibble_pairs(uint x) {
   return (x & 0xFu) | ((x >> 12) & 0xF0u) | ((x << 8) & 0xF0000u) | ((x >> 4) & 0xF00000u);
 }
-// Group j of a Q4_K (qs at byte 16) or Q5_K (qs at 48, with fifth bits) block from its words: a few shifts a word
-// instead of a byte load and a pack per element. Pair word c is qs words c and 4 + c; the fifth bits, bit j of
-// qh[4k..4k+3] gathered by the multiply, go to slots 8 (k % 4) + 4 (k / 4) on.
-static inline void gguf_repack_k_words(device const uchar *blk, uint qs_at, bool fifth, bool compact, uint j, device uchar *out0,
+// Pair word c is qs words c and 4 + c; the multiply gathers bit j of qh[4k..4k+3], which goes to slots
+// 8 (k % 4) + 4 (k / 4) on.
+static inline void gguf_repack_k_words(device const uchar *blk, uint qs_at, bool fifth, uint j, device uchar *out0,
                                        device uchar *out1) {
   device const uint *qs = (device const uint *)(blk + qs_at + (j / 2) * 32);
   uint4 pairs;
   for (uint c = 0; c < 4; ++c)
     pairs[c] = gguf_nibble_pairs((qs[c] >> (4 * (j % 2))) & 0x0F0F0F0Fu) |
                gguf_nibble_pairs((qs[4 + c] >> (4 * (j % 2))) & 0x0F0F0F0Fu) << 8;
-  if (!compact) *(device uint4 *)out0 = pairs;
+  *(device uint4 *)out0 = pairs;
   if (fifth) {
     device const uint *qh = (device const uint *)(blk + 16);
     uint bits = 0;
     for (uint k = 0; k < 8; ++k)
       bits |= ((((qh[k] >> j) & 0x01010101u) * 0x204081u) >> 21 & 0xFu) << (8 * (k % 4) + 4 * (k / 4));
-    if (compact) {
-      for (uint c = 0; c < 4; ++c) {
-        uchar tail = 0;
-        for (uint e = 0; e < 2; ++e) {
-          uint4 q;
-          for (uint p = 0; p < 4; ++p)
-            q[p] = ((pairs[c] >> (16 * e + 4 * p)) & 15u) |
-                   (((bits >> (8 * c + 2 * p + e)) & 1u) << 4);
-          ((device ushort *)out0)[2 * c + e] = q.x | (q.y << 5) | (q.z << 10) | ((q.w & 1) << 15);
-          tail |= (q.w >> 1) << (4 * e);
-        }
-        out1[c] = tail;
-      }
-    } else {
-      *(device uint *)out1 = bits;
-    }
+    *(device uint *)out1 = bits;
   }
 }
 static inline void gguf_copy_k_head(device const uchar *blk, device uchar *meta) {
@@ -156,7 +140,7 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
   const GgufRepackOutput o = gguf_repack_output(f, G, n, g, plane0, plane1, meta_plane);
   device uchar *out0 = o.out0, *out1 = o.out1, *meta = o.meta;
   if (layout == GGUF_FMT_Q4K_UNIFORM) {
-    gguf_repack_k_words(blk, 16, false, false, j, out0, out1);
+    gguf_repack_k_words(blk, 16, false, j, out0, out1);
     meta = meta_plane + quant_tile_index(n, b, G / f.meta_groups) * QUANT_UNIFORM_META_BYTES;
     if (j == 0) gguf_repack_uniform_meta(blk, meta);
     return;
@@ -177,12 +161,11 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
   }
   switch (fmt) {
     case GGUF_FMT_Q4K:
-      gguf_repack_k_words(blk, 16, false, false, j, out0, out1);
+      gguf_repack_k_words(blk, 16, false, j, out0, out1);
       if (j == 0) gguf_copy_k_head(blk, meta);
       break;
     case GGUF_FMT_Q5K:
-    case GGUF_FMT_Q5PACK:
-      gguf_repack_k_words(blk, 48, true, fmt == GGUF_FMT_Q5PACK, j, out0, out1);
+      gguf_repack_k_words(blk, 48, true, j, out0, out1);
       if (j == 0) gguf_copy_k_head(blk, meta);
       break;
     case GGUF_FMT_IQ4XS: {
@@ -191,29 +174,14 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
       if (j == 0) for (uint i = 0; i < 8; ++i) meta[i] = blk[i];
       break;
     }
-    case GGUF_FMT_Q6K:
-    case GGUF_FMT_Q6PACK: {
+    case GGUF_FMT_Q6K: {
       const uint hb = j / 4, quarter = j % 4;
       for (uint e = 0; e < 32; ++e) {
         lo[quant_slot(e)] = (blk[64 * hb + 32 * (quarter & 1) + e] >> (4 * (quarter >> 1))) & 15;
         hi[quant_slot(e)] = (blk[128 + 32 * hb + e] >> (2 * quarter)) & 3;
       }
-      if (fmt == GGUF_FMT_Q6PACK) {
-        for (uint c = 0; c < 4; ++c) {
-          for (uint e = 0; e < 2; ++e) {
-            uint4 q;
-            for (uint p = 0; p < 4; ++p) {
-              uint slot = 8 * c + 2 * p + e;
-              q[p] = lo[slot] | (uint(hi[slot]) << 4);
-            }
-            ((device ushort *)out0)[2 * c + e] = q.x | (q.y << 6) | ((q.w & 15) << 12);
-            out1[2 * c + e] = q.z | ((q.w >> 4) << 6);
-          }
-        }
-      } else {
-        gguf_store_pairs(lo, out0);
-        gguf_store_bits(hi, 2, out1);
-      }
+      gguf_store_pairs(lo, out0);
+      gguf_store_bits(hi, 2, out1);
       if (j == 0) { for (uint i = 0; i < 16; ++i) meta[i] = blk[192 + i]; meta[16] = blk[208]; meta[17] = blk[209]; meta[18] = 0; meta[19] = 0; }
       break;
     }

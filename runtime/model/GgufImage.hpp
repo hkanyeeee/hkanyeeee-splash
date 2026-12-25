@@ -65,8 +65,7 @@ struct SafetensorsSource {
   bool scalesFloat16 = false;
 };
 [[nodiscard]] constexpr bool safetensorsFormat(uint32_t format) {
-  return (quant_loader_format(format) && format != GGUF_FMT_Q5PACK && format != GGUF_FMT_Q6PACK) ||
-         format == GGUF_FMT_MXFP4;
+  return quant_loader_format(format) || format == GGUF_FMT_MXFP4;
 }
 
 // The tensor scale g of an nvfp4 or fp8 tensor's rows, a value every rowsPerValue rows; 1 where that is 0. With
@@ -190,7 +189,6 @@ enum class Float16Weights : uint8_t { Q8_0, Published };
 struct PlanOptions {
   bool streamExperts = false;
   bool streamTable = false;
-  bool compactKCoding = false;
   Float16Weights weights = Float16Weights::Published;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};

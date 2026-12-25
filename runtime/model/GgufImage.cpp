@@ -149,8 +149,7 @@ public:
   Builder(const GgufFile &file, const QwenTargetDimensions &geometry, Problems &problems, std::string name,
           uint32_t layer, uint32_t type, PlanOptions options = {})
       : file_(file), geometry_(geometry), problems_(problems), options_(std::move(options)),
-        image_(std::move(name), layer, type, options_.streamExperts, options_.uniformQ4K),
-        compactKCoding_(options_.compactKCoding && geometry.isDense27B()) {}
+        image_(std::move(name), layer, type, options_.streamExperts, options_.uniformQ4K) {}
 
   // A vector the kernels read as F32, times `factor`; in another `order`, one element a row.
   void floatNorm(const std::string &name, uint64_t elements, double factor = 1.0, RowOrder order = {}) {
@@ -182,10 +181,7 @@ public:
     if (!holds(*tensor, source, rows) || tensor->columns() != windows * columns)
       throw GgufError("unexpected shape for " + source.name);
     const TensorRows sourceRows = sliced(planeRows(*tensor, tensor->rows(), columns, order), source, rows);
-    uint32_t format = gguf_format_of(sourceRows.type);
-    if (compactKCoding_ && format == GGUF_FMT_Q5K) format = GGUF_FMT_Q5PACK;
-    if (compactKCoding_ && format == GGUF_FMT_Q6K) format = GGUF_FMT_Q6PACK;
-    Repack repack = image_.planes(format, windows * rows, columns, source.name);
+    Repack repack = image_.planes(gguf_format_of(sourceRows.type), windows * rows, columns, source.name);
     for (uint32_t window = 0; window < windows; ++window) {
       TensorRows part = sourceRows;
       part.windows = windows;
@@ -531,7 +527,6 @@ private:
   Problems &problems_;
   PlanOptions options_;
   ImageBuilder image_;
-  bool compactKCoding_;
 };
 
 // The layers' images, then the head's, the embedding's and a PLE table's.

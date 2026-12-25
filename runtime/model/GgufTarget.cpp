@@ -58,8 +58,7 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
                    [planned] { planned->source.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
                    std::move(table), experts, weights),
       planned_(std::move(planned)) {
-  gguf::PlanOptions options = readingValues(planOptions());
-  options.compactKCoding = backend.capabilities().is40CoreM4Max();
+  const gguf::PlanOptions options = readingValues(planOptions());
   planned_->images = plan.images(planned_->source.file(), options);
 }
 

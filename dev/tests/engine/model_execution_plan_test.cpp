@@ -4,6 +4,7 @@
 #include "TestLanes.hpp"
 #include "TestModel.hpp"
 #include "model/ModelDescriptor.hpp"
+#include "model/Model.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
@@ -1157,7 +1158,7 @@ void checkM4DenseHostScratch() {
   device.appleGpuFamily = 9;
   device.gpuCoreCount = 40;
   const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
-  const auto loaded = loadedModel<model::Qwen3_8Weights>({}, test::qwen3_8Draft(), GGUF_FMT_Q6PACK);
+  const auto loaded = loadedModel<model::Qwen3_8Weights>({}, test::qwen3_8Draft(), GGUF_FMT_Q6K);
   constexpr uint64_t budget = 40ull << 30;
   static_assert(model::windowDecodeBudget(budget, budget, 242257, 262144));
   static_assert(!model::windowDecodeBudget(budget, budget - 1, 242257, 262144));
@@ -1166,17 +1167,46 @@ void checkM4DenseHostScratch() {
   const auto make = [](uint32_t format) {
     return ops::Projection(17408, 5120, ops::BlockWeights{{ops::QuantizedSegment::planes(format, 17408, 5120, {}, {}, {})}});
   };
-  const auto gate = make(GGUF_FMT_Q5PACK), up = make(GGUF_FMT_Q6PACK);
+  const auto gate = make(GGUF_FMT_Q5K), up = make(GGUF_FMT_Q6K);
   const ops::ExecutionPlans both(device, ops::Int8Activations::On, ops::DecodeTrial::Both);
   for (const uint32_t rows : {8u, 16u}) {
     const auto plan = both.decodeLinear().plan(up, rows, ops::LinearEpilogue::GateUp, &gate);
     require(plan.configuration().tile == ops::LinearTile::GgufRegister &&
                 plan.configuration().splits == GGUF_REGISTER_PAIR_SPLITS,
-            "packed gate/up cannot select the M4 pair kernel");
+            "native Q5_K/Q6_K gate/up cannot select the M4 pair kernel");
   }
   const auto g = model::RuntimeGeometry::from(loaded, kv::Format::BFloat16, ops::GdnStateFormat::Float32);
   const auto shape = model::prefillTargetRows(g, plans);
   const auto layout = model::targetArenaLayout(g.target, shape);
+  // addDraftContext writes its tables after the target returns its hidden rows
+  // and before finishPrompt consumes the last one. Check the actual ranges,
+  // independently of the reported carriedBytes boundary.
+  const auto prefill = model::prefillArenaLayout(g, both);
+  const auto &target = prefill.target;
+  const auto hidden = static_cast<uint32_t>(g.target.layers % 2 ? model::TargetTensor::Hidden1
+                                                               : model::TargetTensor::Hidden0);
+  const uint64_t stride = g.target.hiddenSize * ops::elementBytes(g.target.residualElement());
+  for (uint32_t rows : {22u, 1u, 512u, 1024u, 2048u}) {
+    const uint64_t last = target.offsets[hidden] + (rows - 1) * stride;
+    const auto projected = static_cast<uint32_t>(model::PrefillTensor::ContextProjected);
+    const auto spans = draftCaptureSpansForDispatch(planDraftContext(0, rows, {}), 0, rows);
+    require(spans.size() == 1 && spans.front().activeRows, "cold prompt lost its draft context");
+    const uint64_t begin = prefill.offsets[projected];
+    const uint64_t end = begin + uint64_t{spans.front().activeRows} * g.draft.hiddenSize * sizeof(uint16_t);
+    require(last + stride <= begin || end <= last,
+            "draft projection [" + std::to_string(begin) + ", " + std::to_string(end) +
+                ") overwrites final target row [" + std::to_string(last) + ", " + std::to_string(last + stride) + ")");
+  }
+  for (uint32_t i = 0; i < model::targetTensorCount; ++i) {
+    if (model::targetTensorPhase(static_cast<model::TargetTensor>(i)) != model::TargetPhase::Carried) continue;
+    const uint64_t end = target.offsets[i] + alignUp(target.sizes[i]);
+    require(end <= target.carriedBytes, "decode loan may overwrite a carried target tensor");
+    for (uint32_t j = 0; j < model::prefillTensorCount; ++j)
+      if (model::prefillContextTensor(static_cast<model::PrefillTensor>(j)))
+        require(end <= prefill.offsets[j], "draft context overlaps a carried target tensor");
+  }
+  require(target.carriedBytes < target.bytes && target.bytes == layout.bytes,
+          "M4 prefill must still lend its transient tail without growing the arena");
   uint64_t unaliased = 0;
   for (uint32_t i = 0; i < layout.sizes.size(); ++i) {
     const uint64_t bytes = layout.sizes[i];

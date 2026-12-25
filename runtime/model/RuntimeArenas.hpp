@@ -318,13 +318,6 @@ struct TargetArenaLayout final {
 [[nodiscard]] inline TargetArenaLayout targetArenaLayout(const QwenTargetGeometry &target, const TargetRows &shape) {
   TargetArenaLayout layout;
   layout.sizes = targetTensorBytes(target, shape);
-  if (!shape.phaseOverlay) {
-    for (uint32_t index = 0; index < targetTensorCount; ++index) {
-      layout.offsets[index] = layout.bytes;
-      layout.bytes = checkedAdd(layout.bytes, alignUp(layout.sizes[index]), "target arena");
-    }
-    return layout;
-  }
   uint64_t carried = 0;
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
     const auto tensor = static_cast<TargetTensor>(index);
@@ -345,7 +338,10 @@ struct TargetArenaLayout final {
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
     const TargetPhase phase = targetTensorPhase(static_cast<TargetTensor>(index));
     if (phase == TargetPhase::Carried) continue;
-    uint64_t &cursor = cursors[static_cast<uint32_t>(phase)];
+    // SME borrows other phases' scratch during a projection. Give those
+    // tensors disjoint spans, still after the carried prefix that must
+    // survive the draft context pass until the initial token is selected.
+    uint64_t &cursor = shape.phaseOverlay ? cursors[static_cast<uint32_t>(phase)] : total;
     layout.offsets[index] = cursor;
     cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "target arena");
     total = std::max(total, cursor);

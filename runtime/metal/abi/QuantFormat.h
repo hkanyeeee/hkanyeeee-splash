@@ -91,9 +91,7 @@
 #define GGUF_FMT_ZP8G32 52u
 #define GGUF_FMT_ZP8G64 53u
 #define GGUF_FMT_ZP8G128 54u
-#define GGUF_FMT_Q6PACK 55u
-#define GGUF_FMT_Q5PACK 56u
-#define GGUF_FMT_COUNT 57u
+#define GGUF_FMT_COUNT 55u
 // Q4_K's planes of blocks whose eight subgroups share a scale s and a min s o; meta: s and o in fp16.
 #define GGUF_FMT_Q4K_UNIFORM 0x100u
 #define QUANT_UNIFORM_META_BYTES 4u
@@ -119,9 +117,6 @@
 // The same for BF16's and F16's forms of 64-element blocks.
 #define QUANT_BF1664_TYPE 0x42463634u
 #define QUANT_F1664_TYPE 0x46313634u
-// Tagged image layout of native Q6_K rows, with three direct six-bit fields per lane.
-#define QUANT_Q6PACK_TYPE 0x5136504Bu
-#define QUANT_Q5PACK_TYPE 0x5135504Bu
 // Where a native FP8 block's values start, after g.
 #define QUANT_FP8_VALUES 4u
 
@@ -198,8 +193,6 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {QUANT_ZERO_POINT_TYPE(8, 32), 32, 36, 32, 0, 4, 1, "zp8g32"},
     {QUANT_ZERO_POINT_TYPE(8, 64), 64, 68, 32, 0, 4, 2, "zp8g64"},
     {QUANT_ZERO_POINT_TYPE(8, 128), 128, 132, 32, 0, 4, 4, "zp8g128"},
-    {QUANT_Q6PACK_TYPE, 256, 210, 16, 8, 20, 8, "q6pack"},
-    {QUANT_Q5PACK_TYPE, 256, 176, 16, 4, 16, 8, "q5pack"},
 };
 
 inline constexpr uint32_t gguf_format_of(uint32_t ggml_type) {
@@ -248,8 +241,7 @@ inline constexpr QuantFormat quant_planes(uint32_t id) {
 inline constexpr bool quant_loader_format(uint32_t format) {
   return quant_affine_format(format) || format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464 ||
          format == GGUF_FMT_FP8 || format == GGUF_FMT_FP8128 || format == GGUF_FMT_MXFP8 ||
-         format == GGUF_FMT_BF1664 || format == GGUF_FMT_F1664 || quant_zero_point_format(format) ||
-         format == GGUF_FMT_Q6PACK || format == GGUF_FMT_Q5PACK;
+         format == GGUF_FMT_BF1664 || format == GGUF_FMT_F1664 || quant_zero_point_format(format);
 }
 inline constexpr bool quant_fp8_format(uint32_t format) {
   return format == GGUF_FMT_FP8 || format == GGUF_FMT_FP8128;

@@ -166,27 +166,6 @@ struct FmtQ5K {
   static uint4 codes(Chunk q) { return quant_nibble_pairs(q.x) | (((uint4(q.y) >> uint4(0, 2, 4, 6)) & 0x00010001u) << 4); }
   static QuantCoef coef(Meta hdr, ushort j) { return quant_k4_coef(hdr, j); }
 };
-// Q5_K with three complete five-bit codes per halfword; its top bit
-// and the matching nibble of plane 1 form the fourth code.
-struct FmtQ5Pack {
-  QUANT_FORMAT(GGUF_FMT_Q5PACK, QuantLinear, 0, 32, false);
-  using Payload = FmtQ5K::Payload;
-  using Chunk = FmtQ5K::Chunk;
-  using Meta = FmtQ5K::Meta;
-  static Payload load(device uchar *p0, device uchar *p1) { return FmtQ5K::load(p0, p1); }
-  static Meta loadMeta(device uchar *m) { return FmtQ5K::loadMeta(m); }
-  static QuantCoef coef(Meta m, ushort j) { return FmtQ5K::coef(m, j); }
-  static Chunk assemble(uint word, uint byte) { return uint2(word, (byte & 15u) | ((byte & 240u) << 12)); }
-  static Chunk chunk(Payload w, ushort c) { return assemble(w.a[c], w.b >> (8 * c)); }
-  static Chunk loadChunk(device uchar *lo, device uchar *hi, ushort c) {
-    return assemble(((device uint *)lo)[c], hi[c]);
-  }
-  static uint4 codes(Chunk q) {
-    return uint4(q.x & 0x001f001fu, (q.x >> 5) & 0x001f001fu, (q.x >> 10) & 0x001f001fu,
-                 ((q.x >> 15) & 0x00010001u) | (q.y << 1));
-  }
-};
-
 // Q6_K: plane0 low 4 bits, plane1 the high 2 bits (halfword c = chunk c); meta 16 int8 scales, then half d.
 // value = d * sc * (q - 32) with one scale per 16-group.
 struct FmtQ6K {
@@ -208,28 +187,6 @@ struct FmtQ6K {
     return {float(*((device half *)(m + 16))) * float2(*((device packed_char2 *)(m + 2 * j)))};
   }
 };
-// Each halfword in plane 0 contains codes 0, 1 and the low four bits of 3.
-// Its byte in plane 1 contains code 2 and the high two bits of 3.
-struct FmtQ6Pack {
-  QUANT_FORMAT_OWN_SCALES(GGUF_FMT_Q6PACK, QuantLinear, 32, 16);
-  static QuantCoef coefAt(device uchar *m, ushort j) { return FmtQ6K::coefAt(m, j); }
-  using Payload = FmtQ6K::Payload;
-  using Chunk = FmtQ6K::Chunk;
-  using Meta = FmtQ6K::Meta;
-  static Payload load(device uchar *p0, device uchar *p1) { return FmtQ6K::load(p0, p1); }
-  static Meta loadMeta(device uchar *m) { return FmtQ6K::loadMeta(m); }
-  static QuantCoef coef(Meta mt, ushort j) { return FmtQ6K::coef(mt, j); }
-  static Chunk assemble(uint lo, uint hi) { return uint2(lo, (hi & 255u) | ((hi & 0xff00u) << 8)); }
-  static Chunk chunk(Payload w, ushort c) { return assemble(w.a[c], w.b[c / 2] >> (16 * (c & 1))); }
-  static Chunk loadChunk(device uchar *lo, device uchar *hi, ushort c) {
-    return assemble(((device uint *)lo)[c], ((device ushort *)hi)[c]);
-  }
-  static uint4 codes(Chunk q) {
-    return uint4(q.x & 0x003f003fu, (q.x >> 6) & 0x003f003fu, q.y & 0x003f003fu,
-                 ((q.x >> 12) & 0x000f000fu) | ((q.y >> 2) & 0x00300030u));
-  }
-};
-
 // Q3_K: plane0 low 2 bits (halfword c = chunk c), plane1 the high bits (byte c = chunk c); meta half d, 2 zero bytes,
 // then 12 bytes of packed 6-bit scales sc, two per group. value = d * (sc - 32) * (q - 4).
 struct FmtQ3K {
@@ -759,7 +716,7 @@ template <class F> using FmtSplitLeading = FmtSplit<F, false>;
   X(FmtAF5G64, af5g64) X(FmtAF5G128, af5g128) X(FmtAF6G32, af6g32) X(FmtAF6G64, af6g64) X(FmtAF6G128, af6g128)    \
   X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128)
 #define QUANT_REGISTER_FORMATS(X)                                                                                   \
-  X(FmtQ4K, q4k) X(FmtIQ4XS, iq4xs) X(FmtIQ4NL, iq4nl) X(FmtQ5K, q5k) X(FmtQ5Pack, q5pack) X(FmtQ6K, q6k) X(FmtQ6Pack, q6pack) X(FmtQ3K, q3k) X(FmtQ80, q80) \
+  X(FmtQ4K, q4k) X(FmtIQ4XS, iq4xs) X(FmtIQ4NL, iq4nl) X(FmtQ5K, q5k) X(FmtQ6K, q6k) X(FmtQ3K, q3k) X(FmtQ80, q80) \
   X(FmtIQ3S, iq3s) X(FmtQ2K, q2k) X(FmtIQ3XXS, iq3xxs) X(FmtIQ2XXS, iq2xxs) X(FmtIQ2XS, iq2xs) X(FmtIQ2S, iq2s)      \
   X(FmtIQ1S, iq1s) X(FmtIQ1M, iq1m) X(FmtQ40, q40) X(FmtQ41, q41) X(FmtMXFP4, mxfp4) X(FmtPQ20, pq20)            \
   QUANT_AFFINE_FORMATS(X) X(FmtNVFP4, nvfp4) X(FmtFP8, fp8)                                                       \

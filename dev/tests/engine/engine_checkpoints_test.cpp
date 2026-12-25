@@ -1839,21 +1839,53 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
           "a request checkpointed within a chunk of the state it resumed from");
 }
 
-void testMessageCheckpointRetainsRecoveryPoint() {
-  struct Environment final {
-    std::optional<std::string> previous;
-    Environment() {
-      if (const char *value = std::getenv("SPLASH_LOCAL_TAIL_CHECKPOINT"))
-        previous = value;
+struct TailCheckpointSetting final {
+  std::optional<std::string> previous;
+  explicit TailCheckpointSetting(bool enabled) {
+    if (const char *value = std::getenv("SPLASH_LOCAL_TAIL_CHECKPOINT")) previous = value;
+    if (enabled)
       setenv("SPLASH_LOCAL_TAIL_CHECKPOINT", "message", 1);
-    }
-    ~Environment() {
-      if (previous)
-        setenv("SPLASH_LOCAL_TAIL_CHECKPOINT", previous->c_str(), 1);
-      else
-        unsetenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
-    }
-  } environment;
+    else
+      unsetenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
+  }
+  ~TailCheckpointSetting() {
+    if (previous)
+      setenv("SPLASH_LOCAL_TAIL_CHECKPOINT", previous->c_str(), 1);
+    else
+      unsetenv("SPLASH_LOCAL_TAIL_CHECKPOINT");
+  }
+};
+
+void testDocumentTailEditRestoresOnlyAnExactPrefix() {
+  for (bool enabled : {false, true}) {
+    TailCheckpointSetting setting(enabled);
+    test::EngineHarness h({.pages = 1024, .engine = {.maxContext = 32768, .vocabularySize = 248320}});
+    std::vector<uint32_t> prompt(10718, 7);
+    prompt.front() = prompt[10710] = 248045;
+    prompt[10711] = 74455;
+    prompt[10712] = 198;
+    h.engine.submit(request(1, prompt));
+    h.runUntilIdle();
+    require(!h.events.failedCount, "cold document prefill failed");
+
+    // An edit just inside the saved prefix must invalidate the tail.
+    auto earlier = prompt;
+    earlier[10623] = 19;
+    require(h.cache.probe(earlier, {}).cachedTokens() == 8192, "edit reused a mismatched tail");
+    const uint32_t computed = h.model.prefillRows;
+    prompt[10680] = 19;
+    h.engine.submit(request(2, prompt));
+    h.runUntilIdle();
+    const uint32_t expected = enabled ? 10624 : 8192;
+    require(!h.events.failedCount && !h.events.starts.empty() && h.events.starts.back() == expected &&
+                h.model.restored == expected && h.model.prefillRows - computed == prompt.size() - expected,
+            "unexpected exact document reuse, tail=" + std::to_string(enabled) +
+                " restored=" + std::to_string(h.model.restored));
+  }
+}
+
+void testMessageCheckpointRetainsRecoveryPoint() {
+  TailCheckpointSetting setting(true);
   // A medium document and an edit to its ending share the same aligned
   // checkpoint. In a conversation prefer the actual start of the last turn.
   std::vector<uint32_t> document(1971, 7);
@@ -2072,6 +2104,7 @@ void testReplannedPrefillClearsItsNewTail() {
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testDocumentTailEditRestoresOnlyAnExactPrefix", testDocumentTailEditRestoresOnlyAnExactPrefix},
       {"testMessageOffloadLifecycle", testMessageOffloadLifecycle},
       {"testMessageCheckpointRetainsRecoveryPoint", testMessageCheckpointRetainsRecoveryPoint},
       {"testReplannedPrefillClearsItsNewTail", testReplannedPrefillClearsItsNewTail},
