@@ -201,10 +201,14 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
   std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
   const std::vector<uint32_t> offsets = indexOffsets(kv, geometry_.kvLayout.attentionLayers);
+  // Both mixer outputs use one surface. Only its last writer in this graph can be reused.
+  const ops::Projection *stagedGdn = nullptr, *stagedOutput = nullptr;
   // Inputs are written once, for the chunks' first layer.
   const bool begins = !layers.first;
   for (uint32_t index = 0; index < steps.size(); ++index) {
     PrefillStep &step = steps[index];
+    step.stagedGdn = &stagedGdn;
+    step.stagedOutput = &stagedOutput;
     planAttention(step);
     step.indexOffsets = offsets;
     step.rangeFirst = layers.first;
@@ -567,7 +571,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     ops::BlockIndexer::addSelect(
         step.graph, rowsOf<uint16_t>(h.qsaQueries, sequence.rowBegin + unread, read.rows, queryWidth), h.qsaScores,
         h.scoreRows, rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin + unread, read.rows, h.maskWords), read,
-        operators_.indexerCodes(read.rows, ops::BlockIndexer::completeBlocks(read.firstPosition, read.rows)));
+        operators_.indexerCodes(read.rows, ops::BlockIndexer::completeBlocks(read.firstPosition, read.rows)),
+        step.attention->registerScore());
     lists.listRows = step.attention->sequences()[index].listRows;
     lists.stride = kv::attentionListStride(topBlocks, lists.listRows);
     blocks[index] = lists;
@@ -656,7 +661,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const ops::AttentionBlocks lists{h.qsaLists, h.qsaListCounts, h.listStride, 0, {}, {}, rowMasks};
   ops::BlockIndexer::addTreeSelect(step.graph, queries, blockKeys, h.qsaScores,
                                    rowsOf<uint32_t>(h.qsaMask, 0, step.rows, h.maskWords), rowMasks, tree,
-                                   h.qsaSelectScratch);
+                                   backend_.capabilities().gpuClass(), h.qsaSelectScratch);
   // Each lane's lists follow those of the lanes before it; a tile past its rows has an empty list.
   std::array<ops::BlockListRows, ExecutionLimits::maximumBatchWidth> laneLists{};
   std::vector<ops::AttentionBlocks> blocks(lanes, lists);

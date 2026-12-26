@@ -16,7 +16,6 @@ namespace {
 
 constexpr uint32_t kMaximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kTargetShards = SPLASH_TARGET_SAMPLING_SHARDS;
-constexpr uint32_t kVocabularyThreads = SPLASH_TARGET_VOCABULARY_THREADS;
 
 // A topK of 0 or past the vocabulary keeps every token.
 uint32_t effectiveTopK(const SamplingPolicy &policy,
@@ -140,8 +139,8 @@ void Sampling::countPenaltyTokens(std::span<uint32_t> words,
     ++words[token];
 }
 
-Sampling::Sampling(uint32_t vocabulary)
-    : vocabulary_(vocabulary), maskWords_((vocabulary + 31) / 32) {
+Sampling::Sampling(uint32_t vocabulary, GpuClass gpu)
+    : vocabularyThreads_(vocabularyThreads(gpu)), vocabulary_(vocabulary), maskWords_((vocabulary + 31) / 32) {
   if (!vocabulary)
     throw std::invalid_argument("invalid sampling geometry");
 }
@@ -301,7 +300,8 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
     graph.add("decode_sample_vocabulary_search",
               {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.vocabularyRows,
                buffers.laneRows, ranks},
-              params, {most, lanes, 1}, {kVocabularyThreads, 1, 1});
+              params, {most, lanes, 1}, {vocabularyThreads_, 1, 1});
+    graph.specialize({{0, vocabularyThreads_}});
   }
   graph.add("decode_sample_argmax_sharded",
             {buffers.logits, buffers.constraintMasks, buffers.vocabularyRows, buffers.argmaxValues,

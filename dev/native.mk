@@ -117,6 +117,7 @@ $T/dense-linear $(LIB) unjudged
 $(METAL_TEST_ENV) $T/inkling-vision-metal $(LIB)
 $(METAL_TEST_ENV) $T/muse-glimmer-vision-metal $(LIB)
 $(METAL_TEST_ENV) $T/muse-glimmer-image-rows $(LIB)
+$(METAL_TEST_ENV) $T/host-split $T/metal-backend.metallib
 $(METAL_TEST_ENV) $T/metal-backend $T/metal-backend.metallib
 $(METAL_TEST_ENV) $T/handoff $T/metal-backend.metallib
 $T/pressure-serving $(LIB)
@@ -129,7 +130,7 @@ endef
 METAL_TEST_INPUTS := $(sort $(filter $(BUILD)/%,$(subst $(newline), ,$(METAL_TEST_RUNS)))) \
 	$(HOST_STEP_LIB) $T/host-step.metallib
 # Benchmarks, tools and the tests of a real model, which no suite runs.
-TOOLS := model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
+TOOLS := gdn-input-split model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
 	gguf-projection-benchmark gguf-moe-benchmark vision-tower-benchmark dense-linear-benchmark \
 	message-gate-benchmark weight-digests write-test-clip
 
@@ -229,6 +230,7 @@ $T/trellis-linear: dev/tests/engine/trellis_linear_test.mm $(LIB)
 $T/trellis-moe: dev/tests/engine/trellis_moe_test.cpp $(LIB)
 $T/lora-projection: dev/tests/engine/lora_projection_test.mm $(LIB)
 $T/lora-peft: dev/tests/engine/lora_peft_test.mm $(LIB)
+$T/gdn-input-split: dev/tests/engine/gdn_input_split_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/ane-program-faults: dev/tests/engine/ane_program_faults_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased: dev/tests/engine/gguf_moe_test.mm \
@@ -289,6 +291,7 @@ $T/dense-attention: dev/tests/engine/dense_attention_metal_test.mm $(LIB)
 $T/dense-linear: dev/tests/engine/dense_linear_metal_test.mm $(LIB)
 $T/inkling-vision-metal: dev/tests/engine/inkling_vision_metal_test.mm $(LIB)
 $T/muse-glimmer-vision-metal: dev/tests/engine/muse_glimmer_vision_metal_test.mm $(LIB)
+$T/host-split: dev/tests/engine/host_split_test.cpp
 $T/metal-backend: dev/tests/engine/metal_backend_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT)
 $T/handoff: dev/tests/engine/handoff_test.mm
 $T/pressure-serving: dev/tests/engine/pressure_serving_test.mm dev/tests/engine/ProtocolPeer.cpp $(LIB)

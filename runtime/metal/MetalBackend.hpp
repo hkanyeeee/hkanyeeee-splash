@@ -166,7 +166,7 @@ enum class HostStepGpu : uint8_t {
 // the command on a Wait unmet after supervision::kGpuWaitLimit; a host step's work may take longer. The work behind a
 // Hold is encoded with the rest and goes to the GPU once CommandTicket::proceed() was called; a command has at most one.
 struct EventStep {
-  enum class Kind : uint8_t { Signal, Wait, Host, Hold };
+  enum class Kind : uint8_t { Signal, Wait, Host, Hold, Break };
 
   // The step comes after this many of the command's dispatches.
   size_t before = 0;

@@ -1,4 +1,5 @@
 #include "model/ExpertStore.hpp"
+#include "model/Qwen4ExpertWarmup.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
@@ -429,6 +430,7 @@ struct ExpertStore::Impl {
   std::vector<uint64_t> routedIn;
   std::string failure;
   bool fillFailed = false;
+  qwen4Warmup::Ranking ranking;
   ExpertStoreStats counters;
   uint64_t fixedBytes = 0;
   mutable std::mutex statsMutex;
@@ -867,8 +869,21 @@ void ExpertStore::Impl::fillBlock(uint32_t index) {
   Size &size = sizes[block.size];
   std::vector<MoeTileDescriptor> absent;
   const uint32_t most = std::min(kFillExperts, size.recycling.freeSlots());
-  for (uint32_t expert = 0; expert < shape.experts && absent.size() < most; ++expert)
-    if (block.slot[expert] == kNoSlot) absent.push_back({expert, 0, 0});
+  // Only order free-slot reads. The official recycler still owns all loans and evictions.
+  const bool ranked = ranking.ordinary;
+  const bool rankedLoan = ranking.expanded(counters.slots, counters.loanBytes);
+  const auto rank = [&](uint32_t expert) {
+    if (!ranked) return 0;
+    const auto contains = [&](const auto &bits) {
+      return bits[index * 32 + expert / 8] & (1u << (expert % 8));
+    };
+    if (contains(qwen4Warmup::kFrequent)) return 0;
+    if (contains(qwen4Warmup::kPreferred)) return 1;
+    return rankedLoan && contains(qwen4Warmup::kLoanPreferred) ? 2 : 3;
+  };
+  for (int tier = 0; tier <= (ranked ? 3 : 0) && absent.size() < most; ++tier)
+    for (uint32_t expert = 0; expert < shape.experts && absent.size() < most; ++expert)
+      if (block.slot[expert] == kNoSlot && rank(expert) == tier) absent.push_back({expert, 0, 0});
   const std::span<const MoeTileDescriptor> tiles = absent;
   ExpertStoreStats::Use use;
   staged.clear();
@@ -1325,7 +1340,8 @@ uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
 
 uint32_t ExpertStore::commandLoads() const noexcept {
   // A buffer a round, one beside the first and one that reads ahead (addLoad), and 32 for the command's other steps.
-  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) + 2);
+  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) +
+      (impl_->backend.capabilities().appleGpuFamily < 9 ? 3 : 2));
 }
 
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
@@ -1413,6 +1429,11 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
 bool ExpertStore::whole() const {
   const std::lock_guard lock(impl_->statsMutex);
   return impl_->published.resident == impl_->published.experts && impl_->published.failure.empty();
+}
+
+void ExpertStore::rankIdleFill(qwen4Warmup::Ranking ranking) {
+  std::lock_guard lock(impl_->mutex);
+  if (impl_->shape.experts == 256 && impl_->blocks.size() == 40) impl_->ranking = ranking;
 }
 
 bool ExpertStore::fillFree() {

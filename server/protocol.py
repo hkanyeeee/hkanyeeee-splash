@@ -13,7 +13,7 @@ from enum import IntEnum, IntFlag
 from pathlib import Path
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 21
+PROTOCOL_VERSION = 22
 # Magic, protocol version, frame type and payload length.
 FRAME_HEADER_BYTES = 16
 STATUS_SCHEMA_VERSION = 9
@@ -43,7 +43,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -81,7 +81,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 142
+assert _REQUEST.size == 146
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -332,6 +332,7 @@ class RequestFrame:
     head_tokens: int = 0
     # The engine keeps the reply's state before its first call.
     call_opening: tuple[int, ...] = call_opening()
+    message_prefix_tokens: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -768,6 +769,12 @@ def _request_frame(request: RequestFrame) -> bytearray:
     """The whole frame in one buffer: a prompt can hold a million tokens."""
     prompt, spans = request.prompt_tokens, request.image_spans
     thinking = request.thinking_budget or _NO_THINKING_BUDGET
+    if request.message_prefix_tokens and not 0 < request.message_prefix_tokens < len(prompt) - request.generation_prompt_tokens:
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "message prefix must end before the generation prompt",
+            request.request_id,
+        )
     scores = array.array("I", request.score_tokens)
     end, start = array.array("I", thinking.end), array.array("I", thinking.start)
     frames = (
@@ -807,6 +814,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
         request.head_tokens,
         len(start),
         *request.call_opening,
+        request.message_prefix_tokens,
     )
     for index, span in enumerate(spans):
         _IMAGE_SPAN.pack_into(

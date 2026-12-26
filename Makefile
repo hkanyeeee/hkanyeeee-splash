@@ -61,10 +61,14 @@ KERNEL_HEADERS := $(sort $(wildcard runtime/metal/abi/*.h \
 # macOS 26.2 or newer, and MPP chooses its code path by this target.
 MACOS_MIN_VERSION := 26.4
 MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
+SPLASH_RUNTIME_LANES ?= 4
+SPLASH_PREFILL_ROWS ?= 2048
+EXECUTION_FLAGS := -DSPLASH_DEFAULT_LANES=$(SPLASH_RUNTIME_LANES)u \
+	-DSPLASH_PREFILL_TOKEN_BUDGET=$(SPLASH_PREFILL_ROWS)u
 PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
-	$(MACOS_TARGET_FLAG)
+	$(MACOS_TARGET_FLAG) $(EXECUTION_FLAGS)
 ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
-	$(MACOS_TARGET_FLAG)
+	$(MACOS_TARGET_FLAG) $(EXECUTION_FLAGS)
 ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
 LIB := $(BUILD)/splash.metallib
 # The spin of awake host steps reaches a memory scope through Metal's internals
@@ -203,7 +207,7 @@ ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
 ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
 	-framework IOSurface -framework AVFoundation -framework CoreMedia \
-	-framework CoreVideo
+	-framework CoreVideo -framework Accelerate
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
@@ -239,6 +243,8 @@ ENGINE_INSTRUMENTED_METAL_OBJECT := $(ENGINE_BUILD)/metal/MetalBackendInstrument
 ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
 ENGINE_INSTRUMENTED_RUNTIME_OBJECT := $(ENGINE_BUILD)/model/RuntimeInstrumented.o
 ENGINE_CPP_SOURCES := \
+	runtime/ops/AneQ8Prefill.cpp \
+	runtime/ops/CpuQ8Projection.cpp \
 	runtime/ops/AneFfn.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \

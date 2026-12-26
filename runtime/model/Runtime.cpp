@@ -21,6 +21,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneQ8Prefill.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
@@ -670,7 +671,7 @@ struct Runtime::Impl {
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
-        sampling(geometry.target.vocabularySize),
+        sampling(geometry.target.vocabularySize, backend.capabilities().gpuClass()),
         targetModel(std::visit(
                         [&](const auto &weights) {
                           return makeQwenTarget(weights, geometry.target, value.backend, operators,
@@ -2842,7 +2843,7 @@ struct Runtime::Impl {
     ops::DraftAttention::addWindowCommit(graph, decodeArena->all(DecodeTensor::ContextHidden),
                                          window, decodeArena->get(lane, DecodeTensor::RetainedRows),
                                          decodeArena->get(lane, DecodeTensor::LaneLayout), step.rows, rows, position,
-                                         geometry.draft.hiddenSize);
+                                         geometry.draft.hiddenSize, geometry.draft.windowFormat);
   }
 
   // The end of a decode cycle's command.
@@ -4463,7 +4464,11 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
 
 ModelMemoryActual Runtime::actualRuntimeMemory() const {
   const QwenTargetScratchBytes target = impl_->targetModel->allocatedScratchBytes();
-  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->bytes() + target.prefill,
+  const auto &split = impl_->operators.gdnInput;
+  const auto &output = impl_->operators.mixerOutput;
+  return {impl_->states.actualAllocatedBytes(),
+          impl_->prefillArena->bytes() + target.prefill + (split ? split->allocatedBytes() : 0) +
+              (output ? output->allocatedBytes() : 0),
           impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes()};
 }
 
@@ -4531,7 +4536,7 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
   const bool joins = operators.calibration().matmulLanes == ops::MatmulLanes::Quads;
   const uint64_t tables = decodePageTableBytes(geometry, 1);
   return {states.laneBytes(),
-          plannedPrefillBytes(geometry, operators),
+          plannedPrefillBytes(geometry, operators) + operators.gdnInputBudget + operators.mixerOutputBudget,
           plannedDecodeBytes(geometry, operators),
           geometry.target.lanes,
           tables,

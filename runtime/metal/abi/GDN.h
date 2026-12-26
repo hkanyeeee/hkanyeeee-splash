@@ -27,6 +27,14 @@ struct GDNPrefillParams {
 static_assert(sizeof(GDNPrefillParams) == 8,
               "GDN prefill parameters are 8 bytes on both sides");
 
+// The M2 scan borrows the gate's output until all runs have finished.
+#define SPLASH_GDN_M2_ROWS 8u
+struct GDNM2Coefficients {
+  float transform[64], readout[64];
+  float prefix[8], beta[8], carry[8];
+};
+static_assert(sizeof(GDNM2Coefficients) == 152 * sizeof(float), "GDN eight-row coefficients");
+
 // The rows of a prefill block, over which the delta rule is three matrix products and a triangular solve.
 #define SPLASH_GDN_BLOCK_ROWS 16u
 // A key head's block of keys, then of queries, in bf16; rows past the run's last are zeros.

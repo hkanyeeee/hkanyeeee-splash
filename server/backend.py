@@ -202,6 +202,7 @@ class Job:
     generation_prompt_tokens: int = 0
     # Where the system prompt and tools end; zero without them.
     head_tokens: int = 0
+    message_prefix_tokens: int = 0
     # How a tool call opens, where the reply may hold one.
     call_opening: tuple = wire.call_opening()
     flags: wire.RequestFlag = wire.RequestFlag(0)
@@ -1032,6 +1033,7 @@ class NativeBackend:
             image_spans=job.image_spans,
             score_tokens=job.score_tokens,
             generation_prompt_tokens=job.generation_prompt_tokens,
+            message_prefix_tokens=job.message_prefix_tokens,
             flags=flags,
             cache_salt=job.cache_salt,
             thinking_budget=budget,

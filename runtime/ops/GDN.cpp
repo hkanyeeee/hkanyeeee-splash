@@ -119,11 +119,19 @@ static_assert(kBlockStateRows % SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 0 &&
 
 } // namespace
 
+bool GDN::useM2Scan(const DeviceCapabilities &device, const GdnShape &shape, uint32_t rows,
+                    GdnStateFormat state, GdnPrefillPlan plan, LinearInput output, bool singleBf16Sequence) noexcept {
+  return singleBf16Sequence && device.appleGpuFamily == 8 && device.gpuCoreCount == 30 &&
+         shape == GdnShape{16, 32, 128, 8192, 12544, true} && state == GdnStateFormat::BFloat16 &&
+         output == LinearInput::Plain && !plan.accelerators && plan.inBlocks(rows) &&
+         rows >= 64 && rows % SPLASH_GDN_M2_ROWS == 0;
+}
+
 void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                      GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                      GdnStateFormat state, GdnHeadOrder order,
                      std::span<const GdnPrefillCapture> captures, bool codes, GdnPrefillPlan plan,
-                     const GdnOutputCodes &output) {
+                     const GdnOutputCodes &output, bool singleBf16Sequence) {
   if (!tokens || !validFormat(state))
     throw std::invalid_argument("invalid GDN prefill geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
@@ -186,7 +194,8 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     const metal::MetalBuffer packed = rows(buffers.packed, shape.packedWidth, packedValues(shape), 2);
     const metal::MetalBuffer recurrentRows = rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2);
     // A scan's threadgroup loads its state before it stores it, and no other touches it, so a run continues in place.
-    if (plan.inBlocks(count)) {
+    const bool m2 = useM2Scan(backend.capabilities(), shape, count, state, plan, output.layout, singleBf16Sequence);
+    if (!m2 && plan.inBlocks(count)) {
       const uint64_t blocks = gdnScratchRows(count) / SPLASH_GDN_BLOCK_ROWS;
       const uint64_t solutionBytes = plan.accelerators ? sizeof(GDNBlockSolution) : sizeof(GDNBlockSolutionAlu);
       const metal::MetalBuffer keys =
@@ -216,9 +225,21 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
                 {packed, buffers.convolutionWeights, convolution, convolutionOut, queries, keys, values,
                  buffers.decayWeights, buffers.timeBias, decay, beta},
                 params, {uint64_t{count} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
-      graph.add(scan, {queries, keys, values, decay, beta, recurrent, recurrentOut, recurrentRows}, params,
-                {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
-                {SPLASH_GDN_SCAN_THREADS, 1, 1});
+      if (m2) {
+        const uint64_t blocks = count / SPLASH_GDN_M2_ROWS;
+        // The gate writes hidden only after the last run, including any state captures.
+        const uint64_t bytes = blocks * shape.valueHeads * sizeof(GDNM2Coefficients);
+        requireBytes(buffers.hidden, bytes, "GDN block coefficients");
+        const auto coefficients = backend.view(buffers.hidden, 0, bytes);
+        graph.add("gdn_block_coefficients", {queries, keys, decay, beta, coefficients}, params,
+                  {blocks, shape.valueHeads, 1}, {32, 1, 1});
+        graph.add("gdn_block_scan", {queries, keys, values, coefficients, recurrent, recurrentOut, recurrentRows},
+                  params, {shape.valueHeads * 4u, 1, 1}, {128, 1, 1});
+      } else {
+        graph.add(scan, {queries, keys, values, decay, beta, recurrent, recurrentOut, recurrentRows}, params,
+                  {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
+                  {SPLASH_GDN_SCAN_THREADS, 1, 1});
+      }
     }
     if (index < captures.size() && captures[index].tokens == end) {
       if (codes)

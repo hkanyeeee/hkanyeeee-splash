@@ -181,6 +181,7 @@ class RenderedPrompt:
     answering: bool
     # None without a generation prompt.
     turn: OpenTurn | None
+    message_prefix_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -1044,6 +1045,33 @@ class Frontend:
             if add_generation_prompt
             else None
         )
+        message_prefix = 0
+        if (
+            add_generation_prompt
+            and not images and not video_urls
+            and len(tokens) >= 4096
+            and len(messages) > 1
+        ):
+            # Templates may rewrite earlier messages when the final one changes
+            # (reasoning removal, grouped tool replies). Only an exact rendered
+            # prefix is a useful hint. Verify token identity too: BPE can merge
+            # the final prefix token with the following message's first bytes.
+            try:
+                prefix, _ = self._apply_chat_template(
+                    messages[:-1], source, {**options, "add_generation_prompt": False}
+                )
+                if prefix and marked.startswith(prefix):
+                    prefix_tokens = self.prompt_tokenizer.tokens(prefix)
+                    for previous, current in zip(prefix_tokens, tokens):
+                        if previous != current:
+                            break
+                        message_prefix += 1
+            except (TemplateError, ValueError, TypeError, IndexError):
+                # Some valid templates cannot render this partial conversation.
+                # Caching is optional; the complete prompt already rendered.
+                message_prefix = 0
+        if message_prefix >= len(tokens) - generation_prompt_tokens:
+            message_prefix = 0
         return RenderedPrompt(
             text=rendered,
             tokens=tokens,
@@ -1053,6 +1081,7 @@ class Frontend:
             thinking=thinking,
             generation_prompt_tokens=generation_prompt_tokens,
             head_tokens=head_tokens,
+            message_prefix_tokens=message_prefix,
             videos=videos,
             # Must match `videos`, which is empty without decode_videos.
             video_urls=video_urls if decode_videos else [],
@@ -1262,6 +1291,7 @@ class Frontend:
                 else None
             ),
             generation_prompt_tokens=rendered.generation_prompt_tokens,
+            message_prefix_tokens=rendered.message_prefix_tokens,
             head_tokens=rendered.head_tokens,
             call_opening=self.call_opening
             if offers_calls(tool_policy)

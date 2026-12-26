@@ -60,6 +60,11 @@ struct RuntimeCacheIdentity {
   // The target's; every cached key was rotated with it.
   model::RopeScaling ropeScaling;
   std::string targetModelSha256;
+  bool comparePages = false;
+  bool splitPromptReplay = false;
+  bool preciseRope = false;
+  bool splitGdnInput = false;
+  uint64_t splitMixerOutput = 0; // Enabled weight layers in Qwen4-35B.
   // How every cached page and state was computed.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
@@ -68,7 +73,8 @@ struct RuntimeCacheIdentity {
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
                                                             std::string_view targetManifestSha256,
                                                             std::string_view buildId, kv::Layout targetKvLayout,
-                                                            model::RopeScaling ropeScaling);
+                                                            model::RopeScaling ropeScaling,
+                                                            uint32_t appleGpuFamily = 0);
 
 // By all that its copies depend on, but not the build: a change to what a copy holds must bump the cache's format.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,

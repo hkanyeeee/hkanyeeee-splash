@@ -1,3 +1,4 @@
+#include "metal/kernels/common/paged_attention_sgf.h"
 #include "metal/kernels/common/attention_gate.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
@@ -164,3 +165,47 @@ SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_REDUCES)
 #undef PAGED_ATTENTION_REDUCE_GATED
 #undef PAGED_ATTENTION_SINK_REDUCE_KERNEL
 #undef PAGED_ATTENTION_REDUCE_KERNEL
+
+#define REGISTER_SPLIT(Name, Heads, Group, HeadDim, WindowSize, Element)                 \
+  kernel void Name(                                                                                           \
+      device bfloat *queries [[buffer(0)]],                                                                   \
+      device float *partials [[buffer(1)]],                                                                   \
+      device float *statistics [[buffer(2)]],                                                                 \
+      device const SplashTreeRow *tree [[buffer(3)]],                                                         \
+      device const SplashLaneRows *layout [[buffer(4)]],                                                      \
+      constant SplashAttentionParams &params [[buffer(5)]],                                                   \
+      constant SplashAttentionSplits &splits [[buffer(6)]],                                                   \
+      constant ulong *page_tables [[buffer(7)]],                                                              \
+      uint3 group [[threadgroup_position_in_grid]],                                                           \
+      uint thread_index [[thread_index_in_threadgroup]]) {                                                    \
+  constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(Group); \
+  static_assert(Group <= 16, "a dense tile's parts take a group of at most sixteen"); \
+  static_assert(Parts * SPLASH_ATTENTION_DISPATCH_SPLITS <= SPLASH_ATTENTION_LISTED_SPLITS, \
+                "a list holds a place for every part of a dispatch's splits"); \
+  const uint split = splash_attention_split_index(splits, group.y); \
+  const uint kv_head = group.x; \
+  const uint s = splits.sequence[group.y], part = splits.part[group.y], split_count = splits.split_count[s]; \
+  constant SplashAttentionSequence &sequence = params.sequence[s]; \
+  const SplashAttentionRows rows = splash_attention_rows(layout, params, s); \
+  const SplashAttentionTile tile = \
+      splash_attention_tile_part<Group, SPLASH_ATTENTION_TILE_ROWS, Parts, HeadDim>( \
+          splash_attention_tile<Heads, Group, HeadDim>( \
+              params, sequence, rows, kv_head, part / Parts, splits.first_slot[s], split_count), \
+          part % Parts, split_count); \
+  if (!tile.active || split >= tile.splits) \
+    return; \
+  constexpr uint TileRows = SPLASH_ATTENTION_TILE_ROWS / Parts; \
+  threadgroup uint query_stage[Group / Parts * 32 * (HeadDim / 8)]; \
+  q8sgf::tile<Heads, Group, Element, TileRows, HeadDim, WindowSize>( \
+      queries + tile.offset, splash_attention_page_table(page_tables, params, s), \
+      params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, \
+      partials, statistics, tile.first_slot + split, \
+      splash_attention_tree(params, sequence, rows, tree, tile.first_position), \
+      thread_index / 32, thread_index % 32, query_stage); \
+  }
+#define REGISTER_SPLITS(Suffix, Heads, Group, HeadDim, Window, Output) \
+  REGISTER_SPLIT(attention_q8_split_sgf##Suffix, Heads, Group, HeadDim, Window, int8_t) \
+  REGISTER_SPLIT(attention_bf16_split_sgf##Suffix, Heads, Group, HeadDim, Window, bfloat)
+SPLASH_ATTENTION_DENSE_GEOMETRIES(REGISTER_SPLITS)
+#undef REGISTER_SPLITS
+#undef REGISTER_SPLIT

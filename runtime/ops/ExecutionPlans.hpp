@@ -28,10 +28,17 @@ struct DecodeRowKernels final {
   bool trellis = false;
 };
 
-// Immutable; owned by the runtime and borrowed by models.
+class AneQ8Prefill;
+
+// Immutable after startup; owned by the runtime and borrowed by models.
 class ExecutionPlans final {
 public:
   explicit ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations);
+  // Set only during startup, before constructing any runtime.
+  uint64_t gdnInputBudget = 0;
+  std::shared_ptr<AneQ8Prefill> gdnInput;
+  uint64_t mixerOutputBudget = 0;
+  std::shared_ptr<AneQ8Prefill> mixerOutput;
   // A decode step takes no int8 prefill path (StepKind), but for a target of Int8Activations::EveryStep.
   [[nodiscard]] const Linear &linear() const noexcept { return linear_; }
   [[nodiscard]] const Linear &decodeLinear() const noexcept { return decodeLinear_; }
@@ -95,6 +102,7 @@ public:
                                           StepKind step) const;
 
 private:
+  bool m2Max30_;
   std::shared_ptr<Int8PathsTaken> taken_;
   Linear linear_;
   Linear decodeLinear_;

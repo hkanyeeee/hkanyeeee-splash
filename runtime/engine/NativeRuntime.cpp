@@ -222,6 +222,7 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.id = request.requestId;
     engineRequest.priority = request.priority;
     engineRequest.prompt = std::move(request.promptTokens);
+    engineRequest.messagePrefixTokens = request.messagePrefixTokens;
     engineRequest.generationPromptTokens = request.generationPromptTokens;
     engineRequest.headTokens = request.headTokens;
     engineRequest.callOpening = request.callOpening;

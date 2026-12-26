@@ -77,7 +77,15 @@ public:
                                   std::span<const uint32_t> tokens,
                                   uint32_t physicalPage,
                                   BlockIdentity identity,
-                                  std::span<const uint32_t> window = {});
+                                  std::span<const uint32_t> window = {},
+                                  const std::function<bool(uint32_t, uint32_t)> &samePage = {}, bool forcePrivate = false);
+  // A private suffix has normal page ownership and Spill accounting, but no other reader.
+  // Leave unknown IDs to the caller's normal validation, including payload checks.
+  [[nodiscard]] bool privateBlock(uint64_t id) const noexcept {
+    const auto found = blocks_.find(id);
+    return found != blocks_.end() && found->second.writerOnly;
+  }
+  void releasePrivateSuffix(uint64_t id);
   // From an earlier process, parents before children. False, taking nothing, when another block has the key.
   [[nodiscard]] bool adoptDiskBlock(uint64_t blockId, uint64_t parentBlock,
                                     std::span<const uint32_t> tokens, BlockIdentity identity,
@@ -134,7 +142,7 @@ public:
 
   [[nodiscard]] Chain chain(uint64_t blockId) const;
   [[nodiscard]] bool contains(uint64_t blockId) const noexcept;
-  // In the graph and not poisoned, so that find() can return it.
+  // Still usable by its holders. find() also excludes a private writer's suffix.
   [[nodiscard]] bool matchable(uint64_t blockId) const noexcept;
   [[nodiscard]] uint32_t chainLength(uint64_t blockId) const { return block(blockId).depth; }
   [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
@@ -245,7 +253,9 @@ public:
   }
   // The block in which a reply starts: a prompt that renders the reply differently parts from it here.
   void noteReplyStart(uint64_t blockId, uint32_t promptTokens) {
-    block(blockId).replyStart = static_cast<uint8_t>(promptTokens);
+    Block &entry = block(blockId);
+    if (entry.writerOnly) return;
+    entry.replyStart = static_cast<uint8_t>(promptTokens);
     historyChanged(blockId);
   }
   [[nodiscard]] uint32_t replyStart(uint64_t blockId) const { return block(blockId).replyStart; }
@@ -442,6 +452,7 @@ private:
     bool copied = false;
     // Its copy holds K/V from another command than its page.
     bool foreignCopy = false;
+    bool writerOnly = false;
     bool poisoned = false;
     bool hadState = false;
     bool heldReply = false;

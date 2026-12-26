@@ -1,4 +1,5 @@
 #include "metal/abi/BlockIndexer.h"
+#include "metal/kernels/common/sgmatrix.h"
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/int8_activations.h"
@@ -376,9 +377,37 @@ inline void indexer_load_index(threadgroup bfloat *tile_k, device const SplashKv
 // Fills products[(row * kHeads + head) * kScoreBlocks + key]. Aliased: `products` shares memory with `tile_k`, so a
 // barrier must separate the read from the store.
 template <uint Rows, bool Aliased, typename Queries>
-inline void indexer_tile_products(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products) {
+inline void indexer_tile_products(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products, uint tid) {
   constexpr ushort M = Rows * kHeads, N = kScoreBlocks, D = kDimension;
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (kFloatOperands) {
+    constexpr uint Groups = kScoreThreads / 32, Across = N / 8, Tiles = M / 8 * Across / Groups;
+    static_assert(Tiles * Groups * 64 == M * N && D % 8 == 0, "whole score fragments");
+    const auto l = sgmatrix::lane_map(tid % 32);
+    float2 sums[Tiles];
+#pragma unroll
+    for (uint i = 0; i < Tiles; ++i) {
+      const uint tile = i * Groups + tid / 32;
+      const uint r = tile / Across * 8 + l.fm, c = tile % Across * 8 + l.fn;
+      sums[i] = 0;
+#pragma unroll
+      for (uint d = 0; d < D; d += 8) {
+        const uint q = r * D + d + l.fn, k = c * D + d + l.fm;
+        sgmatrix::mma_acc<float>(sums[i], float2(float(queries[q]), float(queries[q + 1])),
+                                  float2(float(tile_k[k]), float(tile_k[k + D])));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint i = 0; i < Tiles; ++i) {
+      const uint tile = i * Groups + tid / 32;
+      const uint r = tile / Across * 8 + l.fm, c = tile % Across * 8 + l.fn;
+      products[r * N + c] = sums[i].x;
+      products[r * N + c + 1] = sums[i].y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return;
+  }
   auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
   auto kt = tensor(tile_k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
   auto pt = tensor(products, dextents<int, 2>{N, M}, array<int, 2>{1, N});
@@ -455,7 +484,7 @@ inline void indexer_score_steps(Queries queries, threadgroup bfloat *tile_k, thr
     const uint block0 = s * kScoreBlocks;
     indexer_load_index(tile_k, index_table, index_offset, block0, blocks, tid);
     for (uint part = 0; part < Parts; ++part) {
-      indexer_tile_products<Rows, Aliased>(queries + part * Rows * kHeads * kDimension, tile_k, products);
+      indexer_tile_products<Rows, Aliased>(queries + part * Rows * kHeads * kDimension, tile_k, products, tid);
       indexer_store_scores<Rows>(products, scores, row0 + part * Rows, rows - part * Rows, score_stride, block0,
                                  blocks, tid);
     }
@@ -480,6 +509,59 @@ kernel void block_indexer_score(device bfloat *queries [[buffer(0)]],
   indexer_score_steps<kPrefillHalfRows, kPrefillScoreRows / kPrefillHalfRows, false>(
       queries + (ulong(p.row_offset) + row0) * kHeads * kDimension, tile.k, tile.products, index_table,
       p.index_offset, scores, row0, kPrefillScoreRows, p.score_stride, run, complete, tid);
+}
+
+// M2 Max prefill: 51f93760's 8-row register product with the current page table and mask ABI.
+inline float indexer_widen(threadgroup const bfloat *value) {
+  return as_type<float>(uint(*reinterpret_cast<threadgroup const ushort *>(value)) << 16);
+}
+kernel void block_indexer_score_mma(device const bfloat *queries [[buffer(0)]],
+                                device const SplashKvPage *index_table [[buffer(1)]],
+                                device float *scores [[buffer(2)]],
+                                constant BlockIndexerSequenceParams &p [[buffer(3)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup IndexerStagedScoreTile<kScoreRows> tile;
+  const uint row0 = group.y * kScoreRows, block0 = group.x * kScoreBlocks;
+  if (row0 >= p.rows) return;
+  const uint last = min(p.rows, row0 + kScoreRows);
+  // Rows attend sparsely past top_blocks complete blocks; complete blocks
+  // grow with the row.
+  const uint complete = (p.first_position + p.row_offset + last) / kBlock;
+  if (block0 >= complete || complete <= p.top_blocks) return;
+  indexer_load_queries<kScoreRows>(tile.q, queries + (ulong(p.row_offset) + row0) * kHeads * kDimension,
+                                   last - row0, tid);
+  indexer_load_index(tile.k, index_table, p.index_offset, block0, complete, tid);
+  constexpr ushort M = kScoreRows * kHeads, N = kScoreBlocks, D = kDimension;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  static_assert(M == 32 && N == 32 && D % 8 == 0 && kScoreThreads == 256);
+  const uint sg = tid / 32, lane = tid % 32;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint m0 = 8 * (sg / 2), n0 = 16 * (sg % 2);
+  threadgroup const bfloat *a = tile.q + (m0 + l.fm) * D + l.fn;
+  threadgroup const bfloat *b0 = tile.k + (n0 + l.fn) * D + l.fm;
+  threadgroup const bfloat *b1 = b0 + 8 * D;
+  float2 c0(0.0f), c1(0.0f);
+  for (uint d0 = 0; d0 < D; d0 += 8) {
+    const float2 a_pair(indexer_widen(a + d0), indexer_widen(a + d0 + 1));
+    sgmatrix::mma_acc<float>(c0, a_pair, float2(indexer_widen(b0 + d0), indexer_widen(b0 + D + d0)));
+    sgmatrix::mma_acc<float>(c1, a_pair, float2(indexer_widen(b1 + d0), indexer_widen(b1 + D + d0)));
+  }
+  // Products reuse the keys read by every simdgroup.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float *row = tile.products + (m0 + l.fm) * N + n0 + l.fn;
+  row[0] = c0.x;
+  row[1] = c0.y;
+  row[8] = c1.x;
+  row[9] = c1.y;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint index = tid; index < kScoreRows * kScoreBlocks; index += kScoreThreads) {
+    const uint r = index / kScoreBlocks, b = index % kScoreBlocks;
+    if (row0 + r >= p.rows || block0 + b >= complete) continue;
+    float score = 0.0f;
+    for (uint h = 0; h < kHeads; ++h) score += max(tile.products[(r * kHeads + h) * kScoreBlocks + b], 0.0f);
+    scores[ulong(row0 + r) * p.score_stride + block0 + b] = score / sqrt(float(kDimension));
+  }
 }
 
 kernel void block_indexer_score_small(device bfloat *queries [[buffer(0)]],
@@ -622,7 +704,7 @@ inline void indexer_score_tree_body(
   const uint index_offset = p.index_offset, score_stride = p.score_stride;
   const auto score = [&](auto lane_queries) {
     if (own) {
-      indexer_tile_products<TileRows, true>(lane_queries, tile_k, products);
+      indexer_tile_products<TileRows, true>(lane_queries, tile_k, products, tid);
       indexer_emit_own_scores(tree, scores, products, lane.first, rows, anchor, score_stride, tid);
     } else {
       indexer_score_steps<TileRows, 1, true>(lane_queries, tile_k, products, index_table, index_offset, scores,
@@ -1191,6 +1273,7 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
                                       device uchar *select_scratch [[buffer(5)]],
                                       constant BlockIndexerTreeParams &p [[buffer(6)]],
                                       uint2 group [[threadgroup_position_in_grid]],
+                                      uint2 threads [[threads_per_threadgroup]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -1226,6 +1309,9 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
     if (!done)
       indexer_select_row<kShardThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
                                         scratch, tid, lane, sg);
+  } else if (threads.x == BLOCK_INDEXER_SELECT_TREE_APPLE78_THREADS) {
+    indexer_select_row<BLOCK_INDEXER_SELECT_TREE_APPLE78_THREADS>(
+        scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks, scratch, tid, lane, sg);
   } else {
     indexer_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
                                        scratch, tid, lane, sg);

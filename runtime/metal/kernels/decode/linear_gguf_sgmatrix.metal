@@ -223,9 +223,12 @@ inline void decode(device const bfloat *table, device const float *sums, device 
               // Counted from 0: with function constants the compiler leaves a loop whose bounds depend on an outer
               // loop's variable rolled, with its fragments in thread memory.
 #pragma unroll
-              for (uint f = 0; f < FG; ++f)
-                sgmatrix::mma_acc<bfloat>(dot, a[nf][h * FG + f],
-                                          reinterpret_cast<thread const bfloat2 *>(&bq)[h * FG + f]);
+              for (uint f = 0; f < FG; ++f) {
+                const bfloat2 x = a[nf][h * FG + f];
+                const bfloat2 y = reinterpret_cast<thread const bfloat2 *>(&bq)[h * FG + f];
+                if (kFloatOperands) sgmatrix::mma_acc<float>(dot, float2(x), float2(y));
+                else sgmatrix::mma_acc<bfloat>(dot, x, y);
+              }
               if constexpr (S::HasMin) {
                 acc[r][nf] = fma(dot, cs[h][nf].x, acc[r][nf]);
                 if (S::Seeded || closes) acc[r][nf] = fma(S::Seeded ? seed[h] : sum, cs[h][nf].y, acc[r][nf]);

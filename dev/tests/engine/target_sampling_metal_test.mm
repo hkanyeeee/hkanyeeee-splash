@@ -500,7 +500,7 @@ const std::array<SamplingPolicy, 4> kMixedPolicies{
 void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                bool argmaxPath, uint32_t &changedSelections) {
   Random random(0x70656e + uint64_t{vocabulary} * 8 + lanes * 2 + argmaxPath);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   for (uint32_t row = 0; row < batch.rows; ++row) {
@@ -633,7 +633,7 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
   const std::array<SamplingPenalties, lanes> penalties{
       SamplingPenalties{1.2F, 2.0F, 2.0F}, SamplingPenalties{1.0F, 1.5F, 0.0F}};
   Random random(0x73706563 + samplingMask);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, lanes);
@@ -715,7 +715,7 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
 void strictThinkingEnds(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, lanes = 4, close = 900, alsoEnds = 901;
   static_assert(kRows >= 4, "the lanes end their thinking inside their rows");
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, lanes);
   std::array<SamplingPolicy, lanes> policies{};
@@ -766,7 +766,7 @@ void extremes(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003;
   constexpr uint32_t kSaturated = 50;
   constexpr uint32_t kTopK = 20;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, 1);
   const MetalBuffer table = allocate(backend, uint64_t{kLanes} * vocabulary * 4);
   const std::span<uint32_t> words = tableRow(table, vocabulary, 2);
@@ -846,7 +846,7 @@ void extremes(MetalBackend &backend) {
 // last lane that reads it (metal/abi/Sampling.h).
 void bufferExtents(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, lanes = 3;
-  const Sampling sampling(vocabulary);
+  const Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   const uint64_t logitsRow = uint64_t{vocabulary} * 4, maskRow = uint64_t{batch.maskWords()} * 4;
@@ -951,7 +951,7 @@ void bufferExtents(MetalBackend &backend) {
 // A penalized lane needs a table row inside the table; a refused request encodes nothing.
 void invalidPenalties(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, 1);
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   const SamplingPolicy penalized{1, 0.0F, 1.0F, false, false,
@@ -1012,7 +1012,7 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                  bool minP) {
   Random random(0x77696465 + uint64_t{vocabulary} * 8 + lanes +
                 (minP ? 64 : 0));
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const SamplingPolicy narrow{20, 0.9F, 0.95F, false};
   const SamplingPolicy disabled{0, 1.0F, 0.95F, false};
@@ -1132,7 +1132,7 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
 // A lane's rows select the same bits whatever lanes share its batch.
 void mixedVerify(MetalBackend &backend, uint32_t lanes, uint64_t samplingMask) {
   constexpr uint32_t vocabulary = 1003;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   batch.poison();
   Random random(9831 + lanes);
@@ -1191,7 +1191,7 @@ void packedLanes(MetalBackend &backend) {
   policies[2].thinkingCutoff = ThinkingCutoff{0, end, vocabulary - 5};
   policies[3].thinkingCutoff = ThinkingCutoff{3, end, vocabulary - 5};
   const auto stops = shardEdgeStopTokens(vocabulary);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   Random random(0x7061636b);
 
@@ -1282,7 +1282,7 @@ void packedLanes(MetalBackend &backend) {
 // and which policies rank a head.
 void rankedRows(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, lanes = 3, ranks = 20;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   std::array<SamplingPolicy, lanes> policies{SamplingPolicy{}, SamplingPolicy{ranks, 1.0F, 0.95F},
                                              SamplingPolicy{.topK = ranks, .temperature = 0.8F, .minP = 0.05F}};
   const auto select = [&](uint32_t seed, std::optional<float> below) {
@@ -1335,7 +1335,7 @@ void rankedRows(MetalBackend &backend) {
 // Greedy lanes and sampled ones of top-k 1 must select a CPU argmax. The logits differ below the bf16 spacing of their
 // values: read rounded, they would tie.
 void targetTop1(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const uint32_t words = batch.maskWords();
   for (uint32_t row = 0; row < batch.rows; ++row)
@@ -1417,7 +1417,7 @@ void targetTop1(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
 // and rejects one its draft proposes; a lane that keeps them ends at it.
 void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   const auto best = [&](uint32_t row) {
     return 5 + row * 7919 % (vocabulary - 8);
@@ -1530,7 +1530,7 @@ ptrdiff_t exclusions(const CommandGraph &graph) {
 // sentinel. The exclusion rewrites the logits, so each selection's rows are filled again.
 void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   const uint32_t excluded = vocabulary - 7;
   const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 16); };
@@ -1629,7 +1629,7 @@ void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
 // of them, every part of it that the lane's own tokens hold, and paths of a tree that complete it or do not.
 void excludedAfterHeaders(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   const uint32_t excluded = vocabulary - 7, other = vocabulary - 20;
   // No row's best is one of them.
@@ -1784,7 +1784,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
       end.push_back(vocabulary - 6 - index % 5);
     end.push_back(close);
   }
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 16); };
   const uint32_t *tokens = batch.outputTokens();
@@ -2083,7 +2083,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
 // More tokens tie where top_k or top_p cuts than a group orders in threadgroup memory, and fewer: the lowest ids stay.
 void ties(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 248320;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, 1);
   const MetalBuffer table = allocate(backend, uint64_t{kLanes} * vocabulary * 4);
   const std::array<uint32_t, 1> tableRows{1};
@@ -2160,7 +2160,7 @@ void onlyTheMostLikelyIsGreedy() {
 // cut within what it kept, and the cut follows the temperature.
 void minPCuts(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 4096;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, 1);
   struct Class final {
     uint32_t first;
@@ -2227,7 +2227,7 @@ void speculativeWholeVocabulary(MetalBackend &backend) {
   constexpr uint32_t lanes = 4;
   constexpr std::array<uint32_t, lanes> kWrongAt{2, kPositions, 4, 6};
   Random random(0x77686f6c);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   std::vector<SamplingPolicy> policies{
       {0, 1.0F, 1.0F, false},
@@ -2283,7 +2283,7 @@ void speculativeWholeVocabulary(MetalBackend &backend) {
 constexpr double kExtremeSearchBound = 24.0;
 void extremeSearches(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 248320;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, 1);
   const MetalBuffer table = allocate(backend, uint64_t{kLanes} * vocabulary * 4);
   const std::array<uint32_t, 1> tableRows{2};
@@ -2353,7 +2353,7 @@ void extremeSearches(MetalBackend &backend) {
 void nonFiniteRowsSelectTheSentinel(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003;
   constexpr uint32_t kSentinel = 0xFFFFFFFFU;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, 1);
   const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, 1);
   Random random(0x6e616e);
@@ -2424,7 +2424,7 @@ void argmaxSlices(MetalBackend &backend) {
   vocabularies.insert(vocabularies.end(), {63U, 64U, 65U, 66U, 67U, 68U, 1003U});
   for (const uint32_t vocabulary : vocabularies) {
     Random random(0x736c696365 + vocabulary);
-    Sampling sampling(vocabulary);
+    Sampling sampling(vocabulary, backend.capabilities().gpuClass());
     const Batch batch = makeBatch(backend, vocabulary, policies.size());
     const uint32_t slice = ((vocabulary + kShards - 1) / kShards + 3) & ~3U;
     const StopTokens stops{random.next() % vocabulary, (slice - 1) % vocabulary,
@@ -2473,7 +2473,7 @@ void treeSelections(MetalBackend &backend) {
   const uint32_t close = vocabulary - 3, alsoEnds = vocabulary - 5;
   const std::array<uint32_t, 2> end{vocabulary - 6, close};
   constexpr std::array<uint32_t, kRows> parents{0, 0, 0, 1, 1, 2, 5, 5};
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, 2);
   auto *tree = static_cast<TreeRow *>(batch.buffers.treeRows.contents());
   Random random(0x70617468);
@@ -2600,7 +2600,7 @@ void requireDistribution(const std::vector<uint32_t> &counts, const std::vector<
 // independent.
 void drawsFollowTheTarget(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, kRuns = 200, kDraws = kRuns * kLanes * kRows;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   Random random(0x64726177);
   for (const auto &[shape, policy] : {std::pair{Shape::Flat, SamplingPolicy{0, 1.0F}},
@@ -2658,7 +2658,7 @@ void drawsFollowTheTarget(MetalBackend &backend) {
 // tokens follow the target. The draft favors unlikely tokens, so that cycles stop at the anchor and past it.
 void cyclesFollowTheTarget(MetalBackend &backend, const SamplingPolicy &policy, float floor) {
   constexpr uint32_t vocabulary = 1003, kRuns = 400, kTreeRows = 3, kRank = SPLASH_DRAFT_SELECTOR_RANK;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, backend.capabilities().gpuClass());
   const DraftSelector selector(vocabulary);
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   Random random(0x63796373);

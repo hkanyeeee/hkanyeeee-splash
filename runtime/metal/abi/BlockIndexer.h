@@ -24,6 +24,7 @@
 // The select kernel's scratch per row: histograms, a 16-byte aligned candidate counter, a 16-byte threshold record,
 // then (score, block) pairs.
 #define BLOCK_INDEXER_SELECT_THREADS 1024u
+#define BLOCK_INDEXER_SELECT_TREE_APPLE78_THREADS 512u
 #define BLOCK_INDEXER_SELECT_SHARD_THREADS 256u
 #define BLOCK_INDEXER_SELECT_HIST_BINS 2048u
 #define BLOCK_INDEXER_SELECT_MAX_SHARDS 8u

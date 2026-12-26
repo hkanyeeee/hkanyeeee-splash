@@ -1,5 +1,6 @@
 #include "TestChecks.hpp"
 #include "benchmarks/ExpertRouting.hpp"
+#include "model/Qwen4ExpertWarmup.hpp"
 
 #include <array>
 #include <cstdint>
@@ -13,7 +14,7 @@ namespace {
 
 // Only the fourth row visits experts 2 and 3: a reader that skips no shared expert's id loses that row.
 void checkRouting(uint32_t shared) {
-  constexpr MoeGroupParams params{4, 2, 8, 256, 0, 0, 0, 1, 0, 0};
+  constexpr MoeGroupParams params{4, 2, 8, 256, 0, 0, 0, 1, 0, 0, 0};
   std::vector<uint32_t> ids;
   for (const uint32_t first : {0U, 0U, 0U, 2U}) {
     ids.push_back(first);
@@ -41,10 +42,32 @@ void checkRouting(uint32_t shared) {
   test::rejects(profile, "short MoE selection", "accepted a truncated selection");
 }
 
+void checkIdleRanking() {
+  using namespace model::qwen4Warmup;
+  constexpr uint64_t gib = 1ULL << 30;
+  const auto full = rankingFor(kIncoTarget, kIncoVisionAssembly, 30, 32 * gib, 26 * gib, true);
+  test::require(full.ordinary && full.expanded(8952, 1) && !full.expanded(8951, 1) &&
+                    !full.expanded(8110, 1) && full.expanded(9000, 1) && !full.expanded(9000, 0),
+                "idle ranking did not follow live slot count or loan return");
+  for (const auto ordinary : {
+           rankingFor(kIncoTarget, {}, 30, 32 * gib, 25 * gib, true),
+           rankingFor(kIncoTarget, kIncoTarget, 30, 32 * gib, 26 * gib, true),
+           rankingFor(kIncoTarget, kIncoVisionAssembly.substr(1), 30, 32 * gib, 26 * gib, true),
+           rankingFor(kIncoTarget, kIncoVisionAssembly, 30, 32 * gib, 25 * gib, true),
+           rankingFor(kIncoTarget, kIncoVisionAssembly, 30, 32 * gib, 27 * gib, true),
+           rankingFor(kIncoTarget, kIncoVisionAssembly, 32, 32 * gib, 26 * gib, true),
+           rankingFor(kIncoTarget, kIncoVisionAssembly, 30, 64 * gib, 26 * gib, true),
+           rankingFor(kIncoTarget, kIncoVisionAssembly, 30, 32 * gib, 26 * gib, false)})
+    test::require(ordinary.ordinary && !ordinary.expanded(9000, 1), "ordinary ranking and loan gates diverged");
+  const auto other = rankingFor(kIncoVisionAssembly, kIncoVisionAssembly, 30, 32 * gib, 26 * gib, true);
+  test::require(!other.ordinary && !other.expanded(9000, 1), "an assembly identity qualified as the target");
+}
+
 } // namespace
 
 int main() {
   try {
+    checkIdleRanking();
     for (uint32_t shared : {0U, 1U, 2U}) checkRouting(shared);
     std::cout << "expert_routing_test: PASS\n";
   } catch (const std::exception &error) {

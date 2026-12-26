@@ -153,6 +153,7 @@ struct AttentionCalibration final {
   uint32_t cores = 0;
   // Repeated here because the attention plans see only this row.
   MatmulLanes matmulLanes = MatmulLanes::Quads;
+  bool registerTile = false;
 };
 
 struct MoeCalibration final {
@@ -164,6 +165,7 @@ struct MoeCalibration final {
   uint32_t wideDownInputs = 1024;
   // The rows from which oQh experts run strips of 32 columns on 32-row tiles.
   uint32_t trellisWideRows = kNever;
+  bool m2GateUp = false;
 };
 
 struct GdnKernelCalibration final {
@@ -196,6 +198,7 @@ struct KernelCalibration final {
   // Bytes a second of a plain read, for all cores; 0 for a device that reports no core count.
   uint64_t memoryBytesPerSecond = 0;
 
+  bool simdgroupMma = false;
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
 
@@ -384,24 +387,26 @@ inline constexpr MessageGateCalibration kApple9MessageGate = [] {
 inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device) noexcept {
   const uint32_t cores = device.plannedGpuCores();
   const GpuClass gpu = device.gpuClass();
-  const MatmulLanes lanes = gpu == GpuClass::Apple9 ? MatmulLanes::Pairs : MatmulLanes::Quads;
-  AttentionCalibration attention = gpu != GpuClass::Apple9 ? kApple10Attention : kApple9Attention;
+  const MatmulLanes lanes = gpu <= GpuClass::Apple9 ? MatmulLanes::Pairs : MatmulLanes::Quads;
+  AttentionCalibration attention = gpu > GpuClass::Apple9 ? kApple10Attention : kApple9Attention;
   attention.cores = cores;
   attention.matmulLanes = lanes;
+  attention.registerTile = gpu == GpuClass::Apple7;
   MoeCalibration moe;
+  moe.m2GateUp = device.appleGpuFamily == 8 && device.gpuCoreCount == 30;
   if (lanes == MatmulLanes::Quads) {
     moe.matrixChainedRows = kMatrixMoeChainedRows;
     moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;
     if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
   }
-  if (gpu != GpuClass::Apple9)
+  if (gpu > GpuClass::Apple9)
     return {cores, lanes,
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kFloatTile, kApple10DenseTile, attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kFloatTile,
-          kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, device.memoryBytesPerSecond};
+          kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, device.memoryBytesPerSecond, gpu == GpuClass::Apple7};
 }
 
 } // namespace splash::ops

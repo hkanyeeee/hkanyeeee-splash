@@ -171,6 +171,7 @@ constexpr auto kHostStepSpinRecheck = std::chrono::seconds(10);
 // A signal ends a command buffer; a host step adds one more for the GPU's spin and one for its beside dispatches.
 NSUInteger addedBuffers(const EventStep &step) noexcept {
     switch (step.kind) {
+    case EventStep::Kind::Break:
     case EventStep::Kind::Signal: return 1;
     case EventStep::Kind::Wait: return 0;
     case EventStep::Kind::Hold: return 1;
@@ -187,6 +188,7 @@ NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSU
         throw MetalBackendError("a command holds its work back once at most");
     for (const EventStep &step : events) {
         if (step.kind == EventStep::Kind::Host ? !step.work
+                                               : step.kind == EventStep::Kind::Break ? step.event || step.value
                                                : step.kind != EventStep::Kind::Hold && (!step.event || !step.value))
             throw MetalBackendError(step.kind == EventStep::Kind::Host
                                         ? "host step needs work"
@@ -310,12 +312,17 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
     NSString *key = checkedNSString(name, "pipeline name");
     NSError *error = nil;
     id<MTLFunction> function = nil;
-    if (constants.empty()) {
+    // Resolve this by name so that format and epilogue constants retain their indices.
+    const bool apple78 = ![device supportsFamily:MTLGPUFamilyApple9] &&
+                         [source newFunctionWithName:key].functionConstantsDictionary[@"kApple78"] != nil;
+    if (constants.empty() && !apple78) {
         function = [source newFunctionWithName:key];
     } else {
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-        [values setConstantValues:constants.data() type:MTLDataTypeUInt
-                        withRange:NSMakeRange(0, constants.size())];
+        if (!constants.empty())
+            [values setConstantValues:constants.data() type:MTLDataTypeUInt
+                            withRange:NSMakeRange(0, constants.size())];
+        if (apple78) [values setConstantValue:&apple78 type:MTLDataTypeBool withName:@"kApple78"];
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
         if (stagedExpertTiles && [source newFunctionWithName:key].functionConstantsDictionary[@"kMoeStagedOnly"]) {
             const bool staged = true;
@@ -1695,6 +1702,10 @@ struct MetalBackend::Impl {
     // host_step_wait relies on a memory scope that Metal's public headers leave out. Should a Metal release stop
     // honoring it, each awake step would wait out the spin's bound, so awake steps spin only once this check passed.
     void checkHostStepSpin() {
+        if (capabilities.appleGpuFamily < 9) {
+            nextSpinCheck = AwakeClock::time_point::max();
+            return;
+        }
         @autoreleasepool {
             try {
                 HostStepSpin spin = newHostStepSpin();
@@ -1826,6 +1837,13 @@ struct MetalBackend::Impl {
                             if (encoder) {
                                 [encoder endEncoding];
                                 encoder = nil;
+                            }
+                            if (step->kind == EventStep::Kind::Break) {
+                                leading.push_back(command);
+                                commitEncoded(command);
+                                command = [queue commandBuffer];
+                                if (!command) failEncoding("unable to create Metal command buffer");
+                                continue;
                             }
                             if (step->kind == EventStep::Kind::Host || step->kind == EventStep::Kind::Hold) {
                                 command = encodeHostStep(command, leading, ticketState->hostSteps,
@@ -2064,13 +2082,14 @@ struct MetalBackend::Impl {
     CommandTicket submitProfiled(std::span<const ComputeDispatch> dispatches,
                                  std::span<const EventStep> events,
                                  CommandCompletion completion) {
-        if (std::ranges::any_of(events, [](const EventStep &step) { return step.kind != EventStep::Kind::Host; }))
+        if (std::ranges::any_of(events, [](const EventStep &step) { return step.kind != EventStep::Kind::Host && step.kind != EventStep::Kind::Break; }))
             throw MetalBackendError("dispatch profiling does not replay event steps");
         const PreparedCommand command = prepare(dispatches, events);
         CommandTiming total;
         auto step = events.begin();
         const auto runSteps = [&](size_t before) {
             for (; step != events.end() && step->before == before; ++step) {
+                if (step->kind == EventStep::Kind::Break) continue;
                 step->work();
                 if (step->then) step->then();
             }

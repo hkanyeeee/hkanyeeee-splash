@@ -70,6 +70,7 @@ struct EngineRequest final {
   std::vector<uint32_t> prompt;
   // Trailing prompt tokens the next turn may render differently: states go before them. Zero when unknown.
   uint32_t generationPromptTokens = 0;
+  uint32_t messagePrefixTokens = 0;
   // Where the system prompt and tools end, which other conversations may share. Zero when there is none.
   uint32_t headTokens = 0;
   CallOpening callOpening;

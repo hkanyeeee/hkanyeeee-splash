@@ -122,7 +122,7 @@ KvCache::find(uint64_t parentBlock, std::span<const uint32_t> tokens,
   for (auto candidate = first; candidate != last; ++candidate) {
     const Block &entry = block(candidate->second);
     // Hashes filter candidates; equality requires the complete key.
-    if (!entry.poisoned && entry.parent == parentBlock && entry.identity == identity &&
+    if (!entry.poisoned && !entry.writerOnly && entry.parent == parentBlock && entry.identity == identity &&
         std::equal(entry.tokens.begin(), entry.tokens.end(), tokens.begin())) {
       return BlockMatch{entry.id, entry.page};
     }
@@ -165,14 +165,26 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
                                     std::span<const uint32_t> tokens,
                                     uint32_t physicalPage,
                                     BlockIdentity identity,
-                                    std::span<const uint32_t> window) {
+                                    std::span<const uint32_t> window,
+                                    const std::function<bool(uint32_t, uint32_t)> &samePage, bool forcePrivate) {
   if (tokens.size() != pageTokens) {
     throw std::invalid_argument("KV cache block must contain one full page");
   }
   if (physicalPage >= pool_.pageCount()) {
     throw std::out_of_range("KV cache physical page is out of range");
   }
-  if (auto existing = find(parentBlock, tokens, identity)) {
+  // Check before adopting a disk-only block or substituting another writer's page.
+  // Once the histories differ, even a later byte-identical page has a different parent.
+  bool writerOnly = forcePrivate || (parentBlock && privateBlock(parentBlock));
+  std::optional<BlockMatch> existing;
+  if (!writerOnly) existing = find(parentBlock, tokens, identity);
+  if (existing && samePage) {
+    const Block &other = block(existing->id);
+    writerOnly = other.page == noPage || other.transfer == Transfer::Filling ||
+                 other.form != kv::PageForm::Full || other.foreignCopy ||
+                 !samePage(physicalPage, other.page);
+  }
+  if (existing && !writerOnly) {
     BlockMatch result{existing->id, existing->physicalPage};
     Block &found = block(existing->id);
     if (existing->physicalPage == noPage) {
@@ -210,6 +222,7 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
     throw std::logic_error("KV cache page already holds a block");
 
   Block &placed = insertBlock(nextBlockId_, parentBlock, tokens, identity, physicalPage);
+  placed.writerOnly = writerOnly;
   const uint64_t id = nextBlockId_++;
   placeOnPage(placed, physicalPage);
   linkParent(placed);
@@ -217,6 +230,18 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
   reindex(placed);
   ++generation_;
   return {id, physicalPage};
+}
+
+void KvCache::releasePrivateSuffix(uint64_t id) {
+  // A Spill write can outlive its request. Its completion resumes the walk.
+  while (id && contains(id)) {
+    const Block &entry = block(id);
+    if (!entry.writerOnly || entry.children || entry.activeUsers || entry.held || entry.transfer != Transfer::None)
+      break;
+    const uint64_t parent = entry.parent;
+    erase(id);
+    id = parent;
+  }
 }
 
 bool KvCache::adoptDiskBlock(uint64_t blockId, uint64_t parentBlock,
@@ -600,7 +625,9 @@ void KvCache::partGivenUp(uint64_t blockId) {
 }
 
 void KvCache::noteReply(uint64_t blockId) {
-  block(blockId).heldReply = true;
+  Block &entry = block(blockId);
+  if (entry.writerOnly) return;
+  entry.heldReply = true;
   historyChanged(blockId);
 }
 
@@ -1456,6 +1483,7 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
     if (entry.parent) {
       const auto parent = blocks_.find(entry.parent);
       check(parent != blocks_.end(), "a block's parent is in the graph");
+      check(!parent->second.writerOnly || entry.writerOnly, "a private history has no shared child");
       check(parent->second.depth + 1 == entry.depth, "a block's depth");
       check(entry.page == noPage || parent->second.page != noPage,
             "a block with a page has a parent with one");

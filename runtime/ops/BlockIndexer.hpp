@@ -3,6 +3,7 @@
 // Picks the blocks that the rows of a block-sparse attention attend.
 
 #include "metal/CommandGraph.hpp"
+#include "metal/DeviceCapabilities.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "ops/LaneRows.hpp"
 #include "ops/LaneTable.hpp"
@@ -113,7 +114,8 @@ struct BlockIndexer final {
   // In batches of the scoreRows rows that `scores` holds. byCodes ranks by codeBytes() of INT8 codes at its front, then
   // by bf16.
   static void addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence, bool byCodes);
+                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence, bool byCodes,
+                        bool registerScore = false);
   // Pools the block each row of a verify step completes into the row's block key. None goes into the index here.
   static void addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                           const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
@@ -138,10 +140,10 @@ struct BlockIndexer final {
   // word per row, the rows of its lane's block that it attends.
   static void addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                             metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {});
+                            const IndexerTreeRows &rows, GpuClass gpu, metal::MetalBuffer selectScratch = {});
   // The selection of addTreeSelect alone, over scores that the rows already hold.
   static void addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
-                          metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
+                          metal::MetalBuffer rowMasks, const IndexerTreeRows &rows, GpuClass gpu,
                           metal::MetalBuffer selectScratch = {});
   // Keeps the keys of the block that a sequence's first `retained` rows leave open. `pendingIn` holds those from before
   // the rows.

@@ -502,11 +502,11 @@ void testPersistentCacheNamespace() {
       "namespace-test", model::Qwen3_8Layout{}, test::qwen3_8Draft(),
       test::qwen3_8Vision(), model::TargetSource::Safetensors,
       model::VisionSource::Safetensors);
-  const auto identity = [&](char models, std::string_view build, kv::Format format) {
+  const auto identity = [&](char models, std::string_view build, kv::Format format, uint32_t family = 0) {
     kv::Layout layout = model.targetKvLayout;
     layout.format = format;
     return makeRuntimeCacheIdentity(std::string(64, models), std::string(64, 'b'), build,
-                                    layout, {});
+                                    layout, {}, family);
   };
   const std::string name =
       persistentCacheNamespace(identity('a', "build", kv::Format::Int8), model.stateLayout);
@@ -515,6 +515,62 @@ void testPersistentCacheNamespace() {
   require(persistentCacheNamespace(identity('a', "another build", kv::Format::Int8),
                                    model.stateLayout) == name,
           "the build changed the cache namespace");
+  const auto ropeName = [&](uint32_t family, std::string_view build) {
+    return persistentCacheNamespace(identity('a', build, kv::Format::Int8, family), model.stateLayout);
+  };
+  const auto precise = ropeName(8, "build");
+  require(precise != name && ropeName(7, "another build") == precise && ropeName(8, "another build") == precise,
+          "precise RoPE reused fast tables or split compatible Apple7/8 caches");
+  for (uint32_t family : {9u, 10u, 11u})
+    require(ropeName(family, "build") == name, "native RoPE changed an existing cache namespace");
+  auto exactWindow = model.stateLayout;
+  exactWindow.draft.windowFormat = DraftWindowFormat::BFloat16;
+  const uint64_t bytes = uint64_t{SPLASH_DRAFT_SLIDING_WINDOW} * exactWindow.draft.contextWidth * 2;
+  const uint64_t extra = bytes - model.stateLayout.draft.windowBytes();
+  require(exactWindow.draft.windowBytes() == bytes && extra > 0 &&
+              exactWindow.laneBytes() == model.stateLayout.laneBytes() + extra &&
+              exactWindow.cachedBytes() == model.stateLayout.cachedBytes() + extra,
+          "BF16 draft windows are missing from the lane or cached state budget");
+  require(persistentCacheNamespace(identity('a', "build", kv::Format::Int8), exactWindow) != name,
+          "BF16 and Q4 draft windows shared a cache namespace");
+  auto replay = identity('a', "build", kv::Format::Int8);
+  const auto unsplit = persistentCacheNamespace(replay, exactWindow);
+  replay.comparePages = true;
+  const auto verified = persistentCacheNamespace(replay, exactWindow);
+  require(verified != unsplit, "verified KV reused a cache with unchecked writer histories");
+  replay.splitPromptReplay = true;
+  require(persistentCacheNamespace(replay, exactWindow) != verified,
+          "a split replay reused a checkpoint from inside an unsplit prefill");
+  auto splitInput = replay;
+  splitInput.splitGdnInput = true;
+  const auto splitName = persistentCacheNamespace(splitInput, exactWindow);
+  require(splitName != persistentCacheNamespace(replay, exactWindow), "GDN split reused GPU-only cache");
+  splitInput.buildId = "another build";
+  require(persistentCacheNamespace(splitInput, exactWindow) == splitName, "same GDN policy lost its cache");
+  auto output = replay;
+  output.splitMixerOutput = 1;
+  const auto outputName = persistentCacheNamespace(output, exactWindow);
+  output.splitMixerOutput = 2;
+  require(persistentCacheNamespace(output, exactWindow) != outputName, "different output layers shared a cache");
+  output.splitMixerOutput = 1;
+  output.splitGdnInput = true;
+  const auto bothName = persistentCacheNamespace(output, exactWindow);
+  require(outputName != persistentCacheNamespace(replay, exactWindow) && outputName != splitName &&
+              bothName != outputName && bothName != splitName && bothName != persistentCacheNamespace(replay, exactWindow),
+          "GPU, GDN input, mixer output and combined caches must differ");
+  output.buildId = "another build";
+  require(persistentCacheNamespace(output, exactWindow) == bothName, "same output policy lost its cache");
+  const auto indexedReplay = [&](uint32_t family) {
+    auto id = identity('a', "build", kv::Format::BFloat16, family);
+    id.kvLayout.indexDimension = 128;
+    id.kvLayout.valuesTokenMajor = true;
+    id.comparePages = true;
+    id.splitPromptReplay = true;
+    return persistentCacheNamespace(id, exactWindow);
+  };
+  require(indexedReplay(8) != indexedReplay(0) && indexedReplay(8) == indexedReplay(7) &&
+              indexedReplay(9) == indexedReplay(0),
+          "verified BF16 replay did not isolate precise RoPE index keys");
   model::CompositeStateLayout states = model.stateLayout, bfloatStates = model.stateLayout;
   ++states.draft.layers;
   bfloatStates.target.format = ops::GdnStateFormat::BFloat16;

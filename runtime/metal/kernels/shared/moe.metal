@@ -194,6 +194,9 @@ inline void moe_group_routes_phase(
   const bool slot_thread = Verified || thread_index < Slots;   // uniform per simdgroup
   const uint routes_per_row = params.top_k + Shared;
   const uint routes = params.rows * routes_per_row;
+  // Two 16-bit counters share one word. The host bounds the paired step to 32 rows.
+  const bool pair = Verified && params.lane_columns;
+  const uint boundary = pair ? lane_rows[1].first * routes_per_row : routes;
   // Loaded before the counting; its absent bit waits in first_rows until the counts are in.
   uint slot = 0;
   if (params.streamed && thread_index < params.experts) {
@@ -209,14 +212,21 @@ inline void moe_group_routes_phase(
   for (uint route = thread_index; route < routes; route += threads) {
     if (moe_shared_slice(route % routes_per_row, params.top_k) >= Shared &&
         !moe_unverified_route<Shared, Verified>(lane_rows, params, route)) {
-      atomic_fetch_add_explicit(&counts[selected[route]], 1u,
+      atomic_fetch_add_explicit(&counts[selected[route]], route < boundary ? 1u : 65536u,
                                 memory_order_relaxed);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint count = slot_thread ? atomic_load_explicit(&counts[thread_index], memory_order_relaxed) : 0;
-  const uint expert_tiles = (count + params.tile_rows - 1) / params.tile_rows;
+  const uint packed = slot_thread ? atomic_load_explicit(&counts[thread_index], memory_order_relaxed) : 0;
+  const uint a = pair ? packed & 0xffffu : packed, b = pair ? packed >> 16 : 0;
+  const uint count = a + b;
+  // Column and MMA kernels round differently. When pooling the routes
+  // would change a lane's kernel, put the shorter lane in a column tile
+  // first. Two small lanes still share a tile if they fit together.
+  const uint small = min(a, b);
+  const uint separate = count > GGUF_COLUMN_ROWS && small <= GGUF_COLUMN_ROWS ? small : 0;
+  const uint expert_tiles = uint(separate != 0) + (count - separate + params.tile_rows - 1) / params.tile_rows;
   const bool absent = slot_thread && first_rows[thread_index];
   // Tiles and rows of the experts before this one: (x, z) resident, (y, w) absent.
   const uint4 own = absent ? uint4(0, expert_tiles, 0, count) : uint4(expert_tiles, 0, count, 0);
@@ -238,10 +248,17 @@ inline void moe_group_routes_phase(
   const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
   if (slot_thread)
     first_rows[thread_index] = first_row;
+  if (pair && slot_thread) {
+    const bool second_first = separate && b < a;
+    const uint start_a = second_first ? first_row + b : first_row;
+    const uint start_b = second_first ? first_row : first_row + a;
+    atomic_store_explicit(&cursors[thread_index], start_a | (start_b << 16), memory_order_relaxed);
+  }
+  uint offset = 0;
   for (uint tile = 0; tile < expert_tiles; ++tile) {
-    tiles[tile_offset + tile] = MoeTileDescriptor{
-        thread_index, min(params.tile_rows, count - tile * params.tile_rows),
-        first_row + tile * params.tile_rows};
+    const uint rows = !tile && separate ? separate : min(params.tile_rows, count - offset);
+    tiles[tile_offset + tile] = MoeTileDescriptor{thread_index, rows, first_row + offset};
+    offset += rows;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint route = thread_index; route < routes; route += threads) {
@@ -252,8 +269,9 @@ inline void moe_group_routes_phase(
       continue;
     }
     const uint expert = selected[route];
-    const uint row = first_rows[expert] +
-                     atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
+    const uint shift = route < boundary ? 0 : 16;
+    const uint cursor = atomic_fetch_add_explicit(&cursors[expert], 1u << shift, memory_order_relaxed);
+    const uint row = pair ? (cursor >> shift) & 0xffffu : first_rows[expert] + cursor;
     grouped_routes[row] = route;
     route_rows[route] = row;
   }

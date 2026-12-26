@@ -58,6 +58,20 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
   }
   const auto run = [&](auto rows) {
     constexpr ushort R = decltype(rows)::value;
+    if constexpr (!Chained) {
+      if (kFloatOperands) {
+        formats(s.format, [&](auto f) {
+          quant_pair_table<decltype(f)>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
+          apple78_product<decltype(f), R>(x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_lane,
+                                          [&](thread auto &fragments) {
+            gguf_elements(fragments, [&](uint row, uint column, float v) {
+              if (row < tile.rows) store(out + ulong(row) * p.output_size + origin + column, v * scale);
+            });
+          });
+        });
+        return;
+      }
+    }
     auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(x, p.input_size, my);
     gguf_zero(acc);
     staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(

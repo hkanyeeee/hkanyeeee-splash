@@ -1403,7 +1403,7 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
       {blockRecords, counts, kLaneRecords, result.keys, stateTable, kQsaPendingOffset}, result.blockKeys,
       weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf);
   ops::BlockIndexer::addTreeSelect(graph, result.queries, result.blockKeys, result.scores, result.mask,
-                                   result.rowMasks, treeRowsOf);
+                                   result.rowMasks, treeRowsOf, backend.capabilities().gpuClass());
   if (!paths.empty()) {
     for (uint32_t l = 0; l < lanes.size(); ++l)
       result.pendingAfter.push_back(upload(backend, qsaState(std::vector<uint16_t>(kQsaPendingBytes / 2, 0))));
@@ -1480,8 +1480,7 @@ bool qsaSelectsTop(const std::vector<float> &queries, const std::vector<uint32_t
   return ok && taken == top;
 }
 
-// Every row of a tree computes what its path computes as a chain: a 16-row tree with branches off the anchor, row 3 and
-// row 8.
+// Every row of a 16-row tree computes what its path computes as a chain.
 void qsaTreeAsChains(MetalBackend &backend, uint32_t anchor, uint32_t top) {
   constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, rows = 16;
   std::mt19937 rng(41 + anchor);
@@ -1490,7 +1489,11 @@ void qsaTreeAsChains(MetalBackend &backend, uint32_t anchor, uint32_t top) {
   const uint32_t pages = (anchor + rows + kQsaPage - 1) / kQsaPage;
   QsaLane history = qsaHistory(backend, rng, anchor, pages, index, weights.keyNorm, weights.invFreq);
   const std::vector<uint8_t> before = download<uint8_t>(index, index.sizeBytes());
-  constexpr std::array<int, rows> kParents{-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 10, 3, 12, 13, 8};
+  constexpr std::array<int, rows> kDefault{-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 10, 3, 12, 13, 8};
+  // At a block-aligned anchor, siblings 3/10 and 7/15 finish blocks at depths 3 and 7.
+  // Leaf 14 also reaches depth 7, so its committed path completes both blocks.
+  constexpr std::array<int, rows> kAligned{-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 10, 4, 12, 13, 6};
+  const auto &kParents = anchor % BLOCK_INDEXER_BLOCK == 0 ? kAligned : kDefault;
   const QsaTreeLane lane{anchor, qsaTree(kParents), randoms(rng, uint64_t{rows} * H * D, 1.0f),
                          randoms(rng, uint64_t{rows} * D, 1.0f)};
   const uint32_t words = ((anchor + rows) / 4 + BLOCK_INDEXER_TILE_SLACK + 31) / 32 + 1, stride = words * 32;
@@ -2200,7 +2203,7 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
               graph, s.qsaQueries, s.qsaBlockKeys, s.qsaScores, s.qsaMask, s.qsaRowMasks,
               {upload(backend, blocks), upload(backend, std::vector<ops::TreeRow>(blocks.size() * rows)),
                static_cast<uint32_t>(blocks.size()) * rows, rows, firsts, {ops::laneTable({tables}), 0}, 512,
-               s.maskWords});
+               s.maskWords}, backend.capabilities().gpuClass());
       } catch (const std::invalid_argument &) {
         return false;
       }
@@ -2347,7 +2350,7 @@ struct QsaRankLane final {
 };
 template <class Fill>
 void qsaShardedRank(MetalBackend &backend, const std::string &name, std::span<const QsaRankLane> lanes, uint32_t top,
-                    Fill fill) {
+                    Fill fill, bool expectShards = true) {
   std::vector<ops::LaneRows> laneRows;
   std::vector<ops::TreeRow> tree;
   std::vector<uint32_t> anchors;
@@ -2386,19 +2389,32 @@ void qsaShardedRank(MetalBackend &backend, const std::string &name, std::span<co
     const MetalBuffer mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison)),
                       rowMasks = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
     CommandGraph graph;
-    ops::BlockIndexer::addTreeRank(graph, scoreBuffer, mask, rowMasks, treeRows,
+    const auto gpu = backend.capabilities().gpuClass();
+    ops::BlockIndexer::addTreeRank(graph, scoreBuffer, mask, rowMasks, treeRows, gpu,
                                    sharded ? scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes())
                                            : MetalBuffer{});
-    const size_t dispatches = graph.dispatches().size();
+    const auto dispatches = graph.dispatches();
+    const uint32_t single = gpu == splash::GpuClass::Apple7 ? 512u : 1024u;
+    const uint32_t expected = sharded && expectShards ? 256u : single;
+    check(!dispatches.empty() && dispatches.back().pipelineName == "block_indexer_select_tree" &&
+              std::ranges::all_of(dispatches, [&](const auto &d) {
+                const auto t = d.threadsPerThreadgroup;
+                return t.x == expected && t.y == 1 && t.z == 1;
+              }),
+          "QSA rank " + name + (sharded ? " with scratch" : " without scratch") + ": threadgroup sizes");
     run(backend, graph);
-    return Ranked{download<uint32_t>(mask, uint64_t{rows} * words), download<uint32_t>(rowMasks, rows), dispatches};
+    return Ranked{download<uint32_t>(mask, uint64_t{rows} * words), download<uint32_t>(rowMasks, rows),
+                  dispatches.size()};
   };
   const Ranked single = rank(false), sharded = rank(true);
-  check(single.dispatches == 1 && sharded.dispatches == 4, "QSA sharded rank " + name + ": runs sharded");
+  check(single.dispatches == 1 && sharded.dispatches == (expectShards ? 4u : 1u),
+        "QSA rank " + name + ": dispatch count with and without scratch");
   check(sharded.mask == single.mask, "QSA sharded rank " + name + ": every bitmap word is the single pass's");
   check(sharded.rowMasks == single.rowMasks, "QSA sharded rank " + name + ": every row mask is the single pass's");
-  bool reference = true;
+  bool reference = true, paths = true;
+  uint32_t lane = 0;
   for (uint32_t row = 0; row < rows; ++row) {
+    if (lane + 1 < lanes.size() && row == laneRows[lane + 1].first) ++lane;
     std::vector<uint32_t> order(complete[row]);
     std::iota(order.begin(), order.end(), 0u);
     const float *s = reinterpret_cast<const float *>(scores.data() + uint64_t{row} * stride);
@@ -2408,7 +2424,14 @@ void qsaShardedRank(MetalBackend &backend, const std::string &name, std::span<co
     const std::vector<uint32_t> bits(sharded.mask.begin() + uint64_t{row} * words,
                                      sharded.mask.begin() + uint64_t{row + 1} * words);
     for (uint32_t b = 0; b < std::min(history[row], complete[row]); ++b) reference &= qsaBit(bits, b) == in[b];
+    uint32_t attended = 0;
+    for (uint32_t depth = 0; depth <= row - laneRows[lane].first; ++depth) {
+      const uint32_t block = (anchors[lane] + depth) / 4;
+      if (block == complete[row] || in[block]) attended |= 1u << depth;
+    }
+    paths &= single.rowMasks[row] == attended;
   }
+  check(paths, "QSA rank " + name + ": CPU chain mask including the open block");
   check(reference, "QSA sharded rank " + name + ": the history's bits are the CPU's top blocks, ties to the lowest");
 }
 
@@ -2416,6 +2439,20 @@ void qsaShardedRankTest(MetalBackend &backend) {
   constexpr uint32_t top = 512;
   std::mt19937 rng(73);
   std::uniform_real_distribution<float> low(0.0f, 0.5f);
+  // At 8192, exercise the last fitting threshold bin and the first full rescan, including ties.
+  const std::array<QsaRankLane, 1> cold{{{8192, 8}}};
+  for (const uint32_t count : {1920u, 1921u})
+    qsaShardedRank(backend, "8192 bin " + std::to_string(count), cold, top,
+                   [count](uint32_t, std::vector<float> &v) {
+                     for (uint32_t i = 0; i < count; ++i) v[i] = 1.0f + float(i % 17) * 0x1p-20f;
+                   }, false);
+  // Only complete blocks before the anchor count toward sharding, even for a full 16-row lane.
+  for (const uint32_t anchor : {131075u, 131076u}) {
+    const std::array<QsaRankLane, 1> edge{{{anchor, 16}}};
+    qsaShardedRank(backend, "anchor " + std::to_string(anchor), edge, top,
+                   [](uint32_t, std::vector<float> &v) { std::fill(v.begin(), v.end(), 1.0f); },
+                   anchor == 131076u);
+  }
   // Its last bitmap word is partial.
   const std::array<QsaRankLane, 1> one{{{4 * 40'003 + 1, 8}}};
   qsaShardedRank(backend, "distinct", one, top, [&](uint32_t, std::vector<float> &v) {
@@ -2997,11 +3034,13 @@ int main(int argc, const char *argv[]) {
         qsaTreeAsChains(backend, 602, 16);
         qsaTreeAsChains(backend, 2046, 512);
         qsaTreeAsChains(backend, 4093, 512);
+        qsaTreeAsChains(backend, 8192, 512);
         qsaTreeAsChains(backend, 33001, 4096);
         qsaTreeAsChains(backend, 131074, 16384);
         // On either side of Flash-Next's budget and of a page, accepting all of it or part.
         qsaChainAsSequential(backend, 2045, 16, 16, 512);
         qsaChainAsSequential(backend, 4093, 8, 5, 512);
+        qsaChainAsSequential(backend, 8192, 8, 5, 512);
         qsaChainAsSequential(backend, 602, 16, 11, 16);
         qsaPackedLanes(backend);
         qsaCommitLayers(backend);

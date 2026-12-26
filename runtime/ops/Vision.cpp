@@ -153,12 +153,30 @@ uint64_t Vision::scratchBytes(const VisionLayout &layout,
 
 Vision::Vision(metal::MetalBackend &backend, const VisionWeights &model,
                uint32_t maximumPatches)
-    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()),
+    : model_(model), maximumPatches_(maximumPatches), mma_(backend.capabilities().appleGpuFamily < 9), dense_(backend.capabilities()),
       attention_(backend.capabilities()) {
   // Check the layout and sizes before the weights.
   static_cast<void>(scratchBytes(model.layout, maximumPatches));
   requireWeights(model);
   arena_ = ScratchArena(backend, scratchLayout(model.layout, maximumPatches));
+}
+
+void Vision::addProjection(CommandGraph &graph, const DenseWeights &weights, uint32_t outputs,
+                           uint32_t inputs, const MetalBuffer &input, const MetalBuffer &output,
+                           uint32_t rows, DenseEpilogue epilogue, bool merger) const {
+  const uint32_t columns = merger ? 256 : 128;
+  if (!mma_ || weights.isQuantized() || outputs % columns) {
+    dense_.add(graph, weights, outputs, inputs, input, output, rows, epilogue);
+    return;
+  }
+  const uint32_t tileRows = merger ? 32 : 64;
+  std::string kernel = merger ? "vision_gemm_mma_m32n256" : "vision_gemm_mma_m64n128";
+  if (epilogue == DenseEpilogue::Residual) kernel += "_residual";
+  if (epilogue == DenseEpilogue::GeluTanh) kernel += "_gelu_tanh";
+  if (epilogue == DenseEpilogue::GeluErf) kernel += "_gelu_erf";
+  graph.add(kernel, {input, weights.weight, weights.bias, output, output},
+            VisionGemmParams{outputs, inputs, rows}, {(rows + tileRows - 1) / tileRows, outputs / columns, 1},
+            {256, 1, 1});
 }
 
 void Vision::encode(CommandGraph &graph, ImageGrid grid,
@@ -201,33 +219,40 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
             {model_.positionTable, hidden, scratch(Scratch::RopeCos),
              scratch(Scratch::RopeSin)},
             gridParams, {tokens, 1, 1});
-  dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.patchDimension, scratch(Scratch::Patches),
+  addProjection(graph, model_.patchEmbedding, hiddenSize, layout.patchDimension, scratch(Scratch::Patches),
              hidden, tokens, DenseEpilogue::Residual);
 
   for (const VisionBlock &block : model_.blocks) {
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
-    dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
+    addProjection(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
     // Zeroes the padded key tokens too, so that every key tile is finite under the softmax mask.
     graph.add("vision_qkv_prepare",
               {qkv, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin),
                scratch(Scratch::Queries), scratch(Scratch::Keys),
                scratch(Scratch::Values)},
               qkvParams, {padded, 1, 1});
-    attention_.add(graph, attention, layout.heads, layout.headDimension, tokens, scale);
-    dense_.add(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens, DenseEpilogue::Residual);
+    if (mma_ && layout.headDimension == 72 && kQkDimension == 80) {
+      graph.add("vision_attention_mma", {attention.queries.buffer, attention.keys.buffer, attention.values.buffer, context},
+                VisionAttentionParams{tokens, padded, scale, hiddenSize},
+                {(tokens + SPLASH_VISION_ATTENTION_MMA_ROWS - 1) / SPLASH_VISION_ATTENTION_MMA_ROWS, layout.heads, 1},
+                {SPLASH_VISION_ATTENTION_MMA_THREADS, 1, 1});
+    } else {
+      attention_.add(graph, attention, layout.heads, layout.headDimension, tokens, scale);
+    }
+    addProjection(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens, DenseEpilogue::Residual);
     Normalization::addLayer(graph, hidden, block.norm2, normalized, hiddenSize, tokens, epsilon);
-    dense_.add(graph, block.upProjection, layout.paddedIntermediateSize, hiddenSize, normalized,
+    addProjection(graph, block.upProjection, layout.paddedIntermediateSize, hiddenSize, normalized,
                scratch(Scratch::Intermediate), tokens, DenseEpilogue::GeluTanh);
-    dense_.add(graph, block.downProjection, hiddenSize, layout.paddedIntermediateSize,
+    addProjection(graph, block.downProjection, hiddenSize, layout.paddedIntermediateSize,
                scratch(Scratch::Intermediate), hidden, tokens, DenseEpilogue::Residual);
   }
 
   // Four consecutive block-major patches form one merged token.
   Normalization::addLayer(graph, hidden, model_.mergerNorm, normalized, hiddenSize, tokens, epsilon);
-  dense_.add(graph, model_.mergerUpProjection, layout.mergedHiddenSize, layout.mergedHiddenSize, normalized,
-             qkv, merged, DenseEpilogue::GeluErf);
-  dense_.add(graph, model_.mergerDownProjection, layout.outputHiddenSize, layout.mergedHiddenSize, qkv,
-             embeddings, merged);
+  addProjection(graph, model_.mergerUpProjection, layout.mergedHiddenSize, layout.mergedHiddenSize, normalized,
+             qkv, merged, DenseEpilogue::GeluErf, true);
+  addProjection(graph, model_.mergerDownProjection, layout.outputHiddenSize, layout.mergedHiddenSize, qkv,
+             embeddings, merged, DenseEpilogue::None, true);
 }
 
 } // namespace splash::ops

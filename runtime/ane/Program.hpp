@@ -78,6 +78,8 @@ public:
   Program(const Program &) = delete;
   Program &operator=(const Program &) = delete;
 
+  [[nodiscard]] bool compilationHit() const noexcept;
+  [[nodiscard]] bool compiledOnStart() const noexcept;
   [[nodiscard]] uint32_t procedure(std::string_view function) const;
   // In the order bind() takes their surfaces.
   [[nodiscard]] const std::vector<std::string> &inputs(uint32_t procedure) const;

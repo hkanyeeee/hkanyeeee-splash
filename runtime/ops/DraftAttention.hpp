@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/DraftAttention.h"
 #include "ops/LaneRows.hpp"
 #include "ops/LaneTable.hpp"
 
@@ -127,12 +128,12 @@ public:
       std::span<const uint32_t> startPositions, const StepRows &step,
       DraftAttentionShape shape);
 
-  // A window holds each slot's context row as 4-bit codes, each 64 values with an fp16 scale and minimum.
-  [[nodiscard]] static uint64_t contextWindowBytes(uint32_t width);
+  // A window holds each slot's context row as BF16 or 4-bit codes, each 64 values with an fp16 scale and minimum.
+  [[nodiscard]] static uint64_t contextWindowBytes(uint32_t width, DraftWindowFormat format = DraftWindowFormat::Q4);
   static void addWindowStore(metal::CommandGraph &graph,
                              metal::MetalBuffer context,
                              metal::MetalBuffer window, uint32_t rows,
-                             uint32_t startPosition, uint32_t width);
+                             uint32_t startPosition, uint32_t width, DraftWindowFormat format = DraftWindowFormat::Q4);
   // The first `rows` rows of the path a lane retained, its i-th at position startPosition + i.
   static void addWindowCommit(metal::CommandGraph &graph,
                               metal::MetalBuffer context,
@@ -140,11 +141,11 @@ public:
                               metal::MetalBuffer retained,
                               metal::MetalBuffer laneRows,
                               uint32_t contextRows, uint32_t rows,
-                              uint32_t startPosition, uint32_t width);
+                              uint32_t startPosition, uint32_t width, DraftWindowFormat format = DraftWindowFormat::Q4);
   static void addWindowLoad(metal::CommandGraph &graph,
                             metal::MetalBuffer window,
                             metal::MetalBuffer context, uint32_t rows,
-                            uint32_t startPosition, uint32_t width);
+                            uint32_t startPosition, uint32_t width, DraftWindowFormat format = DraftWindowFormat::Q4);
 };
 
 } // namespace splash::ops

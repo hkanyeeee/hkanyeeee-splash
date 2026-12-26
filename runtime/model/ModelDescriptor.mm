@@ -17,6 +17,7 @@
 #include <charconv>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <initializer_list>
 #include <numeric>
@@ -1205,6 +1206,10 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
+  // Select the window once so admission, disk slots and the draft agree.
+  if (draft && std::holds_alternative<Qwen4ExpLayout>(*target))
+    if (const char *value = std::getenv("SPLASH_LOCAL_BF16_DRAFT_WINDOW"); value && std::string_view(value) == "1")
+      dflashLayout.windowFormat = DraftWindowFormat::BFloat16;
   if (draft && stated(draft, @"quantization_config")) {
     NSDictionary *quantization = requireObject(draft, @"quantization_config", "draft quantization_config");
     if (!std::holds_alternative<MuseGlimmerLayout>(*target) ||

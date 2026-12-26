@@ -128,7 +128,12 @@ struct AcceptanceBuffers final {
 // Target token policy and acceptance of a verify block's rows.
 class Sampling final {
 public:
-  explicit Sampling(uint32_t vocabulary);
+  explicit Sampling(uint32_t vocabulary, GpuClass gpu = GpuClass::Apple9);
+
+  // Keep vocabulary search within the Apple7/8 pipeline width.
+  [[nodiscard]] static constexpr uint32_t vocabularyThreads(GpuClass gpu) noexcept {
+    return gpu == GpuClass::Apple7 ? 512u : SPLASH_TARGET_VOCABULARY_THREADS;
+  }
 
   // For a selection whose lanes' rows end before logits row `rows`.
   [[nodiscard]] static SamplingWorkspace workspace(uint32_t rows);
@@ -187,6 +192,7 @@ private:
                     std::span<const SamplingPolicy> policies, const SamplingBuffers &buffers,
                     const TargetRows &rows) const;
 
+  uint32_t vocabularyThreads_;
   uint32_t vocabulary_ = 0;
   uint32_t maskWords_ = 0;
 };

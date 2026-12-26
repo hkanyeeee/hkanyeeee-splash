@@ -73,6 +73,17 @@ void testUnifiedDynamicAudit() {
               std::string::npos,
           "memory audit status does not identify its startup scope");
 
+  auto split = actual;
+  split.gdnServiceReserve = 1;
+  require(auditActualMemory(memoryPlan, split).error == MemoryAuditError::CategoryExceedsPlan,
+          "GDN service exceeded shared prefill");
+  --split.sharedPrefillBytes;
+  require(auditActualMemory(memoryPlan, split).valid, "GDN service reserve counted as Metal");
+  split.outputServiceReserve = 1;
+  require(auditActualMemory(memoryPlan, split).error == MemoryAuditError::CategoryExceedsPlan,
+          "output service overlapped GDN input reserve");
+  --split.sharedPrefillBytes;
+  require(auditActualMemory(memoryPlan, split).valid, "output service reserve counted as Metal");
   ActualMemoryReport overflow = actual;
   overflow.backendAllocatedBytes -= overflow.stateAllocatedBytes;
   overflow.stateAllocatedBytes = memoryPlan.breakdown().dynamicBudgetBytes;

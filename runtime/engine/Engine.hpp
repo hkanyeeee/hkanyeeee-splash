@@ -53,6 +53,7 @@ struct EngineConfig final {
   // Host RGB for pending starts: one limit for Foreground, another for all other requests.
   uint64_t pixelStagingBytes = kImageStagingBytes;
   SchedulerConfig scheduling;
+  bool splitPromptReplay = false;
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
   MemoryGovernor *governor = nullptr;

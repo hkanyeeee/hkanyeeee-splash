@@ -51,10 +51,11 @@ inline uint32_t moe_matmul_rows(uint32_t rows, uint32_t tile_rows) {
   return matmul < tile_rows ? matmul : tile_rows;
 }
 
-// Whether tile t, its expert's only one, is small enough for the column tile (metal/abi/Gguf.h).
+// Whether tile t, first or after another lane's short tile, is small enough for the column tile (metal/abi/Gguf.h).
 template <typename Tiles>
 inline bool moe_column_tile(Tiles tiles, uint32_t t) {
-  return tiles[t].rows <= GGUF_COLUMN_ROWS && (t == 0 || tiles[t - 1].expert != tiles[t].expert);
+  return tiles[t].rows <= GGUF_COLUMN_ROWS && (t == 0 || tiles[t - 1].expert != tiles[t].expert ||
+                                              tiles[t - 1].rows <= GGUF_COLUMN_ROWS);
 }
 
 // lanes: a verified grouping's, which keeps routes of rows no lane holds out of every tile, their route row ~0u.
@@ -70,10 +71,11 @@ struct MoeGroupParams {
   uint32_t lanes;
   uint32_t chained;
   uint32_t shared_apart;
+  uint32_t lane_columns;
 };
 
-static_assert(sizeof(MoeGroupParams) == 40,
-              "MoE grouping parameters are 40 bytes on both sides");
+static_assert(sizeof(MoeGroupParams) == 44,
+              "MoE grouping parameters are 44 bytes on both sides");
 
 // The threads of a prompt's grouping, at least an expert slot each.
 #define MOE_GROUP_THREADS 1024u

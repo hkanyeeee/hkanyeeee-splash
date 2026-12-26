@@ -198,6 +198,8 @@ public:
   [[nodiscard]] const std::optional<SplashAttentionStepParams> &stepSplits() const noexcept { return stepSplits_; }
   // The split kernels of such steps over other histories, for a start to create.
   [[nodiscard]] std::span<const std::string> otherStepSplits() const noexcept { return otherStepSplits_; }
+  [[nodiscard]] bool registerScore() const noexcept { return registerScore_; }
+  [[nodiscard]] uint32_t sparseParts() const noexcept { return kv::kAttentionTileRows / sequences_[0].listRows; }
   [[nodiscard]] bool lastRows() const noexcept { return lastRows_; }
   [[nodiscard]] AttentionWorkspace workspace() const noexcept;
   [[nodiscard]] const std::string &splitPipeline(bool located = false) const noexcept {
@@ -247,6 +249,8 @@ private:
   uint32_t passPages_ = 0;
   // A dense decode step's lanes run in a chunk's parts, not in tiles.
   bool laneParts_ = false;
+  bool registerTile_ = false;
+  bool registerScore_ = false;
   bool lastRows_ = false;
 };
 
@@ -265,7 +269,7 @@ public:
   [[nodiscard]] static AttentionPlan plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                           kv::Layout layout, const AttentionCalibration &calibration,
                                           Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
-                                          AttentionVariant variant = {});
+                                          AttentionVariant variant = {}, bool m2Max30 = false);
   // Same kernels and splits as `plan`, so that each last tile or part computes the same as there.
   [[nodiscard]] static AttentionPlan lastTiles(const AttentionPlan &plan);
 

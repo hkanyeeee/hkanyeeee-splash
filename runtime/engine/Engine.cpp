@@ -863,7 +863,8 @@ uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) {
   if (producer.stateBoundaryCursor == producer.stateBoundaries.size() ||
       producer.stateBoundaries[producer.stateBoundaryCursor].tokens > end)
     return end;
-  uint32_t awaited = end;
+  uint32_t awaited = config_.splitPromptReplay && producer.replayTokens == producer.promptTokens
+                         ? std::min(end, producer.stateBoundaries.back().tokens) : end;
   for (auto &[id, waiter] : requests_) {
     // A request of lower priority waits for the producer's priority to be done, not for its states.
     if (waiter.lane || waiter.finalized || scheduler_.suspended(id) ||
@@ -1150,9 +1151,17 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
     throw std::logic_error("request already has a composite-state plan");
   }
   const uint32_t latestReplayBoundary = replayStateBoundary(active);
-  // Planned before prefill, as arbitrary chunk ends do not carry a complete draft state.
-  for (const uint32_t checkpoint : plannedCheckpoints(
-           stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens)) {
+  // Plan complete draft windows at resumable boundaries before prefill.
+  auto checkpoints = plannedCheckpoints(stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens);
+  // Prefer the final message's prefix if it improves the single rolling checkpoint.
+  const uint32_t message = active.request.messagePrefixTokens / KvCache::pageTokens * KvCache::pageTokens;
+  if (config_.prefillCheckpointTokens && message < latestReplayBoundary &&
+      message >= uint64_t{stateBoundary} + kMinimumJunctionGain &&
+      (checkpoints.empty() || message > checkpoints.back())) {
+    if (checkpoints.empty()) checkpoints.push_back(message);
+    else checkpoints.back() = message;
+  }
+  for (const uint32_t checkpoint : checkpoints) {
     addStateBoundary(active, stateBoundary, checkpoint, true, true);
   }
   if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)

@@ -86,8 +86,9 @@ struct DFlashDraftLayout final {
   uint32_t targetLayerCount = 0;
   uint32_t longestBlock = SPLASH_DRAFT_QUERY_ROWS;
 
+  DraftWindowFormat windowFormat = DraftWindowFormat::Q4;
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
-    return {layers, kvHeads, attentionHeadDimension, hiddenSize};
+    return {layers, kvHeads, attentionHeadDimension, hiddenSize, windowFormat};
   }
   [[nodiscard]] constexpr std::span<const uint32_t> targetLayerIds() const noexcept {
     return {targetLayers.data(), targetLayerCount};

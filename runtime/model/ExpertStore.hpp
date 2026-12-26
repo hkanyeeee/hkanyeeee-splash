@@ -18,6 +18,10 @@
 
 namespace splash::model {
 
+namespace qwen4Warmup {
+struct Ranking;
+}
+
 // Each block's experts out of its image, what keeps their sources open, and checks that throw once one was written.
 struct StreamedBlocks final {
   std::vector<gguf::StreamedExperts> blocks;
@@ -63,6 +67,7 @@ public:
   // Reads a few absent experts into free slots; false once neither is left, and for good once a read failed, which a
   // load that routes the expert repeats and reports.
   [[nodiscard]] bool fillFree();
+  void rankIdleFill(qwen4Warmup::Ranking ranking);
   [[nodiscard]] ExpertStoreStats stats() const;
   // Source bytes read by loads, as the last round published them; any thread, never waits for a load.
   [[nodiscard]] uint64_t readBytes() const;

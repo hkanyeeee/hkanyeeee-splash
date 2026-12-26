@@ -105,7 +105,10 @@ static_assert(sizeof(DraftContextBatchParams) == 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
 inline constexpr uint64_t draft_context_codes_bytes(uint32_t width) {
   return uint64_t(SPLASH_DRAFT_SLIDING_WINDOW) * (width / 2);
 }
-inline constexpr uint64_t draft_context_window_bytes(uint32_t width) {
+enum class DraftWindowFormat : uint32_t { Q4, BFloat16 };
+inline constexpr uint64_t draft_context_window_bytes(uint32_t width, DraftWindowFormat format = DraftWindowFormat::Q4) {
+  if (format == DraftWindowFormat::BFloat16)
+    return uint64_t(SPLASH_DRAFT_SLIDING_WINDOW) * width * 2;
   return draft_context_codes_bytes(width) +
          uint64_t(SPLASH_DRAFT_SLIDING_WINDOW) * (width / SPLASH_DRAFT_CONTEXT_GROUP) * 4;
 }
@@ -114,7 +117,8 @@ struct DraftContextWindowParams {
   uint32_t rows;
   uint32_t start_position;
   uint32_t width;
+  DraftWindowFormat format;
 };
 
-static_assert(sizeof(DraftContextWindowParams) == 12,
-              "Draft context window parameters are 12 bytes on both sides");
+static_assert(sizeof(DraftContextWindowParams) == 16,
+              "Draft context window parameters are 16 bytes on both sides");

@@ -295,6 +295,8 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::InvalidCount,
                    "generation prompt must leave a prompt token");
   }
+  if (request.messagePrefixTokens >= request.promptTokens.size() - request.generationPromptTokens)
+    return invalid(IssueCode::InvalidCount, "message prefix must end before the generation prompt");
   if (request.headTokens >= request.promptTokens.size()) {
     return invalid(IssueCode::InvalidCount, "head must leave a prompt token");
   }
@@ -774,7 +776,8 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
       !reader.u32(request.headTokens) ||
       !reader.u32(thinkingStartCount) || !reader.u32(request.callOpening.tag) ||
-      !std::ranges::all_of(request.callOpening.mark, [&](uint32_t &token) { return reader.u32(token); })) {
+      !std::ranges::all_of(request.callOpening.mark, [&](uint32_t &token) { return reader.u32(token); }) ||
+      !reader.u32(request.messagePrefixTokens)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));

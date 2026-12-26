@@ -34,8 +34,9 @@
       const uint dim = element % SPLASH_DRAFT_ROPE_PAIRS;                      \
       const float angle =                                                      \
           float(draft_positions[row]) * draft_inverse_frequencies[dim];        \
-      draft_cosine[element] = cos(angle);                                      \
-      draft_sine[element] = sin(angle);                                        \
+      const float2 draft = rope_cos_sin(angle);                                \
+      draft_cosine[element] = draft.x;                                         \
+      draft_sine[element] = draft.y;                                           \
     }                                                                          \
   }
 ROPE_BUILD_TABLES(rope_build_tables, SPLASH_TARGET_ROPE_PAIRS)
@@ -85,7 +86,8 @@ kernel void rope_build_draft_range_tables(
     const uint dim = element % SPLASH_DRAFT_ROPE_PAIRS;
     const float angle = float(params.start_position + row) *
                         draft_inverse_frequencies[dim];
-    draft_cosine[element] = cos(angle);
-    draft_sine[element] = sin(angle);
+    const float2 draft = rope_cos_sin(angle);
+    draft_cosine[element] = draft.x;
+    draft_sine[element] = draft.y;
   }
 }

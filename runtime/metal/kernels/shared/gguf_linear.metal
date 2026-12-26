@@ -78,21 +78,28 @@ inline void gguf_prefill_rows(device bfloat *input, device uchar *w0, device uch
   static_assert(Rows * Cols * sizeof(float) <= kStagedStages * sizeof(half), "the stages hold a simdgroup's sums");
   const uint column0 = simd_group * Cols;
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
-  auto acc = staged_accumulator<Rows, Cols, GGUF_STAGED_STEP>(input, input_size, my);
-  gguf_zero(acc);
-  staged_accumulate<F, Rows, Cols, GGUF_STAGED_STEP>(input, w0, w1, meta, input_size, origin + column0, my, tl, simd_lane, 0,
-                                                     input_size / GGUF_STAGED_STEP, 0, acc);
-  // The simdgroups take turns on all of the stages: with each lane storing sums from its own registers, shader
-  // validation loses some of them. Read each sum at one place only, or it moves to slow thread memory.
-  threadgroup float *sums = reinterpret_cast<threadgroup float *>(stage);
-  for (uint turn = 0; turn < GGUF_TILE_COLUMNS / Cols; ++turn) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (turn != simd_group) continue;
-    gguf_elements(acc, [&](uint row, uint column, float v) { sums[row * Cols + column] = v; });
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint row = simd_lane; row < Rows; row += 32)
-#pragma unroll
-      for (ushort column = 0; column < Cols; ++column) store(row, column0 + column, sums[row * Cols + column]);
+  const auto finish = [&](thread auto &acc) {
+    // The simdgroups take turns on all of the stages: with each lane storing sums from its own registers, shader
+    // validation loses some of them. Read each sum at one place only, or it moves to slow thread memory.
+    threadgroup float *sums = reinterpret_cast<threadgroup float *>(stage);
+    for (uint turn = 0; turn < GGUF_TILE_COLUMNS / Cols; ++turn) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (turn != simd_group) continue;
+      gguf_elements(acc, [&](uint row, uint column, float v) { sums[row * Cols + column] = v; });
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint row = simd_lane; row < Rows; row += 32)
+  #pragma unroll
+        for (ushort column = 0; column < Cols; ++column) store(row, column0 + column, sums[row * Cols + column]);
+    }
+  };
+  if (kFloatOperands) {
+    apple78_product<F, Rows>(input, w0, w1, meta, input_size, origin + column0, my, tl, simd_lane, finish);
+  } else {
+    auto acc = staged_accumulator<Rows, Cols, GGUF_STAGED_STEP>(input, input_size, my);
+    gguf_zero(acc);
+    staged_accumulate<F, Rows, Cols, GGUF_STAGED_STEP>(input, w0, w1, meta, input_size, origin + column0, my, tl, simd_lane, 0,
+                                                       input_size / GGUF_STAGED_STEP, 0, acc);
+    finish(acc);
   }
 }
 // `origin` is the tile's first column in the planes. The two loops differ only in the rows their matmuls hold.
@@ -356,13 +363,21 @@ __attribute__((always_inline)) inline void gguf_prefill_mix_rows(
   constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
   static_assert(Rows * Cols <= kStagedSimdgroupStage, "a group's gates fit in its simdgroup's stages");
   const uint hidden = width / HYPER_CONNECTION_MAXIMUM_STREAMS;
-  auto acc = staged_accumulator<Rows, Cols, KS>(input, input_size, stage);
-  gguf_zero(acc);
-  gguf_staged_group_steps<F, Rows, kMixColumns>(input, w0, w1, meta, input_size, column0, hidden, stage, tl, lane, acc);
   threadgroup bfloat *gates = reinterpret_cast<threadgroup bfloat *>(stage);
-  // Without a threadgroup barrier here the driver of macOS 26.5 gives wrong rows.
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  gguf_elements(acc, [&](uint row, uint column, float v) { gates[row * Cols + column] = bfloat(v); });
+  const auto mix = [&](thread auto &acc) {
+    gguf_zero(acc);
+    gguf_staged_group_steps<F, Rows, kMixColumns>(input, w0, w1, meta, input_size, column0, hidden, stage, tl, lane, acc);
+    // Without a threadgroup barrier here the driver of macOS 26.5 gives wrong rows.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    gguf_elements(acc, [&](uint row, uint column, float v) { gates[row * Cols + column] = bfloat(v); });
+  };
+  if (kFloatOperands) {
+    StagedFragments<Rows> fragments{{}, sgmatrix::lane_map(lane), Rows / 8};
+    mix(fragments);
+  } else {
+    auto acc = staged_accumulator<Rows, Cols, KS>(input, input_size, stage);
+    mix(acc);
+  }
   simdgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = lane; i < rows * kMixColumns / 4; i += 32) {
     const uint row = i / (kMixColumns / 4), column = i % (kMixColumns / 4) * 4;

@@ -56,6 +56,9 @@ public:
   // Copies what both pages hold: only the index between an Index page and a Full one.
   void copyPages(std::span<const PageCopy> copies) override;
   void clearPages(std::span<const uint32_t> pages) override;
+  // Both pages must be committed. An Index page alone cannot establish
+  // equality of the K/V that a resident request will read.
+  [[nodiscard]] bool sameFullPage(uint32_t a, uint32_t b) const;
   // By layer, where its K/V region sits in every extent.
   [[nodiscard]] std::span<const SplashKvLayer> layers() const noexcept {
     return layers_;

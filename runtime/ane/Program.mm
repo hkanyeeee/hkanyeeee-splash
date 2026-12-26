@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 
+#include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -316,6 +317,8 @@ std::filesystem::path rememberedFile(std::string_view key) {
 } // namespace
 
 std::filesystem::path cacheDirectory() {
+  if (const char *root = std::getenv("SPLASH_ISOLATED_STATE_DIR"); root && *root)
+    return std::filesystem::path(root) / "ane";
   char path[PATH_MAX];
   const size_t size = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof path);
   if (!size || size > sizeof path) throw std::runtime_error("macOS names no per-user cache directory");
@@ -418,6 +421,8 @@ struct Program::Impl {
   __strong id model = nil;
   // `model` and `procedures` are set, and `loaded` changed, only on the service's queue.
   std::vector<Procedure> procedures;
+  bool compilationHit = false;
+  bool compiledOnStart = false;
   std::atomic<bool> loaded = false;
 #ifdef SPLASH_ANE_INSTRUMENTATION
   ProgramInstrumentation::Faults faults;
@@ -449,6 +454,7 @@ bool Program::Impl::compiled() {
 }
 
 void Program::Impl::compile() {
+  compiledOnStart = true;
   guarded("compilation", [&] {
     NSDictionary *options = @{@"kANEFModelType" : @"kANEFModelMIL", @"kANEFNetPlistFilenameKey" : @"model.mil"};
     NSError *error = nil;
@@ -563,12 +569,16 @@ Program::Program(std::string_view mil, std::span<const uint8_t> weights, Limits 
                                      key:@(key.c_str())];
     });
     if (!impl->model) fail("model creation", nil);
-    const bool compiled = impl->compiled();
+    const bool compiled = impl->compilationHit = impl->compiled();
     if (!compiled) impl->compile();
     impl->load(compiled);
     impl->procedures = impl->describe();
   });
 }
+
+bool Program::compilationHit() const noexcept { return impl_->compilationHit; }
+
+bool Program::compiledOnStart() const noexcept { return impl_->compiledOnStart; }
 
 Program::~Program() {
   try {

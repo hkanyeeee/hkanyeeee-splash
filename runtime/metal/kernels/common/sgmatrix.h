@@ -1,6 +1,11 @@
 #pragma once
-#include <metal_stdlib>
+
+// Apple7/8 kernel adaptations from paperniuk/splash, apple7-m1-1.5
+// https://github.com/paperniuk/splash/tree/5e0098eda1f7334bc99a5ab5196fcdcaa65f809f
+#include "metal/kernels/common/apple78.h"
 using namespace metal;
+
+constant bool kFloatOperands = kUseApple78;
 
 namespace sgmatrix {
 // A lane's thread_elements() are M[fm][fn] and M[fm][fn + 1].

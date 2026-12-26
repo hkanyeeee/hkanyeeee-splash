@@ -241,6 +241,7 @@ void Cache::endRequest(uint64_t requestId) {
   if (!active.cachedBlocks.empty()) {
     kv_.releaseActive(active.cachedBlocks.back());
     kv_.historyChanged(active.cachedBlocks.back());
+    kv_.releasePrivateSuffix(active.cachedBlocks.back());
   }
   if (active.pendingRestores) {
     for (auto &[_, restore] : restores_)
@@ -297,8 +298,12 @@ uint32_t Cache::stateTokens(std::span<const uint64_t> blocks) const {
   return 0;
 }
 
+uint32_t CacheProbe::cachedTokens() const noexcept {
+  return owner_ && owner_->isolated() ? 0 : cachedTokens_;
+}
+
 std::span<const uint64_t> CacheProbe::restoredChain() const noexcept {
-  return matchableChain(std::span<const uint64_t>(blocks_).first(cachedTokens_ / KvCache::pageTokens));
+  return matchableChain(std::span<const uint64_t>(blocks_).first(cachedTokens() / KvCache::pageTokens));
 }
 
 std::span<const uint64_t> CacheProbe::matchableChain(std::span<const uint64_t> chain) const noexcept {
@@ -314,6 +319,7 @@ CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identit
   CacheProbe result;
   result.owner_ = this;
   result.kvGeneration_ = kv_.generation();
+  if (isolated()) return result;
   lookup_.probeHashedBlocks += extendMatch(result.blocks_, prompt, identity);
   result.cachedTokens_ = stateTokens(result.blocks_);
   return result;
@@ -323,6 +329,12 @@ void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
                     PromptIdentity identity) {
   if (probe.owner_ != this)
     throw std::logic_error("a scheduling probe belongs to another cache");
+  if (isolated()) {
+    probe.blocks_.clear();
+    probe.cachedTokens_ = 0;
+    probe.kvGeneration_ = kv_.generation();
+    return;
+  }
   if (probe.kvGeneration_ != kv_.generation()) {
     probe.blocks_.resize(probe.matchableChain(probe.blocks_).size());
     lookup_.probeHashedBlocks += extendMatch(probe.blocks_, prompt, identity);
@@ -336,6 +348,7 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
                           PromptIdentity identity,
                           const CacheProbe *probe) {
   CacheLookup result;
+  if (isolated()) return result;
   std::vector<uint64_t> fallback;
   std::span<const uint64_t> blocks;
   if (probe && probe->owner_ == this && probe->kvGeneration_ == kv_.generation()) {
@@ -494,7 +507,8 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
     windowAtInto(active, logical, writerWindow);
     auto inserted =
         kv_.insert(parent, exactTokens.subspan(begin, KvCache::pageTokens), active.pages[logical],
-                   blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt), writerWindow);
+                   blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt), writerWindow, samePage_,
+                   isolated());
     if (inserted.physicalPage != active.pages[logical]) {
       if (readBytes && !active.indexPages && pool_.form(inserted.physicalPage) == kv::PageForm::Index)
         indexed.push_back(logical);
@@ -548,6 +562,9 @@ uint64_t Cache::blockAt(uint64_t requestId, uint32_t boundary) const {
 }
 
 std::optional<KvCache::TailUnits> Cache::tailUnits(uint64_t kvBlock, std::optional<uint64_t> lane) const {
+  // TailHold precedes state reuse, snapshot and direct-to-disk publication.
+  if (privateState(kvBlock))
+    return std::nullopt;
   KvCache::TailUnits units;
   if (!kv_.unitPages())
     return units;
@@ -588,8 +605,10 @@ void Cache::publishCompositeState(uint64_t kvBlock,
                                   std::shared_ptr<const CompositeState> state,
                                   bool checkpoint, std::optional<uint64_t> lane) {
   const std::optional<KvCache::TailUnits> units = tailUnits(kvBlock, lane);
-  if (!units)
+  if (!units) {
+    if (privateState(kvBlock)) return;
     throw std::logic_error("a state's tail holds a block without its window unit");
+  }
   const KvCache::DeferredReleases scope{kv_};
   states_.publishCompositeState(kvBlock, std::move(state), checkpoint, *units);
 }
@@ -597,8 +616,10 @@ void Cache::publishCompositeState(uint64_t kvBlock,
 bool Cache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write, bool checkpoint,
                                std::optional<uint64_t> lane) {
   const std::optional<KvCache::TailUnits> units = tailUnits(kvBlock, lane);
-  if (!units)
+  if (!units) {
+    if (privateState(kvBlock)) return false;
     throw std::logic_error("a state's tail holds a block without its window unit");
+  }
   const KvCache::DeferredReleases scope{kv_};
   return states_.publishStateToDisk(kvBlock, write, checkpoint, *units);
 }
@@ -3327,6 +3348,7 @@ void Cache::checkInvariants() const {
   const uint64_t point = states_.resumePoint();
   kv_.checkInvariants([this](uint64_t block) { return states_.onDisk(block); },
                       [&](uint64_t block) {
+                        check(!kv_.privateBlock(block) || !states_.contains(block), "private KV has no shared state");
                         check(!states_.stateResident(block) || kv_.page(block) != KvCache::noPage,
                               "a state in RAM sits on a block with a page");
                         const auto chains = wanted.find(block);
@@ -3681,7 +3703,8 @@ Cache::CopyParts Cache::copyParts(uint64_t block, kv::Components want) const {
 }
 
 void Cache::labelKv(uint64_t block, const std::shared_ptr<KvDiskSlot> &slot, kv::Components parts) {
-  if (!persistent_)
+  // Unlabelled Spill slots cannot be adopted as canonical blocks on restart.
+  if (!persistent_ || kv_.privateBlock(block))
     return;
   // All parts of a copy carry one serial, also a part added later.
   if (parts & kv::componentBit(kv::Component::Base))
@@ -4039,6 +4062,7 @@ bool Cache::pollTierTransfers() {
       writeThroughPaused_ = kvTierWritable();
       break;
     }
+    if (write == WriteClass::Spill) kv_.releasePrivateSuffix(block);
   }
   return progressed;
 }

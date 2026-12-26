@@ -242,8 +242,25 @@ inline void gguf_staged_group_steps(device bfloat *input, device uchar *w0, devi
     weights.template stage<(Rows >= 32)>(step, tl, stage + step % 2 * (KS * Cols), lane);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (step + 1 < steps) weights.load(step, step + 1);
-    auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
-    if (step % 2) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
+    if constexpr (is_same_v<Acc, StagedFragments<Rows>>) {
+      const sgmatrix::Lane l = acc.lane;
+      threadgroup const half *base = stage + step % 2 * (KS * Cols);
+#pragma unroll
+      for (ushort k = 0; k < KS; k += 8) {
+#pragma unroll
+        for (ushort r = 0; r < Rows / 8; ++r) {
+          device const bfloat *x = input + ulong(8 * r + l.fm) * input_size + step * KS + k + l.fn;
+#pragma unroll
+          for (ushort c = 0; c < Cols / 8; ++c) {
+            threadgroup const half *y = base + (8 * c + l.fn) * KS + k + l.fm;
+            sgmatrix::mma_acc(acc.at[r][c], float2(float(x[0]), float(x[1])), half2(y[0], y[KS]));
+          }
+        }
+      }
+    } else {
+      auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
+      if (step % 2) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
+    }
   }
 }
 
@@ -273,7 +290,10 @@ inline void gguf_fragment_steps(device const bfloat *input, device uchar *w0, de
 #pragma unroll
         for (ushort c = 0; c < Columns; ++c)
 #pragma unroll
-          for (ushort k = 0; k < Inputs; ++k) sgmatrix::mma_acc(acc.at[r][c], a[k * 4], b[k][c]);
+          for (ushort k = 0; k < Inputs; ++k) {
+            if (kFloatOperands) sgmatrix::mma_acc(acc.at[r][c], float2(a[k * 4]), b[k][c]);
+            else sgmatrix::mma_acc(acc.at[r][c], a[k * 4], b[k][c]);
+          }
       });
     });
   };
@@ -304,4 +324,18 @@ inline void staged_accumulate_any(uint fmt, Input input, device uchar *w0, devic
     staged_accumulate<F, Rows, Cols, KS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf,
                                           acc, input_rows);
   });
+}
+
+// One simdgroup stages its 32 columns. The caller supplies the same live rows,
+// split range and destination as the tensor implementation.
+template <class F, ushort Rows, class Finish>
+inline void apple78_product(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                            uint width, uint origin, threadgroup half *stage, threadgroup half2 *table,
+                            uint lane, Finish finish) {
+  StagedFragments<Rows> acc{{}, sgmatrix::lane_map(lane), Rows / 8};
+  gguf_zero(acc);
+  gguf_fragment_steps<F, 1>(input, w0, w1, meta, width, origin, stage, table, lane, 0, 0,
+                             width / GGUF_STAGED_STEP, acc);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  finish(acc);
 }

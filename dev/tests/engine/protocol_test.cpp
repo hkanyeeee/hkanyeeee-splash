@@ -86,7 +86,7 @@ constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
 constexpr size_t thinkingStart = headTokens + 4;
 constexpr size_t callOpening = thinkingStart + 4;
-static_assert(callOpening + 20 == kRequestFixedBytes);
+static_assert(callOpening + 24 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -916,6 +916,9 @@ void testPromptAndImageSpanRejections() {
   RequestFrame wholePrompt = exampleRequest();
   wholePrompt.generationPromptTokens = wholePrompt.promptTokens.size();
   expectRequestIssue(test, wholePrompt, IssueCode::InvalidCount);
+  RequestFrame pastMessage = exampleRequest();
+  pastMessage.messagePrefixTokens = pastMessage.promptTokens.size() - pastMessage.generationPromptTokens;
+  expectRequestIssue(test, pastMessage, IssueCode::InvalidCount);
   RequestFrame wholeHead = exampleRequest();
   wholeHead.headTokens = wholeHead.promptTokens.size();
   expectRequestIssue(test, wholeHead, IssueCode::InvalidCount);

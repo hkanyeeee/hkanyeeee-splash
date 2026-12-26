@@ -71,13 +71,16 @@ struct OffloadControl {
   bool released = false;
   // Without it a state writes in place alone, as while claims keep the staging buffer from growing back.
   bool staging = true;
+  std::function<std::shared_ptr<const CompositeState>()> diskCopy{};
 };
 
 // A state write in flight; its disk copy is a DiskState.
 class OffloadTicket final : public StateOffload {
 public:
   explicit OffloadTicket(std::shared_ptr<OffloadControl> control)
-      : control_(std::move(control)) {}
+      : control_(std::move(control)) {
+    if (control_->diskCopy) disk_ = control_->diskCopy();
+  }
   bool ready() const noexcept override { return control_->ready; }
   bool finish() override { return true; }
   const std::shared_ptr<const CompositeState> &state() const noexcept override {

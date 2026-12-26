@@ -7,9 +7,12 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "model/ExpertStore.hpp"
+#include "model/Qwen4ExpertWarmup.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfnMeasurement.hpp"
+#include "ops/AneQ8Prefill.hpp"
+#include <cstdlib>
 #include "ops/KvSlotFormat.hpp"
 
 #import <Foundation/Foundation.h>
@@ -278,6 +281,34 @@ void reportIgnoredSetting(std::string_view option, const StreamedSetting &settin
             allBytes / kMiB, " MiB), which ", loads);
 }
 
+constexpr auto outputKind = ops::AneQ8Prefill::Kind::Output;
+
+// File descriptors and loaded planes must select the same layers, including mixed-format images.
+uint64_t splitOutputLayers(const model::LoadedModel &loaded, const ops::Linear &linear) {
+  const auto *weights = std::get_if<model::Qwen4ExpWeights>(&loaded.target);
+  if (!weights || weights->layout != model::kQwen4_35BLayout || weights->layers.size() != 40) return 0;
+  uint64_t mask = 0;
+  for (size_t i = 0; i < weights->layers.size(); ++i) {
+    std::visit([&](const auto &mixer) {
+      if (ops::AneQ8Prefill::supported(linear, mixer.outputProjection, outputKind)) mask |= uint64_t{1} << i;
+    }, weights->layers[i].mixer);
+  }
+  return mask;
+}
+
+bool splitGdnWeights(const model::LoadedModel &loaded, const ops::Linear &linear) {
+  const auto *weights = std::get_if<model::Qwen4ExpWeights>(&loaded.target);
+  if (!weights || weights->layout != model::kQwen4_35BLayout || weights->layers.size() != 40) return false;
+  size_t blocks = 0;
+  for (const auto &layer : weights->layers) {
+    if (const auto *gdn = std::get_if<model::QwenGdnWeights>(&layer.mixer)) {
+      if (!ops::AneQ8Prefill::supported(linear, gdn->inputProjection)) return false;
+      ++blocks;
+    }
+  }
+  return blocks == 30;
+}
+
 uint64_t arenaBytesOf(const model::ModelMemoryPlan &runtime) noexcept {
   return runtime.sharedPrefillPlannedAllocatedBytes + runtime.sharedDecodePlannedAllocatedBytes;
 }
@@ -522,7 +553,8 @@ std::string_view runtimeResourceStageName(RuntimeResourceStage stage) {
 
 RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
                                               std::string_view targetManifestSha256, std::string_view buildId,
-                                              kv::Layout targetKvLayout, model::RopeScaling ropeScaling) {
+                                              kv::Layout targetKvLayout, model::RopeScaling ropeScaling,
+                                              uint32_t appleGpuFamily) {
   if (buildId.empty()) {
     throw std::invalid_argument("runtime build id is required");
   }
@@ -535,6 +567,8 @@ RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestS
   result.buildId = buildId;
   result.kvLayout = targetKvLayout;
   result.ropeScaling = ropeScaling;
+  // Match MetalBackend's kApple78 specialization for all supported families.
+  result.preciseRope = appleGpuFamily == 7 || appleGpuFamily == 8;
   result.targetModelSha256 = model::digestHex(parseSha256(targetManifestSha256));
   return result;
 }
@@ -569,7 +603,15 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   canonical << '\n'
             << "draft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
             << SPLASH_DRAFT_SLIDING_WINDOW << '\n'
-            << "context " << draft.contextWidth << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
+            << "context " << draft.contextWidth;
+  if (draft.windowFormat == DraftWindowFormat::BFloat16) canonical << " bf16\n";
+  else canonical << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
+  if (identity.preciseRope) canonical << "rope precise sincos v1\n";
+  if (identity.comparePages) canonical << "verified KV ancestry v1\n";
+  if (identity.splitGdnInput) canonical << " gdn-input-q80-2048-ane5120-bnns2048-gpu-fallback-v1\n";
+  if (identity.splitMixerOutput)
+    canonical << " mixer-output-q80-2048-ane1024-v1 layers " << identity.splitMixerOutput << '\n';
+  if (identity.splitPromptReplay) canonical << " split prompt replay v2\n";
   // Left out without YaRN, so existing caches stay valid. All digits, so that no two factors share a namespace.
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
@@ -813,6 +855,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
   bool kvFileOpen = true;
   ops::ExecutionPlans operators(device, config.model.activations(config.int8Activations));
+  uint64_t outputLayers = 0;
 
   // The files give the weights and the arenas before anything loads: it loads once, with its stores.
   ModelFiles files;
@@ -898,6 +941,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   try {
     files = readModelFiles(*backend, config, readers);
+    const char *setting = std::getenv("SPLASH_GDN_Q8");
+    const bool target = config.model.family() == model::kQwen4_35BLayout.family &&
+                        !config.model.loopAdapter && !config.model.lora;
+    if (ops::AneQ8Prefill::eligible(device, config.exactCachedStates, target,
+                                   config.aneFfn.enabled && (!setting || std::string_view(setting) == "1"))) {
+      if (ops::CpuQ8Projection::supported(2048, 7168) && splitGdnWeights(files.target, operators.linear()) &&
+          !ane::unavailable())
+        operators.gdnInputBudget = ops::AneQ8Prefill::plannedBytes();
+      else
+        logLine("GDN Q8 unavailable: projection plan, BNNS or ANE; using GPU.");
+    }
     if (!files.weights.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -909,6 +963,39 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     reportIgnoredSetting("--expert-memory", config.expertMemory, files.weights.expertBytes, config.model.name,
                          "routed experts", "load with their layers");
     inputs = inputsOf(config.lanes);
+    const auto fitsGdn = [&] {
+      if (!planStores(stateStagingBytes).plan) return false;
+      const auto candidate = planMemory(0);
+      return candidate.plan && candidate.plan->maximumContextTokens() >= asked;
+    };
+    if (operators.gdnInputBudget && !fitsGdn()) {
+      logLine("GDN Q8 does not fit the initial plan; using GPU.");
+      operators.gdnInputBudget = 0;
+      inputs = inputsOf(config.lanes);
+    }
+    // Price the output separately, after preserving the R6 input decision.
+    const char *outSetting = std::getenv("SPLASH_MIXER_OUTPUT_Q8");
+    if (ops::AneQ8Prefill::eligible(device, config.exactCachedStates, target, config.aneFfn.enabled) &&
+        (!outSetting || std::string_view(outSetting) == "1")) {
+      try {
+        outputLayers = splitOutputLayers(files.target, operators.linear());
+        if (!outputLayers || ane::unavailable()) throw std::runtime_error("no eligible output or ANE");
+        if (!planStores(stateStagingBytes).plan) throw std::runtime_error("no baseline store plan");
+        const auto baseline = planMemory(0);
+        if (!baseline.plan) throw std::runtime_error("no baseline memory plan");
+        operators.mixerOutputBudget = ops::AneQ8Prefill::plannedBytes(outputKind);
+        inputs = inputsOf(config.lanes);
+        if (!planStores(stateStagingBytes).plan) throw std::runtime_error("no room beside stores");
+        const auto candidate = planMemory(0);
+        if (!candidate.plan || candidate.plan->maximumContextTokens() < asked ||
+            !candidate.plan->runsAsMany(*baseline.plan))
+          throw std::runtime_error("context or concurrency would shrink");
+      } catch (const std::exception &error) {
+        logLine("Mixer output Q8 planning fallback to GPU: ", error.what());
+        operators.mixerOutputBudget = 0;
+        inputs = inputsOf(config.lanes);
+      }
+    }
     if (config.maximumMemoryBytes > inputs.hardBudgetBytes)
       logLine("--max-memory capped: its ", gibibytes(config.maximumMemoryBytes),
               " exceed the most it can set on this Mac, ", gibibytes(inputs.hardBudgetBytes),
@@ -1026,12 +1113,61 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   EngineMemoryPlan memoryPlan = requirePlan();
 
+  // Resolve the actual policy before opening any persistent slot. A failed startup retains the
+  // conservative planning allowance, but uses the original GPU namespace and no split buffers.
+  if (operators.gdnInputBudget) {
+    const auto start = AwakeClock::now();
+    try {
+      if (!splitGdnWeights(loaded, operators.linear())) throw std::runtime_error("loaded GDN projection changed");
+      admitMetalOperation(operators.gdnInputBudget);
+      auto split = std::make_shared<ops::AneQ8Prefill>(*backend);
+      if (split->allocatedBytes() + split->serviceReserve() > operators.gdnInputBudget)
+        throw std::runtime_error("GDN allocation exceeds plan");
+      logLine("GDN Q8 ANE=5120 CPU=2048 cache_hit=", split->compilationHit(), " compiled=", split->compiledOnStart(),
+              " setup_ms=", millisecondsSince(start),
+              " metal=", split->allocatedBytes(), " service_reserve=", split->serviceReserve());
+      operators.gdnInput = std::move(split);
+    } catch (const std::exception &error) {
+      logLine("GDN Q8 startup fallback to GPU: ", error.what());
+    }
+  }
+
+  if (operators.mixerOutputBudget) {
+    const auto start = AwakeClock::now();
+    try {
+      if (splitOutputLayers(loaded, operators.linear()) != outputLayers)
+        throw std::runtime_error("loaded output projection changed");
+      admitMetalOperation(operators.mixerOutputBudget);
+      auto split = std::make_shared<ops::AneQ8Prefill>(*backend, outputKind);
+      const auto reserve = ops::AneQ8Prefill::serviceReserve(outputKind);
+      if (split->allocatedBytes() + reserve > operators.mixerOutputBudget)
+        throw std::runtime_error("output allocation exceeds plan");
+      logLine("Mixer output Q8 ANE=1024 layers=", outputLayers, " cache_hit=", split->compilationHit(),
+              " compiled=", split->compiledOnStart(), " setup_ms=", millisecondsSince(start),
+              " metal=", split->allocatedBytes(), " service_reserve=", reserve);
+      operators.mixerOutput = std::move(split);
+    } catch (const std::exception &error) {
+      logLine("Mixer output Q8 startup fallback to GPU: ", error.what());
+    }
+  }
+
+  const bool comparePages = device.appleGpuFamily == 8 && config.exactCachedStates &&
+                            config.model.family() == model::kQwen4_35BLayout.family;
   RuntimeCacheIdentity cacheIdentity;
   try {
     cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
-                                             config.buildId, kvLayout, loaded.descriptor.ropeScaling);
+                                             config.buildId, kvLayout, loaded.descriptor.ropeScaling,
+                                             device.appleGpuFamily);
     const model::GdnStateLayout &gdn = stateLayout.target;
     cacheIdentity.cachedStates = !gdn.layers ? "none" : gdn.cachedCodes ? "int8" : "exact";
+    cacheIdentity.comparePages = comparePages;
+    cacheIdentity.splitGdnInput = bool(operators.gdnInput);
+    cacheIdentity.splitMixerOutput = operators.mixerOutput ? outputLayers : 0;
+    cacheIdentity.splitPromptReplay = comparePages && stateLayout.draft.windowFormat == DraftWindowFormat::BFloat16;
+    if (auto *store = loaded.expertStore(); store && device.appleGpuFamily == 8)
+      store->rankIdleFill(model::qwen4Warmup::rankingFor(
+          cacheIdentity.targetModelSha256, config.model.sourceIdentity, device.gpuCoreCount, device.physicalMemoryBytes,
+          memoryPlan.breakdown().hardBudgetBytes, config.model.hasVision()));
     cacheIdentity.activations = operators.linear().int8Activations();
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
@@ -1139,6 +1275,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (kvLayout.windowedLayers)
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
+    if (comparePages)
+      cache->setPageComparison([pages = kvPages.get()](uint32_t a, uint32_t b) { return pages->sameFullPage(a, b); });
+    if (operators.gdnInput || operators.mixerOutput)
+      cache->setPrivateWrites([input = operators.gdnInput, output = operators.mixerOutput] {
+        return (input && input->fallbacks()) || (output && output->fallbacks());
+      });
     cache->sparseHistory(config.cacheHistorySpacingTokens);
     if (DiskSpace *space = disk.space.get())
       cache->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
@@ -1378,6 +1520,8 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
   report.visionWeightsBytes = model_.vision.actualAllocatedBytes - model_.unheldVisionBytes();
   report.stateAllocatedBytes = modelMemory.stateActualAllocatedBytes;
   report.sharedPrefillBytes = modelMemory.sharedPrefillActualAllocatedBytes;
+  if (operators_.gdnInput) report.gdnServiceReserve = ops::AneQ8Prefill::serviceReserve();
+  if (operators_.mixerOutput) report.outputServiceReserve = ops::AneQ8Prefill::serviceReserve(outputKind);
   report.sharedDecodeBytes = modelMemory.sharedDecodeActualAllocatedBytes;
   if (kvPool_->allocatedBytes() != kvPages_->actualAllocatedBytes()) {
     throw std::logic_error("the KV pool and its storage disagree on allocated extents");

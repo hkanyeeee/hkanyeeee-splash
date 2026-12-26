@@ -498,6 +498,9 @@ protected:
     // Shared by the layer's routing, its load and its routed work.
     ops::MoeBuffers ffn{};
     ops::AneFfn *aneFfn = nullptr;
+    // Points into this graph build only. No staged weights survive a command boundary.
+    const ops::Projection **stagedGdn = nullptr;
+    const ops::Projection **stagedOutput = nullptr;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
     // The layer's rows that something reads, ascending; empty for all. State writes run on every row, output on these.
@@ -567,6 +570,7 @@ protected:
       layers.addPrefillLayerEnd(steps[at], index);
     };
     for (uint32_t index = range.first; index < range.end; ++index) {
+      if (operators_.calibration().simdgroupMma && index != range.first) steps.front().graph.split();
       const uint32_t attentionLayer = steps.front().attentionLayer;
       for (size_t at = 0; at < steps.size(); ++at) {
         if (split && index > range.first) endLayer(at, index - 1);

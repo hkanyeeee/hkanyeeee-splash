@@ -1,21 +1,29 @@
+#include "Checked.hpp"
 #include "EngineHarness.hpp"
 #include "EngineTestSupport.hpp"
+#include "HostKvPages.hpp"
 #include "TestCache.hpp"
 #include "TestChecks.hpp"
 #include "TestEngine.hpp"
 #include "TestExecutor.hpp"
+#include "TestFiles.hpp"
 #include "TestKvPool.hpp"
 #include "TestRegistry.hpp"
 #include "benchmarks/PrefillWork.hpp"
+#include "engine/DiskLabels.hpp"
 #include "engine/Engine.hpp"
+#include "engine/KvPageTier.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 using namespace splash;
@@ -1865,10 +1873,226 @@ void testReplannedPrefillClearsItsNewTail() {
           "the waiting request lost its shared prefix");
 }
 
+// The fake executor has no recurrent tensor. Its only state here comes from
+// writer 2. Persist its marker in a real slot with the label StateCache gives it.
+class WriterDiskState final : public CompositeState {
+public:
+  using File = model::SlotFile;
+  WriterDiskState(File &file, std::shared_ptr<File::Slot> slot) : file_(file), slot_(std::move(slot)) {}
+  uint64_t bytes() const noexcept override { return 64; }
+  uint64_t residentBytes() const noexcept override { return 0; }
+  void label(std::vector<std::byte> label) const override { file_.label(slot_, std::move(label)); }
+
+private:
+  File &file_;
+  std::shared_ptr<File::Slot> slot_;
+};
+
+// Writer 1 leaves two canonical blocks without a state. Writer 2 recomputes
+// both, then contributes a new third block and the only replay state. A hit
+// must restore all three of writer 2's page contents, even across a restart.
+void checkWriterReplay(bool equal, bool restart) {
+  constexpr uint32_t page = KvCache::pageTokens, boundary = 3 * page;
+  const std::vector<uint32_t> prompt(boundary + 1, 17);
+  const kv::Layout layout{1, 2, 256, kv::Format::BFloat16};
+  const kv::SlotFormat format(layout);
+  test::HostKvPages expected(layout, 3);
+  for (uint32_t i = 0; i < 3; ++i) expected.fill(i, 100 + i);
+  std::optional<test::TemporaryDirectory> directory;
+  if (restart) directory.emplace("splash-writer-replay");
+  bool durable = false;
+  for (unsigned pass = 0; pass <= unsigned(restart); ++pass) {
+    using File = model::SlotFile;
+    test::HostKvPages pages(layout, 32);
+    test::TestKvStorage storage(32, layout.bytesPerModelPage(), 1);
+    KvPool pool(storage, 16);
+    std::shared_ptr<model::DiskBudget> budget;
+    std::shared_ptr<File> kvFile, stateFile;
+    using Tier = BasicKvPageTier<test::HostKvPages>;
+    std::unique_ptr<Tier> tier;
+    if (restart) {
+      const auto &root = directory->path();
+      budget = std::make_shared<model::DiskBudget>(64ULL << 20);
+      kvFile = std::make_shared<File>(
+          File::slotBytesFor(format.payloadBytes(kv::Component::Base)), budget,
+          File::Persistence{root / "kv.slots", root / "kv.records", {}, sizeof(KvBlockLabel)},
+          File::Options{.segments = format.segments(kv::Component::Base)});
+      stateFile = std::make_shared<File>(kHostPageBytes, budget,
+          File::Persistence{root / "state.slots", root / "state.records", {}, sizeof(StateLabel)});
+      tier = std::make_unique<Tier>(pages, format, std::vector{kvFile},
+                                    std::make_shared<model::SsdReaders>(model::kSsdReaders));
+    }
+    engine::Cache cache(pool, tier.get(), budget);
+    unsigned compared = 0, different = 0;
+    cache.setPageComparison([&](uint32_t writer, uint32_t cached) {
+      const bool same = std::ranges::equal(pages.page(writer), pages.page(cached));
+      ++compared;
+      different += !same;
+      return same;
+    });
+    if (restart) {
+      std::vector<std::shared_ptr<File::Slot>> adoptedStates;
+      if (pass) {
+        std::vector<PersistedKv> blocks;
+        for (const auto &record : kvFile->records())
+          blocks.push_back({record.label, [&, record](std::shared_ptr<KvDiskSlot> into) {
+            return tier->adopt(record, kv::Component::Base, std::move(into));
+          }});
+        std::vector<PersistedState> states;
+        for (const auto &record : stateFile->records())
+          states.push_back({record.label, [&, record](uint32_t) -> std::shared_ptr<const CompositeState> {
+            auto slot = stateFile->adopt(record);
+            require(bool(slot), "writer state slot was not adopted");
+            adoptedStates.push_back(slot);
+            return std::make_shared<WriterDiskState>(*stateFile, std::move(slot));
+          }});
+        static_cast<void>(cache.adopt(std::move(blocks), std::move(states)));
+      }
+      kvFile->finishAdoption();
+      stateFile->finishAdoption();
+      for (const auto &slot : adoptedStates) {
+        std::vector<std::byte> payload(kHostPageBytes);
+        const auto read = stateFile->read(slot, {payload}, {});
+        require(read && read->wait() && payload.front() == std::byte{2},
+                "writer 2 state did not survive reopen");
+      }
+    }
+    Executor executor;
+    executor.restoreControl->ready = true;
+    Events events;
+    engine::Engine engine(test::engineConfig(), cache, executor, events);
+    guardReleases(storage, engine);
+    if (restart && !pass) {
+      executor.keptTier = std::make_shared<OffloadControl>();
+      executor.keptTier->ready = true;
+      executor.keptTier->diskCopy = [&] {
+        auto slot = stateFile->acquire();
+        std::vector<std::byte> payload(kHostPageBytes, std::byte{2});
+        require(bool(slot), "writer state slot was not allocated");
+        const auto write = stateFile->write(slot, {payload}, {});
+        require(write && write->wait(), "writer 2 state write failed");
+        return std::make_shared<WriterDiskState>(*stateFile, std::move(slot));
+      };
+    }
+    std::array<uint32_t, 2> canonical{};
+    std::vector<uint32_t> restored;
+    bool seen = false, coherent = true;
+    executor.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
+      if (plan.kind == WorkKind::Prefill) {
+        for (const auto &item : items) {
+          if (item.requestId == 3 && !seen) {
+            seen = true;
+            for (uint32_t i = 0; i < item.logicalPosition / page; ++i) {
+              restored.push_back(item.pageTable[i]);
+              coherent &= std::ranges::equal(pages.page(item.pageTable[i]), expected.page(i));
+            }
+          }
+          for (uint32_t i = item.logicalPosition / page; i < (item.logicalPosition + item.tokenCount) / page; ++i)
+            pages.fill(item.pageTable[i], 100 + i);
+        }
+      }
+      return test::CommandTimes{};
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    double now = 0;
+    const auto run = [&](uint64_t id) {
+      engine.submit(request(id, prompt));
+      while (!idle(engine) && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(engine.tick(now += 0.001));
+        std::this_thread::yield();
+      }
+      require(idle(engine) && !events.failedCount && !events.starts.empty(), "writer replay request failed");
+    };
+    if (!pass) {
+      cache.beginRequest(1);
+      require(cache.ensureTokens(1, 2 * page).granted(), "canonical writer admission");
+      for (uint32_t i = 0; i < 2; ++i) {
+        canonical[i] = cache.pageTable(1).pages[i];
+        pages.fill(canonical[i], !equal && i == 1 ? 999 : 100 + i);
+      }
+      cache.publishCommittedBlocks(1, prompt, 2 * page, {});
+      cache.endRequest(1);
+      run(2);
+      require(events.starts.back() == 0 && compared >= 2 && different == unsigned(!equal),
+              "fixture did not compare the two independently written prefixes");
+      if (restart) {
+        const auto point = cache.lookup(prompt, {});
+        if (point.state) {
+          const auto block = point.state->kvBlock();
+          while (std::chrono::steady_clock::now() < deadline) {
+            static_cast<void>(cache.pollTransfers());
+            if (cache.persist(block) == PersistStatus::Durable) {
+              durable = true;
+              break;
+            }
+            std::this_thread::yield();
+          }
+          require(durable, "published writer state did not become durable");
+        }
+        for (const auto &file : {kvFile, stateFile}) {
+          require(file->synchronize()->wait(), "writer slot synchronization failed");
+          file->seal();
+        }
+        continue;
+      }
+    }
+    auto found = cache.lookup(prompt, {});
+    const uint32_t resume = found.resumeBoundary();
+    found.state.reset();
+    run(3);
+    require(seen && events.starts.back() == resume && executor.restored == resume && restored.size() * page == resume,
+            "third request did not actually restore the lookup result");
+    if (restart && resume) require(executor.diskReads == 1, "third request skipped the reopened state");
+    require(coherent, "writer 2 state restored with writer 1's different middle KV page and writer 2's suffix");
+    require(resume == boundary || (!equal && !durable && !resume && found.kvBoundary <= 2 * page),
+            "lost a reusable state or published a successor below a mismatched prefix");
+    if (equal && !restart)
+      require(restored[0] == canonical[0] && restored[1] == canonical[1], "identical pages lost physical sharing");
+    cache.checkInvariants();
+  }
+}
+
+void testDifferentWriterReplay() { checkWriterReplay(false, false); }
+void testEqualWriterReplay() { checkWriterReplay(true, false); }
+void testDifferentWriterReopen() { checkWriterReplay(false, true); }
+void testEqualWriterReopen() { checkWriterReplay(true, true); }
+
+// Editing the final message should reuse its exact page-aligned prefix.
+// The hint moves the last rolling point; it does not accumulate checkpoints
+// or turn a disposable recovery state into an ordinary pinned state.
+void testMessagePrefixMovesLastCheckpoint() {
+  for (uint32_t hint : {0u, 3072u, 7607u, 7776u}) {
+    test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+    std::vector<uint32_t> prompt(7801, 17);
+    auto initial = request(1, prompt);
+    initial.messagePrefixTokens = hint;
+    h.engine.submit(std::move(initial));
+    h.runUntilIdle();
+    const auto states = h.cache.snapshot().stateCache;
+    require(states.checkpointEntries == 1 && states.entries == 2,
+            "message hint retained an extra checkpoint or lost the replay state");
+    std::fill(prompt.begin() + 7607, prompt.end(), 19);
+    const uint32_t expected = hint == 7607 ? 7584 : 4096;
+    require(h.cache.lookup(prompt, {}).resumeBoundary() == expected,
+            "editing the last message did not find the hinted checkpoint");
+    auto edited = request(2, prompt);
+    edited.messagePrefixTokens = hint;
+    h.engine.submit(std::move(edited));
+    h.runUntilIdle();
+    require(h.events.starts.back() == expected && h.events.completedCount == 2,
+            "edited message failed to resume from its checkpoint");
+  }
+}
+
 } // namespace
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testDifferentWriterReplay", testDifferentWriterReplay},
+      {"testEqualWriterReplay", testEqualWriterReplay},
+      {"testDifferentWriterReopen", testDifferentWriterReopen},
+      {"testEqualWriterReopen", testEqualWriterReopen},
+      {"testMessagePrefixMovesLastCheckpoint", testMessagePrefixMovesLastCheckpoint},
       {"testReplannedPrefillClearsItsNewTail", testReplannedPrefillClearsItsNewTail},
       {"testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix",
        testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix},

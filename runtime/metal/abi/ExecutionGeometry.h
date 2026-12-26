@@ -21,8 +21,15 @@
 // and DraftTreeParams must fit in 4 KB inline.
 #define SPLASH_MAXIMUM_BATCH_WIDTH 64u
 #define SPLASH_MAXIMUM_STEP_ROWS 512u
+#ifndef SPLASH_DEFAULT_LANES
 #define SPLASH_DEFAULT_LANES 4u
+#endif
+#ifndef SPLASH_PREFILL_TOKEN_BUDGET
 #define SPLASH_PREFILL_TOKEN_BUDGET 2048u
+#endif
+#if SPLASH_DEFAULT_LANES < 1 || SPLASH_DEFAULT_LANES > SPLASH_MAXIMUM_BATCH_WIDTH || SPLASH_PREFILL_TOKEN_BUDGET != 2048
+#error "Expected 1..64 lanes and the 2048-row draft rebuild geometry"
+#endif
 // The most rows of a layer's run of expert passes: two chunks of a group.
 #define SPLASH_PREFILL_EXPERT_ROWS (2u * SPLASH_PREFILL_TOKEN_BUDGET)
 #define SPLASH_DRAFT_SLIDING_WINDOW 2048u

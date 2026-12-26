@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/QuantFormat.h"
 #include "metal/abi/Trellis.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -335,6 +336,8 @@ struct MoeConfig final {
   bool matrixTile = false;
   // Per threadgroup, each GGUF_TILE_COLUMNS wide; divides the hidden size's, 1 where the passes chain.
   uint8_t downColumnTiles = 1;
+  bool laneColumns = false;
+  bool m2GateUp = false;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -356,6 +359,11 @@ public:
   // A narrow step's matmul reads past its rows, and discards those sums.
   [[nodiscard]] uint32_t inputRows() const noexcept {
     return narrow() ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
+  }
+  [[nodiscard]] bool usesM2GateUp(uint32_t gate, uint32_t up, uint32_t sharedGate, uint32_t sharedUp) const noexcept {
+    return config_.m2GateUp && !config_.int8Passes && tileRows() == 32 && !readsInPlace() && !config_.chainedPasses &&
+           gate == up && (gate == GGUF_FMT_Q4K || gate == GGUF_FMT_Q5K) &&
+           sharedGate == GGUF_FMT_Q80 && sharedUp == GGUF_FMT_Q80;
   }
   [[nodiscard]] const MoeWorkspace &workspace() const noexcept {
     return workspace_;

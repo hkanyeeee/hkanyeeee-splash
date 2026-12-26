@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -55,7 +56,7 @@ class Cache;
 // A scheduling probe of one prompt; refresh() and lookup() must get the identity it was made from.
 class CacheProbe final {
 public:
-  [[nodiscard]] uint32_t cachedTokens() const noexcept { return cachedTokens_; }
+  [[nodiscard]] uint32_t cachedTokens() const noexcept;
   // None without a state. Read the chain only here: a reclaim may have taken blocks since the probe was made.
   [[nodiscard]] std::span<const uint64_t> restoredChain() const noexcept;
 
@@ -290,6 +291,9 @@ public:
   Cache(KvPool &pool, KvTier *kvTier, std::shared_ptr<model::DiskBudget> diskBudget,
         std::optional<CacheSpillPolicy> spill = std::nullopt,
         std::optional<CacheWindowPolicy> window = std::nullopt);
+  // A failed accelerator changes the arithmetic of this and future commands.
+  void setPrivateWrites(std::function<bool()> active) { privateWrites_ = std::move(active); }
+  void setPageComparison(std::function<bool(uint32_t, uint32_t)> same) { samePage_ = std::move(same); }
   Cache(const Cache &) = delete;
   Cache &operator=(const Cache &) = delete;
 
@@ -509,7 +513,8 @@ public:
   [[nodiscard]] bool reuseStoredState(uint64_t kvBlock, bool checkpoint = false) {
     return states_.reuseStoredState(kvBlock, checkpoint);
   }
-  // False when the tail lacks a unit `lane` cannot give. Hold it before retiring a checkpoint or making room.
+  // False on a private writer branch or when the tail lacks a unit `lane` cannot give.
+  // Hold it before retiring a checkpoint or making room.
   class TailHold final {
   public:
     TailHold(Cache &cache, uint64_t kvBlock, std::optional<uint64_t> lane);
@@ -631,6 +636,11 @@ public:
 
 private:
   friend class CacheProbe;
+  // Retirement does not change the KV generation. Old probes must observe it too.
+  [[nodiscard]] bool isolated() const noexcept { return privateWrites_ && privateWrites_(); }
+  [[nodiscard]] bool privateState(uint64_t id) const noexcept {
+    return kv_.privateBlock(id) || (isolated() && kv_.contains(id));
+  }
   // Matches on from blocks.back(), from the root when empty, and appends each block found; returns the pages hashed.
   size_t extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_t> prompt,
                      PromptIdentity identity) const;
@@ -1142,6 +1152,8 @@ private:
                                                std::optional<SpilledExtents> extents, uint32_t claimed = 0);
   // For an Index page.
   [[nodiscard]] model::KvPageSource sourceOf(uint32_t page) const;
+  std::function<bool()> privateWrites_;
+  std::function<bool(uint32_t, uint32_t)> samePage_;
   KvPool &pool_;
   KvTier *tier_;
   // The parts a whole copy has: each of the tier's components.

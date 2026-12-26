@@ -8,7 +8,7 @@ namespace splash {
 
 // Apple9 (M3, M4) runs matrix operations on the FP32 pipe, Apple10 (M5) and Apple11 (M6) on a per-core
 // neural accelerator.
-enum class GpuClass : uint8_t { Apple9, Apple10, Apple11 };
+enum class GpuClass : uint8_t { Apple7, Apple9, Apple10, Apple11 };
 
 struct DeviceCapabilities {
     std::string deviceName = "unknown";
@@ -19,7 +19,7 @@ struct DeviceCapabilities {
     uint32_t macosMinor = 0;
     uint32_t macosPatch = 0;
     // Highest supported MTLGPUFamilyAppleN.
-    static constexpr uint32_t kMinimumAppleGpuFamily = 9;
+    static constexpr uint32_t kMinimumAppleGpuFamily = 7;
     uint32_t appleGpuFamily = 0;
     // Zero where IORegistry reports none; kernel policy then plans for kAssumedGpuCores.
     uint32_t gpuCoreCount = 0;
@@ -38,7 +38,7 @@ struct DeviceCapabilities {
     [[nodiscard]] constexpr GpuClass gpuClass() const noexcept {
         return appleGpuFamily >= 11   ? GpuClass::Apple11
                : appleGpuFamily == 10 ? GpuClass::Apple10
-                                      : GpuClass::Apple9;
+                                      : appleGpuFamily == 9 ? GpuClass::Apple9 : GpuClass::Apple7;
     }
     // Bytes a second of a class. An unlisted core count scales the nearest one below it, capped at the nearest
     // one above; 0 without a core count.

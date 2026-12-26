@@ -5,6 +5,7 @@
 #include "model/Qwen3_8.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneQ8Prefill.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
@@ -312,10 +313,18 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  const auto &split = operators_.gdnInput;
+  const auto &projection = mixer.inputProjection;
+  if (split && step.stagedGdn && !step.decode && step.rows == ops::AneQ8Prefill::rows &&
+      normalized.layout == ops::LinearInput::Plain &&
+      split->add(step.graph, linear, b.normalized, b.gdnPacked, projection, *step.stagedGdn == &projection)) {
+    *step.stagedGdn = &projection;
+  } else {
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               projection, linear.plan(projection, step.rows));
+  }
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   ops::PreparedInput hidden;
@@ -350,9 +359,16 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
            mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
           geometry_.stateLayout.cachedCodes, operators_.gdnPrefill(geometry_.gdnShape()),
-          {b.linearScratch, hidden.layout, outputPlan.storageRows(), sequence.rowBegin});
+          {b.linearScratch, hidden.layout, outputPlan.storageRows(), sequence.rowBegin},
+          step.sequences.size() == 1 && geometry_.kvLayout.format == kv::Format::BFloat16);
     }
   }
+  const auto &out = operators_.mixerOutput;
+  if (out && step.stagedOutput &&
+      ops::AneQ8Prefill::fullOutput(step.rows, step.outputRows(), step.decode != nullptr, hidden.layout) &&
+      out->addOutput(step.graph, linear, b.gdnHidden, output.rows, mixer.outputProjection,
+                     *step.stagedOutput, ops::AneQ8Prefill::Site::Gdn, output.residual))
+    return;
   linear.add(step.graph,
              {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
               .scratch = b.linearScratch, .prepared = std::move(hidden)},
@@ -419,6 +435,12 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   // The residual is gathered into the normalized rows, which the input projection has read by now.
   metal::MetalBuffer residual =
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
+  const auto &out = operators_.mixerOutput;
+  if (out && step.stagedOutput && !lastRows &&
+      ops::AneQ8Prefill::fullOutput(step.rows, step.outputRows(), step.decode != nullptr, hidden.layout) &&
+      out->addOutput(step.graph, linear, b.attentionHidden, output.rows, mixer.outputProjection,
+                     *step.stagedOutput, ops::AneQ8Prefill::Site::Attention, residual))
+    return;
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
               .scratch = b.linearScratch, .prepared = hidden},

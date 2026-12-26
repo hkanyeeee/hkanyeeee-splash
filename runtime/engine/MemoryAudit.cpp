@@ -78,6 +78,10 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
     }
     categorized += category.actual;
   }
+  if (actual.gdnServiceReserve > budget.sharedPrefillBytes - actual.sharedPrefillBytes)
+    return fail(MemoryAuditError::CategoryExceedsPlan, "GDN service reserve exceeds shared prefill plan", actual);
+  if (actual.outputServiceReserve > budget.sharedPrefillBytes - actual.sharedPrefillBytes - actual.gdnServiceReserve)
+    return fail(MemoryAuditError::CategoryExceedsPlan, "output service exceeds shared prefill plan", actual);
   // Host memory: part of the hard budget, but outside Metal's footprint.
   if (actual.streamedTableBytes > budget.streamedTableBytes) {
     std::ostringstream message;
@@ -85,7 +89,8 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
             << " exceed planned bytes " << budget.streamedTableBytes;
     return fail(MemoryAuditError::CategoryExceedsPlan, message.str(), actual);
   }
-  const uint64_t metalBudget = saturatingSubtract(budget.hardBudgetBytes, actual.streamedTableBytes);
+  const uint64_t metalBudget = saturatingSubtract(saturatingSubtract(budget.hardBudgetBytes, actual.streamedTableBytes),
+                                                   actual.gdnServiceReserve + actual.outputServiceReserve);
   const uint64_t dynamic = actual.stateAllocatedBytes + actual.kvAllocatedBytes + actual.spilledKvHotBytes +
                            actual.spilledKvStagingBytes + actual.spilledKvTableBytes;
   // State and KV may take the held-back bytes the expert store has not grown into.

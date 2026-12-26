@@ -387,7 +387,7 @@ double listEntries(const QsaBlocks &qsa) {
 // with --qsa indexer, or after the device's list of a decode step's splits,
 // which a step of many layers takes once.
 metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &qsa, const ExecutionPlans &plans,
-                              StepKind step) {
+                              StepKind step, GpuClass gpu) {
   const AttentionFixturePlan &plan = fixture.plan();
   metal::CommandGraph graph;
   if (const QsaIndexer *indexer = qsa.indexer ? &*qsa.indexer : nullptr) {
@@ -407,7 +407,7 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                        indexer->blockKeys, {indexer->norm, true}, indexer->inverseFrequencies, 1.0F,
                                        rows);
       BlockIndexer::addTreeSelect(graph, indexer->queries, indexer->blockKeys, indexer->scores, qsa.bitmaps,
-                                  indexer->rowMasks, rows, indexer->selectScratch);
+                                  indexer->rowMasks, rows, gpu, indexer->selectScratch);
     } else {
       BlockIndexer::addProject(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
                                indexer->ropeSin, indexer->queries, indexer->keys, fixture.rows().layout,
@@ -567,14 +567,14 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
       graphs.push_back(std::move(made.graph));
       outputs.push_back(std::move(made.output));
     } else {
-      graphs.push_back(caseGraph(*fixtures.back(), blocks.back(), plans, step));
+      graphs.push_back(caseGraph(*fixtures.back(), blocks.back(), plans, step, backends[i]->capabilities().gpuClass()));
       outputs.push_back(fixtures.back()->buffer(AttentionFixture::Tensor::Output));
     }
     if (located) {
       (void)backends[i]->submitCommandAsync(graphs.back().dispatches()).wait();
       const uint64_t paged = outputDigest(outputs.back());
       locate(*backends[i], *fixtures.back(), blocks.back());
-      graphs.back() = caseGraph(*fixtures.back(), blocks.back(), plans, step);
+      graphs.back() = caseGraph(*fixtures.back(), blocks.back(), plans, step, backends[i]->capabilities().gpuClass());
       (void)backends[i]->submitCommandAsync(graphs.back().dispatches()).wait();
       if (outputDigest(outputs.back()) != paged)
         throw std::runtime_error("the located verify split changed attention output bits");

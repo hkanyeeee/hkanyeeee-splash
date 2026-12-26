@@ -468,7 +468,13 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   }
   config.expertTile = routes <= shape.experts ? MoeExpertTile::M8 : MoeExpertTile::M32;
   // Beyond 32 rows on 8-row tiles separate passes are faster.
-  config.chainedPasses = step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
+  config.laneColumns = calibration.simdgroupMma && shape.experts == 256 && shape.expertsPerToken == 8 &&
+                       shape.hiddenSize == 2048 && shape.expertIntermediateSize == 512 && shape.sharedSlices == 1;
+  config.m2GateUp = calibration.moe.m2GateUp && config.laneColumns && step == StepKind::Prefill &&
+                    !config.int8Passes && !config.matrixTile && config.expertTile == MoeExpertTile::M32 &&
+                    shape.router == MoeRouter::Softmax && shape.sharedGate && !shape.trellisExperts &&
+                    !shape.selectionBias && !shape.gateSoftcap && !shape.upSoftcap;
+  config.chainedPasses = !calibration.simdgroupMma && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
                          (config.expertTile == MoeExpertTile::M32 || rows <= uint32_t(MoeExpertTile::M32)) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   // Trellis passes gather every step, unchained, on tiles of whole 16-row fragments.

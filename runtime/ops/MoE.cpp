@@ -216,7 +216,10 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
               MoeInt8GateUpParams{gateUpParams, int8.down}, {group.gate_up_columns, tiles, 1}, gateUpGrid,
               {2 * GGUF_PREFILL_INT8_THREADS, 1, 1});
   } else {
-    graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
+    const bool mma = plan.usesM2GateUp(gate.routed.formatId, up.routed.formatId, gate.shared.formatId,
+                                       up.shared.formatId);
+    graph.add(mma ? "moe_expert_gguf_mma_m32_gate_up"
+                  : kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
               {plan.readsInPlace() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
                gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
                up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
@@ -290,7 +293,11 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
                            (int8Runs(plan, weights).gateUp ? GGUF_PREFILL_INT8_GROUP : GGUF_STAGED_COLUMNS),
                        shape.hiddenSize / GGUF_TILE_COLUMNS / plan.configuration().downColumnTiles,
                        weights.loads() && !trellis, buffers.lanes,
-                       plan.configuration().chainedPasses && !trellis, combinesShared(plan, weights, buffers)};
+                       plan.configuration().chainedPasses && !trellis, combinesShared(plan, weights, buffers),
+                       plan.configuration().laneColumns && buffers.lanes == 2 && plan.tileRows() == 8 &&
+                           plan.rows() <= 32 && plan.rows() * shape.expertsPerToken <= shape.experts &&
+                           !trellis && weights.gate.routed.formatId == GGUF_FMT_Q4K &&
+                           weights.up.routed.formatId == GGUF_FMT_Q4K};
   // A trellis threadgroup runs one output block of a tile; the gate and the up share a pass.
   if (trellis) {
     group.gate_up_columns = 2 * shape.expertIntermediateSize / TRELLIS_OUTPUT_BLOCK;

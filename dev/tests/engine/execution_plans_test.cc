@@ -1,5 +1,8 @@
 #include "TestChecks.hpp"
+#include "Checked.hpp"
+#include "model/Qwen4Exp.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/AneQ8Prefill.hpp"
 #include "ops/LaneRows.hpp"
 #include "TestFamilies.hpp"
 #include "TestLanes.hpp"
@@ -24,6 +27,38 @@ using namespace splash::ops;
 using splash::test::checkedLanes;
 using splash::test::rejects;
 using splash::test::require;
+
+void gdnInputPolicy() {
+  DeviceCapabilities d;
+  d.appleGpuFamily = 8;
+  d.deviceName = "Apple M2 Max";
+  d.gpuCoreCount = 30;
+  using P = AneQ8Prefill;
+  require(P::eligible(d, true, true, true) && !P::eligible(d, false, true, true) &&
+              !P::eligible(d, true, false, true) && !P::eligible(d, true, true, false),
+          "GDN split device, exact, target or --ane off gate");
+  constexpr auto out = P::Kind::Output;
+  require(P::serviceReserve(out) == 28ULL * 1024 * 1024 &&
+              P::plannedBytes(out) == 2 * P::serviceReserve(out) + alignUp(4 * sizeof(uint32_t)),
+          "output surfaces, service or aligned grid incorrectly charged");
+  require(P::fullOutput(2048, 2048, false, LinearInput::Plain) &&
+              !P::fullOutput(2047, 2047, false, LinearInput::Plain) &&
+              !P::fullOutput(2048, 1, false, LinearInput::Plain) &&
+              !P::fullOutput(2048, 2048, true, LinearInput::Plain) &&
+              !P::fullOutput(2048, 2048, false, LinearInput::Int8),
+          "output projection escaped plain full prefill");
+  d.appleGpuFamily = 7;
+  require(!P::eligible(d, true, true, true), "Apple7 shared the Apple8 split");
+  d.appleGpuFamily = 8;
+  d.gpuCoreCount = 38;
+  require(!P::eligible(d, true, true, true), "untested M2 Max split");
+  d.gpuCoreCount = 30;
+  d.deviceName = "Apple M3 Max";
+  require(!P::eligible(d, true, true, true), "wrong device split");
+  require(P::serviceReserve() == 48ULL * 1024 * 1024 &&
+              P::plannedBytes() > 2 * P::serviceReserve() + 24ULL * 1024 * 1024,
+          "GDN operands, service, BNNS workspace or grid missing");
+}
 
 struct AttentionShape final {
   uint32_t queryHeads;
@@ -76,6 +111,33 @@ void covers(const Workspace &stride, const Workspace &needed, uint32_t lanes,
   for (auto field : fields)
     require((stride.*field) * lanes >= needed.*field,
             "workspace does not cover an installed plan");
+}
+
+void apple78Plans() {
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
+    const ExecutionPlans plans(device(family), Int8Activations::On);
+    const bool legacy = family < 9;
+    require(plans.calibration().simdgroupMma == legacy && plans.calibration().attention.registerTile == legacy,
+            "wrong Apple GPU family for float fragments");
+    if (!legacy) continue;
+    const auto config = plans.moe(routedShape, kRouterFormat, 32, StepKind::Decode).configuration();
+    require(config.laneColumns && !config.chainedPasses, "paired expert passes must stay separate");
+    const std::array sequences{sequenceOf(8192, 64)};
+    kv::Layout layout{1, 2, 256};
+    layout.format = kv::Format::BFloat16;
+    const auto select = [&] {
+      return plans.attention(sequences, 16, layout, plans.sequenceAttentionWorkspace(16, layout), StepKind::Prefill);
+    };
+    require(select().splitPipeline() == "attention_bf16_split_sgf_kv2_g8", "dense BF16 split symbol");
+    layout.valuesTokenMajor = true;
+    layout.reads = kv::Reads::SelectedBlocks;
+    const auto sparse = select();
+    require(sparse.splitPipeline() == "attention_bf16_sparse_sgf_kv2_g8_vt" &&
+                sparse.splitPipeline(true) == "attention_bf16_sparse_located_sgf_kv2_g8_vt",
+            "sparse BF16 split symbols");
+    layout.format = kv::Format::Int8;
+    require(select().splitPipeline() == "attention_q8_sparse_kv2_g8_vt", "packed sparse values need the block reader");
+  }
 }
 
 void baselinePlans() {
@@ -255,7 +317,36 @@ void decodeStepsRoundNoActivations() {
 }
 
 // 32 rows on Apple10 and Apple11; on Apple9 8 while a step's routes average at most one an expert, then 32.
+void m2GateUpPlans() {
+  const auto plan = [](uint32_t family, uint32_t cores, StepKind step = StepKind::Prefill,
+                       uint32_t rows = 2048, MoeShape shape = routedShape, Int8Activations mode = Int8Activations::Off) {
+    auto caps = device(family);
+    caps.gpuCoreCount = cores;
+    return ExecutionPlans(caps, mode).moe(shape, kRouterFormat, rows, step);
+  };
+  const auto hit = [](const MoePlan &p, uint32_t fmt = GGUF_FMT_Q4K) {
+    return p.usesM2GateUp(fmt, fmt, GGUF_FMT_Q80, GGUF_FMT_Q80);
+  };
+  const auto qwen = model::kQwen4_35BLayout.moeBlockShape();
+  for (auto mode : {Int8Activations::Off, Int8Activations::On, Int8Activations::EveryStep}) {
+    const auto autoPlan = plan(8, 30, StepKind::Prefill, 2048, qwen, mode);
+    require(!autoPlan.configuration().matrixTile && !autoPlan.configuration().int8Passes &&
+            hit(autoPlan) && hit(autoPlan, GGUF_FMT_Q5K), "Qwen4 BF16 gate/up under auto");
+  }
+  const auto p = plan(8, 30);
+  require(hit(p) && hit(p, GGUF_FMT_Q5K) && hit(plan(8, 30, StepKind::Prefill, 33)), "M2 gate/up prefill");
+  require(!hit(p, GGUF_FMT_Q6K) && !p.usesM2GateUp(GGUF_FMT_Q4K, GGUF_FMT_Q5K, GGUF_FMT_Q80, GGUF_FMT_Q80) &&
+          !p.usesM2GateUp(GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q5K), "M2 gate/up formats");
+  auto other = routedShape;
+  other.hiddenSize = 4096;
+  require(!hit(plan(7, 30)) && !hit(plan(9, 30)) && !hit(plan(8, 38)) && !hit(plan(8, 0)) &&
+          !hit(plan(8, 30, StepKind::Decode, 64)) && !hit(plan(8, 30, StepKind::Prefill, 32)) &&
+          !hit(plan(8, 30, StepKind::Prefill, 2048, other)) &&
+          !hit(plan(10, 30, StepKind::Prefill, 2048, qwen, Int8Activations::On)), "M2 gate/up isolation");
+}
+
 void ggufMoePlans() {
+  m2GateUpPlans();
   const MoeShape shape = routedShape;
   // A GPU family and the cores its device reports (none: kAssumedGpuCores).
   for (const auto [family, reportedCores] :
@@ -696,6 +787,8 @@ void quadsKernelsRefuseOtherLanes() {
 
 int main() {
   try {
+    gdnInputPolicy();
+    apple78Plans();
     baselinePlans();
     int8ActivationsSetting();
     precisionLineNamesWhatThePlansSelect();

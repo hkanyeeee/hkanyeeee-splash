@@ -5,6 +5,7 @@
 #include "model/WeightLayout.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/MoE.hpp"
+#include "ops/ExecutionPlans.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/Sampling.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -155,6 +156,42 @@ void decodeStepWorkspaces() {
   for (const splash::test::AttentionGeometry &geometry : splash::test::familyAttentionGeometries())
     for (const splash::kv::Format format : splash::test::familyKvFormats(geometry))
       decodeStepWorkspace(geometry.queryHeads, geometry.layout(format));
+}
+
+void m2SparsePrefill() {
+  using namespace splash;
+  using namespace splash::ops;
+  static_assert(kv::attentionListStride(512, 8) <= 2 * kv::attentionListStride(512, 4));
+  const auto plan = [](uint32_t family, uint32_t cores, StepKind step = StepKind::Prefill, uint32_t lanes = 1,
+                       uint32_t heads = 16, kv::Format format = kv::Format::BFloat16,
+                       Int8Activations mode = Int8Activations::On, uint32_t history = 16384) {
+    DeviceCapabilities caps;
+    caps.appleGpuFamily = family;
+    caps.gpuCoreCount = cores;
+    const ExecutionPlans plans(caps, mode);
+    const kv::Layout layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256, .format = format,
+                            .valuesTokenMajor = true, .reads = kv::Reads::SelectedBlocks};
+    const uint32_t rows = step == StepKind::Decode ? 8 : lanes == 1 ? 257 : 64;
+    const std::vector seq(lanes, PagedAttention::chunkParams(history, rows, (history + rows + 31) / 32));
+    return plans.attention(seq, heads, layout, plans.sequenceAttentionWorkspace(heads, layout), step,
+                           {.selectedBlocks = 512});
+  };
+  for (auto mode : {Int8Activations::Off, Int8Activations::On, Int8Activations::EveryStep}) {
+    const auto p = plan(8, 30, StepKind::Prefill, 1, 16, kv::Format::BFloat16, mode);
+    const auto &d = p.dispatches().front();
+    require(p.registerScore() && p.sequences()[0].listRows == 8 && p.sequences()[0].lists() == 33 &&
+            p.splitGroups(d).x == 2 * d.splits && p.splitPipeline() == "attention_bf16_sparse_sgf8_kv2_g8_vt" &&
+            p.reducePipeline() == "attention_sparse_reduce8_kv2_g8_vt", "M2 sparse prefill dispatch");
+  }
+  const auto standard = [](const AttentionPlan &p) {
+    return !p.registerScore() && p.sequences()[0].listRows == 4 && p.splitPipeline().find("sgf8") == std::string::npos;
+  };
+  require(standard(plan(7, 30)) && standard(plan(8, 38)) && standard(plan(9, 30)) &&
+          standard(plan(8, 30, StepKind::Decode)) && standard(plan(8, 30, StepKind::Prefill, 2)) &&
+          standard(plan(8, 30, StepKind::Prefill, 1, 24)) &&
+          standard(plan(8, 30, StepKind::Prefill, 1, 16, kv::Format::Int8)) &&
+          standard(plan(8, 30, StepKind::Prefill, 1, 16, kv::Format::BFloat16, Int8Activations::On, 0)),
+          "M2 sparse prefill isolation");
 }
 
 // The kernels follow how a layout reads its pages, not its value order.
@@ -378,6 +415,7 @@ int main() {
     attention();
     decodeStepWorkspaces();
     attentionReads();
+    m2SparsePrefill();
     blockIndexReader();
     moe();
     sampling();

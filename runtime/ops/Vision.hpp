@@ -255,6 +255,10 @@ private:
   }
   const VisionWeights &model_;
   uint32_t maximumPatches_ = 0;
+  void addProjection(metal::CommandGraph &graph, const DenseWeights &weights, uint32_t outputs,
+                     uint32_t inputs, const metal::MetalBuffer &input, const metal::MetalBuffer &output,
+                     uint32_t rows, DenseEpilogue epilogue = DenseEpilogue::None, bool merger = false) const;
+  bool mma_;
   DenseLinear dense_;
   DenseAttention attention_;
   ScratchArena arena_;

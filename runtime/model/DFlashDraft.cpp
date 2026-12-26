@@ -180,7 +180,7 @@ void DFlashDraft::addContextPrefill(
                          const metal::MetalBuffer &window) {
     ops::DraftAttention::addWindowStore(graph,
                                         backend_.view(buffers.hidden, compactRow * rowBytes, count * rowBytes),
-                                        window, count, startPosition, layout.hiddenSize);
+                                        window, count, startPosition, layout.hiddenSize, layout.windowFormat);
   };
   for (const DFlashPrefillSpan &span : spans)
     store(span.compactRow, span.rows, span.startPosition, span.window);
@@ -200,7 +200,7 @@ void DFlashDraft::addContextRebuild(metal::CommandGraph &graph,
   if (!rows || rows > ExecutionLimits::draftContextTokens || ring.size() != layout.layers)
     throw std::invalid_argument("invalid draft context rebuild");
   ops::DraftAttention::addWindowLoad(graph, window, buffers.hidden, rows, startPosition,
-                                     layout.hiddenSize);
+                                     layout.hiddenSize, layout.windowFormat);
   const DFlashPrefillSpan span{0, rows, startPosition, ring, window};
   addContextKv(graph, buffers, rows, {&span, 1});
 }
@@ -378,7 +378,7 @@ void DFlashDraft::addContextCommit(
         graph, buffers.hidden, buffers.windows[lane],
         backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
         backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
-        std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
+        std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize, layout.windowFormat);
 
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const ops::Projection &projection = contextKvProjections_[layer];

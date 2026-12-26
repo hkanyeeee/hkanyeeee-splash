@@ -384,6 +384,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
                                                              : "this Mac's memory") +
              " allow; omit it or pass at most " + std::to_string(planContext));
   }
+  config.nativeLoop.engine.splitPromptReplay = resources->cacheIdentity().splitPromptReplay;
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;
   config.nativeLoop.engine.maxImagePatches =

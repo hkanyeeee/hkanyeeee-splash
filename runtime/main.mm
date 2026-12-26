@@ -177,6 +177,8 @@ std::filesystem::path executablePath() {
 
 // Empty without a home directory.
 std::filesystem::path splashCaches() {
+  if (const char *root = std::getenv("SPLASH_ISOLATED_STATE_DIR"); root && *root)
+    return std::filesystem::path(root) / "caches";
   const char *home = std::getenv("HOME");
   return home && *home ? std::filesystem::path(home) / "Library/Caches/Splash"
                        : std::filesystem::path();

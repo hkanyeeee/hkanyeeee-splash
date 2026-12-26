@@ -127,7 +127,7 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
 
 void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
                              uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
-                             bool byCodes) {
+                             bool byCodes, bool registerScore) {
   BlockIndexerSequenceParams params = sequenceParams(sequence);
   if (!scoreRows || !sequence.topBlocks || !sequence.maskWords) throw std::invalid_argument("invalid indexer selection");
   const auto blocks = static_cast<uint32_t>(completeBlocks(sequence.firstPosition, sequence.rows));
@@ -164,6 +164,14 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   }
   // In batches of the scratch's rows: whole 64-row tiles first, the rest in tiles of 8.
   const uint32_t blockTiles = (blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS;
+  // M2 stages an 8 x 32 tile. Pack complete blocks into the available scratch, preserving the bitmap stride.
+  if (registerScore) {
+    params.score_stride = blockTiles * BLOCK_INDEXER_SCORE_BLOCKS;
+    if (!params.score_stride) throw std::invalid_argument("empty register score tile");
+    scoreRows = static_cast<uint32_t>(std::min<uint64_t>(sequence.rows,
+        scores.sizeBytes() / (sizeof(float) * params.score_stride)));
+    if (!scoreRows) throw std::invalid_argument("no room for a register score row");
+  }
   const auto score = [&](const char *kernel, uint32_t rowTiles) {
     if (rowTiles)
       graph.add(kernel, {queries, sequence.indexTable, scores}, params,
@@ -172,9 +180,15 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
     params.row_offset = offset;
     params.rows = std::min(scoreRows, sequence.rows - offset);
-    score("block_indexer_score", params.rows / BLOCK_INDEXER_PREFILL_ROWS);
-    score("block_indexer_score_small",
-          (params.rows % BLOCK_INDEXER_PREFILL_ROWS + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS);
+    if (registerScore) {
+      graph.add("block_indexer_score_mma", {queries, sequence.indexTable, scores}, params,
+                {blockTiles, (params.rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
+                {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+    } else {
+      score("block_indexer_score", params.rows / BLOCK_INDEXER_PREFILL_ROWS);
+      score("block_indexer_score_small",
+            (params.rows % BLOCK_INDEXER_PREFILL_ROWS + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS);
+    }
     graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
               {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
   }
@@ -253,7 +267,7 @@ std::pair<uint32_t, uint32_t> treeHistory(const IndexerTreeRows &rows) {
 
 void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                                  metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                                 const IndexerTreeRows &rows, metal::MetalBuffer selectScratch) {
+                                 const IndexerTreeRows &rows, GpuClass gpu, metal::MetalBuffer selectScratch) {
   const BlockIndexerTreeParams params = treeParams(rows);
   const auto [history, blocks] = treeHistory(rows);
   if (rows.scoreStride() <= blocks) throw std::invalid_argument("indexer scores narrower than the rows' history");
@@ -267,11 +281,11 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
             {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows, scores}, params,
             {scoreGroups(params.lanes, historyTiles) + 1, 1, params.lanes}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
   graph.addresses(rows.index.tables);
-  addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch));
+  addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, gpu, std::move(selectScratch));
 }
 
 void BlockIndexer::addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
-                               metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
+                               metal::MetalBuffer rowMasks, const IndexerTreeRows &rows, GpuClass gpu,
                                metal::MetalBuffer selectScratch) {
   BlockIndexerTreeParams params = treeParams(rows);
   if (!rows.topBlocks || !rows.maskWords) throw std::invalid_argument("invalid indexer selection");
@@ -294,8 +308,10 @@ void BlockIndexer::addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer sc
     graph.add("block_indexer_select_gather_tree", {scores, rows.tree, rows.laneRows, mask, selectScratch}, params,
               {params.select_shards, rows.laneCap, params.lanes}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
   }
-  const uint32_t selectThreads =
-      params.select_shards > 1 ? BLOCK_INDEXER_SELECT_SHARD_THREADS : BLOCK_INDEXER_SELECT_THREADS;
+  // On Apple7/8 the tree pipeline can admit fewer threads than the prefill selector.
+  const uint32_t singleThreads = gpu == GpuClass::Apple7 ? BLOCK_INDEXER_SELECT_TREE_APPLE78_THREADS
+                                                         : BLOCK_INDEXER_SELECT_THREADS;
+  const uint32_t selectThreads = params.select_shards > 1 ? BLOCK_INDEXER_SELECT_SHARD_THREADS : singleThreads;
   metal::MetalBuffer scratchBinding = params.select_shards > 1 ? std::move(selectScratch) : scores;
   graph.add("block_indexer_select_tree",
             {scores, rows.tree, rows.laneRows, std::move(mask), std::move(rowMasks), std::move(scratchBinding)},

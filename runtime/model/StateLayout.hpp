@@ -98,12 +98,13 @@ struct GdnStateLayout final {
 };
 
 // Per draft layer and KV head a ring of keys and one of values, SPLASH_DRAFT_SLIDING_WINDOW slots each, and the window
-// of context rows they are computed from, in 4-bit codes (metal/abi/DraftAttention.h).
+// of context rows they are computed from, in Q4 or BF16 (metal/abi/DraftAttention.h).
 struct DraftStateLayout final {
   uint32_t layers = 0;
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
+  DraftWindowFormat windowFormat = DraftWindowFormat::Q4;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     return layers && kvHeads && headDimension && contextWidth &&
@@ -116,7 +117,7 @@ struct DraftStateLayout final {
     return uint64_t{layers} * 2 * tensorBytes();
   }
   [[nodiscard]] constexpr uint64_t windowBytes() const noexcept {
-    return draft_context_window_bytes(contextWidth);
+    return draft_context_window_bytes(contextWidth, windowFormat);
   }
 
   bool operator==(const DraftStateLayout &) const = default;

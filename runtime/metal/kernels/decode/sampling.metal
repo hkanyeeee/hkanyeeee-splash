@@ -174,8 +174,8 @@ kernel void decode_sample_mass_sharded(
              group_masses, thread_index, lane, simd_group);
 }
 
-constant constexpr uint kVocabularyThreads = SPLASH_TARGET_VOCABULARY_THREADS;
-constant constexpr uint kVocabularySimdgroups = kVocabularyThreads / 32;
+constant uint kVocabularyThreads [[function_constant(0)]];
+constant uint kVocabularySimdgroups = kVocabularyThreads / 32;
 // Pivots per pass; in logit order kKeyPivots of them split the keys evenly, the others follow the logits' scale.
 constant constexpr uint kPivots = 15;
 constant constexpr uint kKeyPivots = 4;
@@ -249,13 +249,13 @@ struct Selection {
 };
 
 struct VocabularyScratch {
-  uint counts[kVocabularySimdgroups][kPivots];
-  float masses[kVocabularySimdgroups][kPivots];
+  uint counts[SPLASH_TARGET_VOCABULARY_THREADS / 32][kPivots];
+  float masses[SPLASH_TARGET_VOCABULARY_THREADS / 32][kPivots];
   uint total_counts[kPivots];
   float total_masses[kPivots];
   atomic_uint gathered;
-  uint keys[kVocabularyThreads];
-  uint ids[kVocabularyThreads];
+  uint keys[SPLASH_TARGET_VOCABULARY_THREADS];
+  uint ids[SPLASH_TARGET_VOCABULARY_THREADS];
   Selection selection;
 };
 

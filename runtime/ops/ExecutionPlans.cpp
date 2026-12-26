@@ -17,7 +17,8 @@
 namespace splash::ops {
 
 ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations)
-    : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
+    : m2Max30_(device.appleGpuFamily == 8 && device.gpuCoreCount == 30),
+      taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
       decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
       draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
       draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode) {}
@@ -151,7 +152,7 @@ AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams
                                         kv::Layout layout, AttentionWorkspace capacity, StepKind step,
                                         AttentionVariant variant) const {
   return PagedAttention::plan(sequences, queryHeads, layout, calibration().attention, linear_.int8Activations(),
-                              capacity, step, variant);
+                              capacity, step, variant, m2Max30_);
 }
 
 // For each lane and KV head. Fixed, as the attention model that picks other splits does not cover the draft's ring.

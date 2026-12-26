@@ -48,6 +48,9 @@ struct ActualMemoryReport {
     uint64_t devicePeakAllocatedBytes = 0;
     // Both peaks count since the weights began to load (restartPeaks).
     uint64_t backendPeakAllocatedBytes = 0;
+    // Outside Metal, within the shared prefill plan.
+    uint64_t gdnServiceReserve = 0;
+    uint64_t outputServiceReserve = 0;
 };
 
 struct MemoryAuditResult {

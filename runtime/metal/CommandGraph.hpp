@@ -114,6 +114,7 @@ public:
   void signal(SharedEvent event, uint64_t value) {
     step(std::move(event), value, EventStep::Kind::Signal);
   }
+  void split() { step({}, 0, EventStep::Kind::Break); }
   void wait(SharedEvent event, uint64_t value) {
     step(std::move(event), value, EventStep::Kind::Wait);
   }

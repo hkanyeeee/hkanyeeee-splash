@@ -165,13 +165,19 @@ struct GdnOutputCodes final {
 
 class GDN final {
 public:
+  // A run ends at a capture or the sequence boundary. Never introduce another state rounding for a tail.
+  [[nodiscard]] static bool useM2Scan(const DeviceCapabilities &device, const GdnShape &shape, uint32_t rows,
+                                      GdnStateFormat state, GdnPrefillPlan plan, LinearInput output,
+                                      bool singleBf16Sequence) noexcept;
+
   // Captures must ascend. Each ends a run of the scan, where a bf16 state or a scan in blocks rounds as a prefill that
   // ends there would. Without `codes` a capture holds the state as it is.
   static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true,
-                         GdnPrefillPlan plan = {}, const GdnOutputCodes &output = {});
+                         GdnPrefillPlan plan = {}, const GdnOutputCodes &output = {},
+                         bool singleBf16Sequence = false);
   // Also writes the out-projection's `input` table into buffers.linearScratch when it is not Plain, and throws when
   // that cannot hold it. `simdgroups`, SPLASH_GDN_DECODE_SIMDGROUPS or 16, does not change the result.
   static PreparedInput addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,

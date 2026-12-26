@@ -521,6 +521,86 @@ void testProbeCannotCrossCaches() {
           "a probe from another cache was refreshed");
 }
 
+void testGdnFallbackIsolation() {
+  test::TestKvStorage storage{8, 100, 1};
+  KvPool pool{storage, 8};
+  bool retired = false;
+  engine::Cache cache(pool, nullptr, nullptr);
+  cache.setPrivateWrites([&] { return retired; });
+  constexpr uint32_t page = KvCache::pageTokens;
+  const std::vector<uint32_t> prompt(2 * page + 1, 13);
+  cache.beginRequest(1);
+  require(admitTokens(cache, 1, page).granted(), "GDN cache setup");
+  const auto base = test::publishBlocks(cache, 1, prompt, page);
+  cache.publishCompositeState(base, std::make_shared<TestState>(100), false);
+  cache.endRequest(1);
+  auto old = cache.probe(prompt, {});
+  require(old.cachedTokens() == page && cache.lookup(prompt, {}, &old).resumeBoundary() == page,
+          "healthy split lost a matching checkpoint");
+
+  // A fallback changes no KV generation. Both the hashed and same-generation shortcuts must miss.
+  retired = true;
+  const auto fresh = cache.probe(prompt, {});
+  const auto direct = cache.lookup(prompt, {});
+  const auto stale = cache.lookup(prompt, {}, &old);
+  const auto staleTokens = old.cachedTokens();
+  const bool held = !old.restoredChain().empty();
+  cache.refresh(old, prompt, {});
+  require(!fresh.cachedTokens() && !old.cachedTokens() && !staleTokens && !held && old.restoredChain().empty() &&
+              !direct.kvBoundary && !direct.resumeBoundary() && !stale.kvBoundary && !stale.resumeBoundary(),
+          "GDN fallback still reads a split page or checkpoint via probe, refresh or lookup");
+
+  cache.beginRequest(2);
+  require(admitTokens(cache, 2, 2 * page).granted(), "GDN private writer admission");
+  require(cache.publishCommittedBlocks(2, prompt, 2 * page, {}) == 0 && cache.blockAt(2, page) != base,
+          "GDN fallback adopted a split page");
+  const auto tail = cache.blockAt(2, 2 * page);
+  cache.publishCompositeState(tail, std::make_shared<TestState>(100), false);
+  require(!cache.publishStateToDisk(tail, {}, true), "GDN fallback published a disk checkpoint");
+  cache.endRequest(2);
+  cache.checkInvariants();
+  require(pool.freePageCount() == 7, "GDN fallback retained a private page");
+}
+
+void testSharingRecomputedPages() {
+  test::TestKvStorage storage{8, 100, 1};
+  KvPool pool{storage, 8};
+  engine::Cache cache(pool, nullptr, nullptr);
+  cache.setPageComparison([&](uint32_t a, uint32_t b) { return storage.content[a] == storage.content[b]; });
+  constexpr uint32_t page = KvCache::pageTokens;
+  const std::vector<uint32_t> tokens(2 * page, 42);
+  for (uint64_t id : {1U, 2U}) {
+    cache.beginRequest(id);
+    require(admitTokens(cache, id, 2 * page).granted(), "recomputed pages were denied");
+    const auto pages = cache.cutPageTable(id).pages;
+    storage.content[pages[0]] = id;
+    storage.content[pages[1]] = 8;
+  }
+  const uint32_t own = cache.pageTable(2).pages[0], later = cache.pageTable(2).pages[1];
+  require(cache.publishCommittedBlocks(1, tokens, 2 * page, {}) == 0 &&
+              cache.publishCommittedBlocks(2, tokens, page, {}) == 0 &&
+              cache.publishCommittedBlocks(2, tokens, 2 * page, {}) == 0,
+          "a later equal page crossed a mismatched parent on a subsequent command");
+  const auto second = cache.cutPageTable(2);
+  require(second.pages[0] == own && storage.content[own] == 2 && second.pages[1] == later &&
+              storage.content[cache.pageTable(1).pages[0]] == 1,
+          "a writer lost its own KV or changed the other request's page");
+  cache.beginRequest(3);
+  require(admitTokens(cache, 3, 2 * page).granted(), "third writer admission");
+  const auto third = cache.cutPageTable(3).pages;
+  storage.content[third[0]] = 1;
+  storage.content[third[1]] = 8;
+  require(cache.publishCommittedBlocks(3, tokens, 2 * page, {}) == 2 * page &&
+              std::ranges::equal(cache.pageTable(3).pages, cache.pageTable(1).pages),
+          "a private suffix hid the equal canonical pages from another writer");
+  cache.endRequest(3);
+  cache.checkInvariants();
+  cache.endRequest(1);
+  cache.endRequest(2);
+  require(!pool.pageActive(own) && pool.freePageCount() == 6, "the writer's private page leaked");
+  cache.checkInvariants();
+}
+
 // A cut page table says from which page on it changed since the last cut (append, swap, restore);
 // an unchanged list keeps its revision.
 void testPageTableReportsWhatChanged() {
@@ -4398,8 +4478,8 @@ void testReplacementKeepsTheExtentItEmpties() {
 // Requests that spill as their copies land (--kv-spill always): extents of four pages, 100 bytes a Full page and 10 an
 // Index page, and a dense history and a tail window of a page each.
 struct Spilling {
-  explicit Spilling(CacheSpillPolicy policy = {1, 1, true}, uint32_t slots = 64)
-      : budget(std::make_shared<model::DiskBudget>(uint64_t{slots} * 100)),
+  explicit Spilling(CacheSpillPolicy policy = {1, 1, true}, uint32_t slots = 64, bool persistent = false)
+      : tier(persistent), budget(std::make_shared<model::DiskBudget>(uint64_t{slots} * 100)),
         cache(pool, &tier, budget, policy) {
     tier.budget = budget;
     tier.transferLimit = 1024;
@@ -4462,6 +4542,131 @@ struct Spilling {
   std::shared_ptr<model::DiskBudget> budget;
   engine::Cache cache;
 };
+
+
+void testResidentWriterBesideSpilledPages() {
+  Spilling spill;
+  const auto prompt = Spilling::prompt(1000, 4);
+  spill.cache.setPageComparison([&](uint32_t, uint32_t cached) {
+    return spill.pool.form(cached) == kv::PageForm::Full;
+  });
+  spill.start(1, prompt, 4);
+  require(spill.cache.writeThrough() == 4, "the spill writer did not publish its pages");
+  spill.tier.complete();
+  require(spill.cache.pollTransfers() && spill.cache.spillWritten(SpilledExtents::KeepRunway).granted(),
+          "the written spill pages did not land");
+  const std::vector<bool> expected{false, true, true, false, false};
+  require(spill.spilled(1) == expected, "the middle pages did not spill");
+  spill.start(2, prompt, 4, KvMode::Resident);
+  require(spill.spilled(2) == std::vector<bool>(5, false), "a resident writer took an index without its KV");
+  spill.start(3, prompt, 4);
+  require(spill.spilled(3) == std::vector<bool>(5, false) && spill.block(3, 0) == spill.block(1, 0) &&
+              spill.block(3, 1) != spill.block(1, 1) && spill.block(3, 3) != spill.block(1, 3),
+          "a Spill writer adopted an unverifiable index or rejoined the canonical chain below it");
+  spill.cache.checkInvariants();
+  for (uint64_t id : {1U, 3U, 2U})
+    spill.cache.endRequest(id);
+  spill.cache.checkInvariants();
+}
+
+// Recomputing the tokens of disk-only blocks must not adopt the writer's pages
+// under the old state, even while a reader is restoring that state.
+void testPrivateSuffixBesideDiskState() {
+  Spilling spill;
+  auto &cache = spill.cache;
+  cache.setPageComparison([](uint32_t, uint32_t) -> bool {
+    throw std::logic_error("a disk-only or filling page was compared");
+  });
+  const auto prompt = Spilling::prompt(400, 4);
+  spill.start(1, prompt, 3);
+  require(cache.writeThrough() == 3, "the canonical writer did not write through");
+  const auto original = spill.block(1, 2);
+  spill.publishState(original);
+  spill.tier.complete();
+  static_cast<void>(cache.pollTransfers());
+  cache.endRequest(1);
+  spill.toDisk();
+  auto lookup = cache.lookup(prompt, {});
+  require(lookup.state && lookup.state->kvBlock() == original, "lost the original disk state");
+  for (uint64_t id : {2U, 4U}) {
+    if (id == 4) {
+      cache.beginRequest(3);
+      require(admitRestore(cache, 3, lookup).granted() && cache.kvRestoreStatus(3) == KvRestoreStatus::Pending,
+              "the canonical chain did not start restoring");
+    }
+    spill.start(id, prompt, 4, KvMode::Resident);
+    spill.publishState(spill.block(id, 3));
+    require(spill.block(id, 2) != original && cache.lookup(prompt, {}).kvBoundary == 3 * KvCache::pageTokens,
+            "a recomputed page replaced a disk-only or filling page");
+    cache.endRequest(id);
+  }
+  spill.tier.complete();
+  static_cast<void>(cache.pollTransfers());
+  require(cache.kvRestoreStatus(3) == KvRestoreStatus::None, "private writers interrupted the canonical restore");
+  lookup = {};
+  cache.endRequest(3);
+  cache.checkInvariants();
+}
+
+void testPrivateSuffixSpill() {
+  for (const bool convert : {false, true}) {
+    Spilling spill({1, 1, true}, 64, true);
+    auto &cache = spill.cache;
+    const auto prompt = Spilling::prompt(500, 4);
+    constexpr uint32_t page = KvCache::pageTokens;
+    cache.setPageComparison([&](uint32_t a, uint32_t b) {
+      return spill.storage.content[a] == spill.storage.content[b];
+    });
+    spill.start(1, prompt, 2, KvMode::Resident);
+    const auto first = cache.pageTable(1).pages;
+    spill.storage.content[first[0]] = 10;
+    spill.storage.content[first[1]] = 11;
+    spill.publishState(spill.block(1, 1));
+    cache.beginRequest(2, convert ? KvMode::Resident : KvMode::Spill);
+    if (!convert) require(cache.commitSpill(2, 4), "Spill admission");
+    require(admitTokens(cache, 2, prompt.size()).granted(), "second writer admission");
+    const auto second = cache.pageTable(2).pages;
+    const uint32_t different = second[1];
+    spill.storage.content[second[0]] = 10;
+    spill.storage.content[different] = 22;
+    require(cache.publishCommittedBlocks(2, prompt, 2 * page, {}) == page &&
+                spill.block(2, 0) == spill.block(1, 0) && spill.block(2, 1) != spill.block(1, 1) &&
+                !cache.reuseCompositeState(spill.block(2, 1), false),
+            "the divergent writer reused a canonical state or lost the equal prefix");
+    if (convert) require(cache.convertToSpill(2, 4), "private writer could not convert to Spill");
+    cache.publishCommittedBlocks(2, prompt, 4 * page, {});
+    for (uint32_t index : {1U, 2U, 3U}) {
+      const uint64_t block = spill.block(2, index);
+      spill.publishState(block);
+      const StateWriter unexpected = [](std::function<void()>) -> std::unique_ptr<StateOffload> {
+        throw std::logic_error("private state reached the disk writer");
+      };
+      require(!cache.stateResident(block) && !cache.publishStateToDisk(block, unexpected, false, 2) &&
+                  !cache.reuseStoredState(block) && cache.persist(block) == PersistStatus::Unneeded,
+              "a private block published or reused a state");
+    }
+    static_cast<void>(cache.writeThrough());
+    require(spill.tier.writes.size() == 4 && spill.tier.writes[1].page == different &&
+                spill.tier.labels().size() == 1,
+            "Spill wrote another writer's page or labelled the private suffix for restart");
+    const auto lookup = cache.lookup(prompt, {});
+    require(lookup.kvBoundary == 2 * page && lookup.resumeBoundary() == 2 * page &&
+                lookup.state->kvBlock() == spill.block(1, 1),
+            "a private successor escaped into the canonical cache");
+    if (!convert) cache.endRequest(2);  // Writes still in flight.
+    spill.tier.complete();
+    require(cache.pollTransfers(), "private Spill writes did not land");
+    if (convert) {
+      require(cache.spillWritten(SpilledExtents::KeepRunway).granted() && spill.spilled(2)[1],
+              "a converted writer could not read its own spilled page");
+      cache.checkInvariants();
+      cache.endRequest(2);
+    }
+    cache.endRequest(1);
+    require(spill.tier.slots == 1 && !spill.budget->committedBytes(), "private Spill slots or quota leaked");
+    cache.checkInvariants();
+  }
+}
 
 // Two writes pin two of five extents; the cache can empty one of the other three, so a lane counts two.
 void testReclaimAndReleaseShareMovableExtents() {
@@ -10878,6 +11083,8 @@ int main() {
     testCacheSaltSeparatesPrompts();
     testProbeCannotCrossCaches();
     testPageTableReportsWhatChanged();
+    testSharingRecomputedPages();
+    testGdnFallbackIsolation();
     testNewPagesTheWorkDoesNotFillComeCleared();
     testWindowedTailPagesComeCleared();
     testPrefillSplitClearsOnlyTheNewPartialBlock();
@@ -10902,6 +11109,9 @@ int main() {
     testReplacementKeepsTheExtentItEmpties();
     testReclaimAndReleaseShareMovableExtents();
     testSpillMovesLandedPagesToTheIndexForm();
+    testResidentWriterBesideSpilledPages();
+    testPrivateSuffixBesideDiskState();
+    testPrivateSuffixSpill();
     testAWriterSharesNoPagesBeingRestored();
     testAWriterSharesNoUnreadablePage();
     testSpilledFullExtentsLeaveMemory();

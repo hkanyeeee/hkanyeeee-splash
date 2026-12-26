@@ -563,6 +563,32 @@ void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
 
 // ---- GDN ----------------------------------------------------------------------
 
+void m2GdnScans() {
+  const auto shape = test::gdnShape(model::kQwen4_35BLayout);
+  const auto bf = GdnStateFormat::BFloat16;
+  for (auto mode : kActivations) {
+    const auto caps = device(8, 30);
+    const auto plan = ExecutionPlans(caps, mode).gdnPrefill(shape);
+    const auto run = [&](uint32_t rows) {
+      return GDN::useM2Scan(caps, shape, rows, bf, plan, LinearInput::Plain, true);
+    };
+    // Runs of a single prefill with captures at 64 and 129: no rounding inside the 65-row run.
+    test::require(run(2048) && run(64) && !run(65) && run(72) && !run(56) && !run(2047),
+                  "M2 GDN capture and tail policy");
+    auto other = shape;
+    other.sigmoidGate = false;
+    test::require(!GDN::useM2Scan(caps, other, 2048, bf, plan, LinearInput::Plain, true) &&
+                  !GDN::useM2Scan(caps, shape, 2048, GdnStateFormat::Float32, plan, LinearInput::Plain, true) &&
+                  !GDN::useM2Scan(caps, shape, 2048, bf, plan, LinearInput::Int8Tiles, true) &&
+                  !GDN::useM2Scan(caps, shape, 2048, bf, plan, LinearInput::Plain, false) &&
+                  !GDN::useM2Scan(caps, shape, 2048, bf, {}, LinearInput::Plain, true),
+                  "M2 GDN shape, state, output and sequence isolation");
+    for (const auto &otherDevice : {device(7, 30), device(8, 38), device(8, 0), device(9, 30)})
+      test::require(!GDN::useM2Scan(otherDevice, shape, 2048, bf, plan, LinearInput::Plain, true),
+                    "M2 GDN device isolation");
+  }
+}
+
 // The rows, as ranges, of a prefill chunk's runs whose GDN scan runs in blocks (GdnPrefillPlan::inBlocks).
 void gdnScans(Golden &golden, const std::string &name, const ExecutionPlans &plans) {
   for (const GdnShape &shape : test::familyGdnShapes()) {
@@ -1909,6 +1935,7 @@ int main(int argc, char **argv) {
     int8ActivationsOff();
     passed(std::to_string(computed.groups().size()) + " groups of " + std::to_string(std::size(kDevices)) +
            " devices match the golden; with int8 activations off every plan is its plan in bf16 activations");
+    m2GdnScans();
     narrowMoeSteps();
     routerGrids();
     chainedMoeSteps();
